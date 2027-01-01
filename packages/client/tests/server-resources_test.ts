@@ -19,6 +19,7 @@ import {
   notificationBody,
   NotificationHub,
   NotificationTriggers,
+  sessionKey,
   SidecarConnection,
   type SidecarState,
   type StateFactory,
@@ -26,7 +27,7 @@ import {
 import {
   discoveredRoot,
   entityKey,
-  type InboxOp,
+  type EntityState,
   type InboxSnapshot,
   type IndexEntry,
   type ProgressFacts,
@@ -42,10 +43,13 @@ import {
 } from "../../../tests/support/message-pages.ts";
 import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 /** Decision 62: rows read the project entity the server publishes. */
-const projectEntity = (directory: string, state: ProjectStatus): InboxOp => ({
-  op: "entity.upsert",
-  value: presentedEntity("project", directory, state, state === "finished"),
-});
+const projectEntityEntry = (
+  directory: string,
+  state: ProjectStatus,
+): [string, EntityState] => [
+  entityKey("project", directory),
+  presentedEntity("project", directory, state, state === "finished"),
+];
 import { DEFAULT_PREFS } from "@otk/protocol";
 
 function entry(id = "session", directory = "/p"): IndexEntry {
@@ -157,19 +161,17 @@ Deno.test("observers borrow live entity outcomes, not clocks or admission replay
     completions.length = 0;
     origins.length = 0;
     f.receive("local", {
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "finishes",
-      from: 0,
-      revision: 1,
-      admitted: true,
-      ops: [{ op: "entity.upsert", value: entity(20) }],
+      entityRevision: 1,
+      entities: { [entityKey("session", "session")]: entity(20) },
     });
     assertEquals(completions, [], "Lease replay is not a new completion");
     f.receive("local", {
       t: "inbox.patch",
       generation: "finishes",
-      from: 1,
-      revision: 2,
+      from: 0,
+      revision: 1,
       ops: [{ op: "finish", sessionID: "session", time: 20 }],
     });
     assertEquals(
@@ -178,17 +180,18 @@ Deno.test("observers borrow live entity outcomes, not clocks or admission replay
       "The silent clock still deduplicates the known finish",
     );
     f.receive("local", {
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "finishes",
-      from: 2,
-      revision: 3,
-      ops: [{ op: "entity.upsert", value: entity(30) }],
+      entityRevision: 2,
+      live: true,
+      entities: { [entityKey("session", "session")]: entity(30) },
     });
     assertEquals(completions, [30]);
     f.receive("local", {
       t: "inbox.snapshot",
       generation: "finishes",
-      revision: 4,
+      revision: 2,
+      entityRevision: 3,
       inbox: {
         ...metadata(),
         finishes: { session: 40 },
@@ -848,20 +851,20 @@ for (const state of ["working", "blocked", "finished"] as const) {
       await retentionTurn();
       assertEquals(retentionLookup(f.resources), false);
       f.receive("local", {
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "retention",
-        from: 0,
-        revision: 1,
-        ops: [projectEntity("/p", "none")],
+        entityRevision: 1,
+        live: true,
+        entities: Object.fromEntries([projectEntityEntry("/p", "none")]),
       });
       await retentionTurn();
       assertEquals(retentionLookup(f.resources), true);
       f.receive("local", {
-        t: "inbox.patch",
+        t: "inbox.entities",
         generation: "retention",
-        from: 1,
-        revision: 2,
-        ops: [projectEntity("/p", state)],
+        entityRevision: 2,
+        live: true,
+        entities: Object.fromEntries([projectEntityEntry("/p", state)]),
       });
       await retentionTurn();
       assertEquals(retentionLookup(f.resources), false);
@@ -1113,6 +1116,9 @@ function metadata(): InboxSnapshot {
 function fixture(
   factory?: StateFactory,
   pageReady?: Parameters<typeof createServerResources>[0]["pageReady"],
+  draftAttention?: Parameters<
+    typeof createServerResources
+  >[0]["draftAttention"],
 ) {
   const calls: unknown[] = [], order: string[] = [];
   const listReads: {
@@ -1207,6 +1213,7 @@ function fixture(
     index,
     factory,
     pageReady,
+    draftAttention,
     sidecars: (listener) => {
       receive = listener;
       return sidecars;
@@ -2275,11 +2282,21 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
     t: "inbox.patch",
     generation: "fixture",
     from: 0,
-    revision: 3,
-    ops: [{ op: "seen", sessionID: "a", time: 3 }, {
-      op: "entity.upsert",
-      value: sessionEntity("a", { state: "none", terminal: 2 }),
-    }, projectEntity(a.directory, "none")],
+    revision: 1,
+    ops: [{ op: "seen", sessionID: "a", time: 3 }],
+  });
+  f.receive("local", {
+    t: "inbox.entities",
+    generation: "fixture",
+    entityRevision: 1,
+    live: true,
+    entities: {
+      [entityKey("session", "a")]: sessionEntity("a", {
+        state: "none",
+        terminal: 2,
+      }),
+      ...Object.fromEntries([projectEntityEntry(a.directory, "none")]),
+    },
   });
   assertEquals(
     f.resources.projectRow({ sidecarId: "local", directory: a.directory }, 100)
@@ -2301,14 +2318,17 @@ Deno.test("project keys maintain membership, lamps, unread, name collisions and 
   });
   const moved = f.resources.projects(100);
   f.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "fixture",
-    from: 3,
-    revision: 5,
-    ops: [{
-      op: "entity.upsert",
-      value: sessionEntity("a", { state: "working", terminal: 2 }),
-    }, projectEntity("/moved", "working")],
+    entityRevision: 2,
+    live: true,
+    entities: {
+      [entityKey("session", "a")]: sessionEntity("a", {
+        state: "working",
+        terminal: 2,
+      }),
+      ...Object.fromEntries([projectEntityEntry("/moved", "working")]),
+    },
   });
   const currentMoved = f.resources.projects(100);
   assertEquals(moved.some((r) => r.directory === a.directory), false);
@@ -2506,14 +2526,17 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
     }],
   });
   f.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "fixture",
-    from: 1,
-    revision: 3,
-    ops: [{
-      op: "entity.upsert",
-      value: sessionEntity("session", { state: "needsYou", terminal: 0 }),
-    }, projectEntity("/p", "blocked")],
+    entityRevision: 1,
+    live: true,
+    entities: {
+      [entityKey("session", "session")]: sessionEntity("session", {
+        state: "needsYou",
+        terminal: 0,
+      }),
+      ...Object.fromEntries([projectEntityEntry("/p", "blocked")]),
+    },
   });
   assertEquals(f.resources.projectRow(p, 100)?.status, "blocked");
   f.receive("local", {
@@ -2521,14 +2544,17 @@ Deno.test("keyed project attention follows operation lifetimes, task membership,
     approvals: { enabled: ["session"], revision: 1 },
   });
   f.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "fixture",
-    from: 3,
-    revision: 5,
-    ops: [{
-      op: "entity.upsert",
-      value: sessionEntity("session", { state: "none", terminal: 0 }),
-    }, projectEntity("/p", "none")],
+    entityRevision: 2,
+    live: true,
+    entities: {
+      [entityKey("session", "session")]: sessionEntity("session", {
+        state: "none",
+        terminal: 0,
+      }),
+      ...Object.fromEntries([projectEntityEntry("/p", "none")]),
+    },
   });
   assertEquals(f.resources.projectRow(p, 100)?.status, "none");
   f.store.update((state) => {
@@ -2668,14 +2694,17 @@ Deno.test("server resources project per-server attention and labelled projects f
     [["local", 1], ["remote", 1]],
   );
   f.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "fixture",
-    from: 0,
-    revision: 2,
-    ops: [{
-      op: "entity.upsert",
-      value: sessionEntity("session", { state: "working", terminal: 2 }),
-    }, projectEntity("/p", "working")],
+    entityRevision: 1,
+    live: true,
+    entities: {
+      [entityKey("session", "session")]: sessionEntity("session", {
+        state: "working",
+        terminal: 2,
+      }),
+      ...Object.fromEntries([projectEntityEntry("/p", "working")]),
+    },
   });
   assertEquals(
     f.resources.projectEntries({ sidecarId: "local", directory: "/other" }),
@@ -2877,11 +2906,11 @@ Deno.test("shared projected deltas preserve manual sibling notes and fence rejec
     questions: [],
   };
   f.receive("local", {
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "manual",
-    from: 0,
-    revision: 1,
-    ops: [{ op: "entity.upsert", value: manualState }],
+    entityRevision: 1,
+    live: true,
+    entities: { [entityKey("session", "manual")]: manualState },
   });
   assertEquals(notes, ["permission"]);
   const count = changes.length;
@@ -2998,12 +3027,22 @@ Deno.test("inboxPatchChangesRoster identifies roster-mutating inbox.patch frames
       t: "inbox.patch",
       generation: "g1",
       from: 3,
-      revision: 4,
+      revision: 5,
       ops: [
-        projectEntity("/home/user/Projects/_distribution", "none"),
         { op: "seen", sessionID: "s1", time: 10 },
         { op: "finish", sessionID: "s1", time: 20 },
       ],
+    }),
+    false,
+  );
+  assertEquals(
+    inboxPatchChangesRoster({
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 1,
+      entities: Object.fromEntries([
+        projectEntityEntry("/home/user/Projects/_distribution", "none"),
+      ]),
     }),
     false,
   );
@@ -3019,7 +3058,7 @@ Deno.test("inboxPatchChangesRoster identifies roster-mutating inbox.patch frames
   );
 });
 
-Deno.test("admitted 0-session project appears immediately in its program, persists to LocalCache on admit and inbox.patch, and survives reconnect welcome + inbox.lamps", async () => {
+Deno.test("admitted 0-session project appears immediately in its program, persists to LocalCache on admit and inbox.patch, and survives reconnect welcome + inbox.entities", async () => {
   const dir = "/home/user/Projects/_distribution";
   const patchedDir = "/home/user/Projects/_patched";
   const storage = createMemoryCacheStorage();
@@ -3194,13 +3233,13 @@ Deno.test("admitted 0-session project appears immediately in its program, persis
       "inbox.patch project.upsert must persist to LocalCache roster",
     );
 
-    // Reconnect: welcome resets ready=false and inbox.lamps arrives before inbox.snapshot.
+    // Reconnect: welcome resets ready=false and inbox.entities arrives before inbox.snapshot.
     receive("local", welcome());
     receive("local", {
-      t: "inbox.lamps",
+      t: "inbox.entities",
       generation: "g2",
-      epoch: 0,
       entityRevision: 1,
+      baseline: true,
       entities: {
         [entityKey("project", dir)]: presentedEntity(
           "project",
@@ -3215,11 +3254,117 @@ Deno.test("admitted 0-session project appears immediately in its program, persis
     );
     assert(
       afterReconnect,
-      "_distribution must stay visible across welcome + inbox.lamps before inbox.snapshot",
+      "_distribution must stay visible across welcome + inbox.entities before inbox.snapshot",
     );
     assertEquals(afterReconnect.program?.id, "prog-thrudhame");
     assertEquals(afterReconnect.section, "live");
   } finally {
     resources.stop();
+  }
+});
+
+Deno.test("2.468a: server resources apply server entity state and draft attention overlay in one atomic transaction without clearing isStale on client-only overlay updates", () => {
+  const f = fixture(undefined, undefined, {
+    unsentKeys: (
+      id,
+    ) => (id === "local" ? [sessionKey("local", "session")] : []),
+    location: () => ({ directory: "/p" }),
+    rememberLocation() {},
+  });
+  const sKey = entityKey("session", "session");
+  const pKey = entityKey("project", "/p");
+  try {
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [entry("session", "/p")],
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "g-draft",
+      revision: 0,
+      summaryRevision: 0,
+      inbox: {
+        ...metadata(),
+        tasks: [],
+        entities: {
+          [sKey]: sessionEntity("session", { state: "working", terminal: 0 }),
+          [pKey]: presentedEntity("project", "/p", "working", false),
+        },
+      },
+    });
+    const entities = f.resources.entities("local");
+    assertEquals(entities.isStale, false);
+
+    // 1. Server transitions session/project working -> none while an unsent
+    // draft exists on local:session: MUST fire ONE observeChanges notification
+    // and transition directly working -> dependencies (zero working -> none flash).
+    const observeCalls: (readonly string[] | "all")[] = [];
+    const transitions: Array<[string, string, string]> = [];
+    entities.observeChanges((keys) => observeCalls.push(keys));
+    entities.subscribe((t) => transitions.push([t.key, t.from, t.to]));
+    f.receive("local", {
+      t: "inbox.entities",
+      generation: "g-draft",
+      entityRevision: 1,
+      live: true,
+      entities: {
+        [sKey]: sessionEntity("session", { state: "none", terminal: 0 }),
+        ...Object.fromEntries([projectEntityEntry("/p", "none")]),
+      },
+    });
+    assertEquals(observeCalls.length, 1);
+    assertEquals(
+      transitions.filter(([key]) => key === sKey || key === pKey),
+      [
+        [sKey, "working", "dependencies"],
+        [pKey, "working", "dependencies"],
+      ],
+    );
+    assertEquals(entities.get(sKey)?.state, "dependencies");
+    assertEquals(entities.get(pKey)?.state, "dependencies");
+
+    // 2. While entities are stale, client-only draft overlay changes from
+    // inbox.summaries or task-only inbox.patch must NEVER clear isStale.
+    entities.stale(true);
+    assertEquals(entities.isStale, true);
+    f.receive("local", {
+      t: "inbox.summaries",
+      generation: "g-draft",
+      from: 0,
+      revision: 1,
+      summaries: [{
+        directory: "/p",
+        status: "none",
+        sessionCount: 1,
+        unseenCount: 0,
+        lastActivity: 10,
+        authority: "current",
+      }],
+    });
+    assertEquals(entities.isStale, true);
+    f.receive("local", {
+      t: "inbox.patch",
+      generation: "g-draft",
+      from: 0,
+      revision: 1,
+      ops: [{
+        op: "task.upsert",
+        task: {
+          id: "t-draft",
+          directory: "/p",
+          name: "Draft task",
+          order: 0,
+          sessions: ["session"],
+        },
+      }],
+    });
+    assertEquals(entities.isStale, true);
+    assertEquals(
+      entities.get(entityKey("task", taskEntityID("task", "t-draft")))?.state,
+      "dependencies",
+    );
+  } finally {
+    f.resources.stop();
   }
 });

@@ -454,9 +454,19 @@ export interface InboxBaseline extends InboxVersion {
   taskRevision?: number;
   entityRevision?: number;
 }
+/** Selection-scoped metadata carried alongside connection-wide entity state
+ * so stale viewEpoch frames cannot overwrite a newer selection. */
+export interface EntitySelectionState {
+  epoch: number;
+  sessionID: string;
+  composerLink?: import("./entity-state.ts").ComposerLinkState;
+  taskKey?: string;
+}
+export type EntitySelectionFrame =
+  | EntitySelectionState
+  | { epoch: number; sessionID: null };
+
 export type InboxOp =
-  | { op: "entity.upsert"; value: EntityState }
-  | { op: "entity.remove"; key: string }
   | { op: "project.upsert"; project: ProjectRecord }
   | { op: "project.remove"; directory: string }
   | { op: "task.upsert"; task: TaskRecord }

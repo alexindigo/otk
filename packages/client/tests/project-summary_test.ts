@@ -454,14 +454,13 @@ Deno.test("project rows consume entity state and inventory summaries without any
     "summary cannot change the lamp",
   );
   inbox.receive({
-    t: "inbox.patch",
+    t: "inbox.entities",
     generation: "g",
-    from: 0,
-    revision: 1,
-    ops: [{
-      op: "entity.upsert",
-      value: presentedEntity("project", "/other", "finished", true),
-    }],
+    entityRevision: 1,
+    live: true,
+    entities: {
+      "project:/other": presentedEntity("project", "/other", "finished", true),
+    },
   });
   assertEquals(rows.row("/other", 0)?.status, "finished");
   assertEquals(rows.row("/other", 0)?.unread, true);
@@ -565,31 +564,52 @@ Deno.test("project lamps consume server supervision independently of metadata an
     t: "inbox.patch",
     generation: "g",
     from: 1,
-    revision: 3,
+    revision: 2,
     ops: [{
       op: "supervision",
       sessionID: entry.id,
       value: { state: "finishedUnseen", terminal: 3, unseen: true },
-    }, {
-      op: "entity.upsert",
-      value: presentedEntity("project", entry.directory, "finished", true),
     }],
+  });
+  model.receive({
+    t: "inbox.entities",
+    generation: "g",
+    entityRevision: 1,
+    live: true,
+    entities: {
+      [`project:${entry.directory}`]: presentedEntity(
+        "project",
+        entry.directory,
+        "finished",
+        true,
+      ),
+    },
   });
   assertEquals(rows.row(entry.directory, 0)?.unread, true);
   assertEquals(rows.row(entry.directory, 0)?.summary?.unseenCount, null);
   model.receive({
     t: "inbox.patch",
     generation: "g",
-    from: 3,
-    revision: 6,
+    from: 2,
+    revision: 4,
     ops: [{ op: "seen", sessionID: entry.id, time: 4 }, {
       op: "supervision",
       sessionID: entry.id,
       value: { state: "none", terminal: 3, unseen: false },
-    }, {
-      op: "entity.upsert",
-      value: presentedEntity("project", entry.directory, "none"),
     }],
+  });
+  model.receive({
+    t: "inbox.entities",
+    generation: "g",
+    entityRevision: 2,
+    live: true,
+    entities: {
+      [`project:${entry.directory}`]: presentedEntity(
+        "project",
+        entry.directory,
+        "none",
+      ),
+    },
   });
   assertEquals(
     rows.row(entry.directory, 0)?.unread,

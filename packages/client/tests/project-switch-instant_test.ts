@@ -878,11 +878,11 @@ Deno.test("2.379 closing a session removes its retained opened mark so switching
     assert(model.openedMarks("/b").has("s1"));
     assert(model.openedMarks("/b").has("s2"));
     model.receive({
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "g1",
-      from: 2,
-      revision: 3,
-      ops: [{ op: "entity.upsert", value: sessionEntity("s2", false) }],
+      entityRevision: 1,
+      live: true,
+      entities: { "session:s2": sessionEntity("s2", false) },
     });
     assertEquals(model.openedMarks("/b").has("s1"), true);
     assertEquals(model.openedMarks("/b").has("s2"), false);

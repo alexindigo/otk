@@ -3,11 +3,13 @@ import { projectTree } from "./project-tree.ts";
 import {
   createEntityStateStore,
   type EntityStateStore,
+  mergeObservedEntityKeys,
 } from "./entity-state.ts";
 import { entityKey, FailureCause, inboxSnapshotRecord } from "@otk/protocol";
 import type {
   AcknowledgedSessions,
   AcknowledgeScope,
+  ComposerLinkState,
   EntityState,
   InboxBaseline,
   InboxOp,
@@ -36,6 +38,54 @@ import {
   type ProjectPlacement,
 } from "./project-placement.ts";
 import type { ClientIntent, IntentGroups, RequestOptions } from "./requests.ts";
+
+export type InboxBaselineDecision =
+  | { accept: false }
+  | { accept: true; applySummaries: boolean };
+
+/** Decide whether an InboxBaseline advances or matches the current generation
+ * and patch revision, and whether its summaries are at least as fresh as
+ * already-applied `inbox.summaries` frames. Used identically by `baseline()`
+ * and `recover()`. */
+export function evaluateInboxBaseline(input: {
+  currentGeneration?: string;
+  currentRevision: number;
+  currentSummaryRevision: number;
+  incomingGeneration: string;
+  incomingRevision: number;
+  incomingSummaryRevision?: number;
+  observed?: { generation: string; revision: number };
+  observedSummary?: { generation: string; revision: number };
+}): InboxBaselineDecision {
+  if (
+    input.currentGeneration !== undefined &&
+    input.incomingGeneration !== input.currentGeneration
+  ) {
+    return { accept: false };
+  }
+  if (
+    input.incomingGeneration === input.currentGeneration &&
+    input.incomingRevision < input.currentRevision
+  ) {
+    return { accept: false };
+  }
+  if (
+    input.observed?.generation === input.incomingGeneration &&
+    input.observed.revision > input.incomingRevision
+  ) {
+    return { accept: false };
+  }
+  const incomingSummary = input.incomingSummaryRevision ?? 0;
+  if (
+    input.observedSummary?.generation === input.incomingGeneration &&
+    input.observedSummary.revision > incomingSummary
+  ) {
+    return { accept: false };
+  }
+  const applySummaries = input.incomingGeneration !== input.currentGeneration ||
+    incomingSummary >= input.currentSummaryRevision;
+  return { accept: true, applySummaries };
+}
 
 /** Own a writable dictionary while retaining the unchanged received records. */
 function inboxRecords<T>(
@@ -66,23 +116,6 @@ function serializableInbox(snapshot: InboxSnapshot): InboxSnapshot {
       return ordered;
     },
   });
-}
-
-/** The interactive receipt advances the selected turn, not the work list
- * whose helper rows and termination actions publish together on Inbox credit. */
-function withCreditedWorkList(
-  selected: EntityState | null,
-  credited: EntityState | null | undefined,
-): EntityState | null {
-  const liveWork = credited?.evidence?.liveWork;
-  if (!selected?.evidence || selected.evidence.liveWork === liveWork) {
-    return selected;
-  }
-  const { liveWork: _selectedList, ...evidence } = selected.evidence;
-  return {
-    ...selected,
-    evidence: { ...evidence, ...(liveWork && { liveWork }) },
-  };
 }
 
 /** Wait for the consumer's authoritative replica, not merely the write receipt. */
@@ -726,12 +759,92 @@ export function inboxPatchChangesRoster(frame: ServerFrame): boolean {
     );
 }
 
-/** Selected-entity receipts carry the view epoch, not the directory epoch. */
-export function acceptsSelectedEntityEpoch(
-  frameEpoch: number,
-  viewEpoch: number | undefined,
+/** Stream frames on `inbox.entities` are strictly FIFO per socket; accept
+ * monotonic revisions (`>=`) against the unified floor
+ * `Math.max(entityStreamRevision, entityBaselineRevision)` so same-revision
+ * lease/selection frames apply while stale out-of-order WS frames can never
+ * regress a newer HTTP `inbox.get` baseline or newer stream cut. */
+export function acceptEntityStreamRevision(
+  currentEntityFloor: number,
+  incomingRevision: number,
 ): boolean {
-  return frameEpoch === viewEpoch;
+  return incomingRevision >= currentEntityFloor;
+}
+
+/** Single per-key entity revision fence shared by `inbox.entities` (`>=`)
+ * and out-of-band `taskProjection` receipts (`>`). */
+export function acceptEntityKeyRevision(input: {
+  floor: number;
+  incoming: number;
+  mode: "stream" | "receipt";
+}): boolean {
+  return input.mode === "receipt"
+    ? input.incoming > input.floor
+    : input.incoming >= input.floor;
+}
+
+/** Gate selection-scoped metadata (`composerLink`, `taskKey`) without
+ * dropping connection-wide entity state. Exact view-epoch match when the
+ * caller supplies `currentViewEpoch`; monotonic fallback otherwise. */
+export function acceptsSelectionEpoch(
+  frameEpoch: number,
+  currentViewEpoch: number | undefined,
+  appliedSelectionEpoch: number,
+): boolean {
+  return currentViewEpoch !== undefined
+    ? frameEpoch === currentViewEpoch
+    : frameEpoch >= appliedSelectionEpoch;
+}
+
+/** Apply or strip selection-scoped `composerLink` / `taskKey` on a session
+ * entity from the socket's active selection without mutating unrelated keys. */
+export function applySelectionToEntity(
+  entity: EntityState,
+  selection:
+    | {
+      sessionID: string;
+      composerLink?: ComposerLinkState;
+      taskKey?: string;
+    }
+    | undefined,
+  manageSelection: boolean,
+): EntityState {
+  if (!manageSelection || entity.kind !== "session") return entity;
+  const { composerLink: _c, taskKey: _t, ...pure } = entity;
+  if (!selection || entity.id !== selection.sessionID) {
+    return entity.composerLink === undefined && entity.taskKey === undefined
+      ? entity
+      : pure;
+  }
+  return {
+    ...pure,
+    ...(selection.composerLink !== undefined
+      ? { composerLink: selection.composerLink }
+      : {}),
+    ...(selection.taskKey !== undefined ? { taskKey: selection.taskKey } : {}),
+  };
+}
+
+/** Only attribute an opened session entity to `taskScope` when `taskScope`
+ * still matches the active project scope (never during a directory switch
+ * before the new directory's `inbox.snapshot` updates `taskScope`). */
+export function canRecordOpenedInScope(
+  taskScope: string | undefined,
+  activeScope: string | undefined,
+  resolve: (directory: string) => string,
+): boolean {
+  if (!taskScope) return false;
+  if (activeScope === undefined) return true;
+  return resolve(taskScope) === resolve(activeScope);
+}
+
+export interface EntityOverlayContext {
+  readonly inbox: InboxSnapshot;
+  readonly tasks: readonly TaskRecord[];
+}
+export interface EntityOverlaySource {
+  counts(): ReadonlyMap<string, number> | undefined;
+  recompute?(context: EntityOverlayContext): readonly string[];
 }
 
 /** Connection-local model; the caller owns routing, clock scheduling and errors. */
@@ -745,7 +858,9 @@ export function createInbox(
   connected?: () => boolean,
   currentScope?: () => string | undefined,
   currentViewEpoch?: () => number,
-  entityOverlay?: () => ReadonlyMap<string, number> | undefined,
+  entityOverlay?:
+    | (() => ReadonlyMap<string, number> | undefined)
+    | EntityOverlaySource,
 ): InboxModel {
   // Accepted metadata is invocation-current, like ClientIndex. Framework state
   // publishes a dependency clock; deferred binding cannot govern reduced facts.
@@ -810,9 +925,27 @@ export function createInbox(
     resolveTasks();
     advance();
   };
+  const readOverlay = typeof entityOverlay === "function"
+    ? entityOverlay
+    : () => entityOverlay?.counts();
+  const currentAllTasks = (): readonly TaskRecord[] => {
+    const byID = new Map<string, TaskRecord>();
+    for (const list of projectTasks.values()) {
+      for (const task of list) byID.set(task.id, task);
+    }
+    for (const task of current.inbox.tasks) byID.set(task.id, task);
+    return [...byID.values()];
+  };
+  const recomputeOverlay = (): readonly string[] =>
+    typeof entityOverlay === "object" && entityOverlay?.recompute
+      ? entityOverlay.recompute({
+        inbox: current.inbox,
+        tasks: currentAllTasks(),
+      })
+      : [];
   const entityStates = createEntityStateStore({
     read: () => current.inbox.entities,
-    overlay: entityOverlay,
+    overlay: readOverlay,
     factory,
     connected,
   });
@@ -982,17 +1115,28 @@ export function createInbox(
     if (evidence.cut !== undefined) taskReceipts.delete(id);
     return true;
   }
-  const entityReceipts = new Map<
-    string,
-    {
-      revision: number;
-      value: EntityState | null;
-      selected?: true;
+  let entityGeneration: string | undefined;
+  let entityBaselineRevision = -1;
+  let entityStreamRevision = -1;
+  const entityKeyRevisions = new Map<string, number>();
+  let activeSelection:
+    | {
+      sessionID: string;
+      composerLink?: ComposerLinkState;
+      taskKey?: string;
     }
-  >();
-  const entityVersions = new Map<string, number>();
-  let baselineEntityVersion = -1;
-  let entityReceiptGeneration: string | undefined;
+    | undefined;
+  let selectionEpoch = -1;
+  let selectionManaged = false;
+  function resetEntityFence(nextGeneration?: string): void {
+    entityGeneration = nextGeneration;
+    entityBaselineRevision = -1;
+    entityStreamRevision = -1;
+    entityKeyRevisions.clear();
+    activeSelection = undefined;
+    selectionEpoch = -1;
+    selectionManaged = false;
+  }
   const recordScopeOpened = (scope: string) => {
     const leaf = resolveDirectory(scope);
     const marks = openedMarkMap(
@@ -1005,8 +1149,10 @@ export function createInbox(
   ) => {
     if (value.kind !== "session") return;
     if (value.opened) {
-      if (!taskScope) return;
-      const leaf = resolveDirectory(taskScope);
+      if (
+        !canRecordOpenedInScope(taskScope, currentScope?.(), resolveDirectory)
+      ) return;
+      const leaf = resolveDirectory(taskScope!);
       let map = retainedOpenedMarks.get(leaf);
       if (!map) retainedOpenedMarks.set(leaf, map = new Map());
       map.set(
@@ -1051,18 +1197,21 @@ export function createInbox(
   }
   const baseline = (value: InboxBaseline) => {
     if ((value.epoch ?? 0) < (currentEpoch?.() ?? 0)) return;
-    if (generation !== undefined && value.generation !== generation) return;
-    if (
-      value.generation === generation && (value.revision < revision ||
-        (value.summaryRevision ?? 0) < summaryRevision)
-    ) return;
+    const decision = evaluateInboxBaseline({
+      currentGeneration: generation,
+      currentRevision: revision,
+      currentSummaryRevision: summaryRevision,
+      incomingGeneration: value.generation,
+      incomingRevision: value.revision,
+      incomingSummaryRevision: value.summaryRevision,
+    });
+    if (!decision.accept) return;
     const previous = current.inbox, ready = current.ready, scope = taskScope;
-    if (
-      entityReceiptGeneration && entityReceiptGeneration !== value.generation
-    ) {
-      entityReceipts.clear();
+    if (entityGeneration && entityGeneration !== value.generation) {
+      resetEntityFence(value.generation);
+    } else {
+      entityGeneration = value.generation;
     }
-    entityReceiptGeneration = value.generation;
     if (settlementGeneration !== value.generation) settlementRevision = 0;
     settlementGeneration = value.generation;
     generation = value.generation;
@@ -1096,11 +1245,62 @@ export function createInbox(
         nextTasks.push(receipt.task);
       }
     }
-    baselineEntityVersion = value.entityRevision ?? -1;
-    entityVersions.clear();
-    summaryRevision = value.summaryRevision ?? 0;
+    if (decision.applySummaries) {
+      summaryRevision = value.summaryRevision ?? 0;
+    }
+    const {
+      summaries: incomingSummaries,
+      entities: incomingEntities,
+      ...incomingInbox
+    } = value.inbox;
+    const nextSummaries = decision.applySummaries
+      ? (incomingSummaries
+        ? inboxRecords(previous.summaries, incomingSummaries)
+        : undefined)
+      : previous.summaries;
+    const entityFloor = Math.max(entityBaselineRevision, entityStreamRevision);
+    const shouldApplyEntities =
+      (value.entityRevision === undefined && entityStreamRevision < 0) ||
+      (value.entityRevision !== undefined &&
+        value.entityRevision > entityFloor);
+    let nextEntities: Record<string, EntityState> | undefined =
+      previous.entities;
+    if (shouldApplyEntities) {
+      const baselineRev = value.entityRevision ?? -1;
+      const merged: Record<string, EntityState> = {};
+      let hasEntries = incomingEntities !== undefined;
+      for (const [key, existing] of Object.entries(previous.entities ?? {})) {
+        if ((entityKeyRevisions.get(key) ?? -1) > baselineRev) {
+          merged[key] = existing;
+          hasEntries = true;
+        }
+      }
+      for (const [key, val] of Object.entries(incomingEntities ?? {})) {
+        if ((entityKeyRevisions.get(key) ?? -1) > baselineRev) continue;
+        const decorated = applySelectionToEntity(
+          val,
+          activeSelection,
+          selectionManaged,
+        );
+        const prev = previous.entities?.[key];
+        merged[key] = prev && equalRecordContent(prev, decorated)
+          ? prev
+          : decorated;
+      }
+      nextEntities = hasEntries ? merged : undefined;
+      if (value.entityRevision !== undefined) {
+        entityBaselineRevision = value.entityRevision;
+        entityStreamRevision = Math.max(
+          entityStreamRevision,
+          value.entityRevision,
+        );
+        for (const [key, rev] of entityKeyRevisions) {
+          if (rev <= entityBaselineRevision) entityKeyRevisions.delete(key);
+        }
+      }
+    }
     const next: InboxSnapshot = {
-      ...value.inbox,
+      ...incomingInbox,
       projects: reconcileKeyed(current.inbox.projects, [
         ...value.inbox.projects,
       ], (project) => project.directory),
@@ -1111,9 +1311,7 @@ export function createInbox(
       ),
       seen: { ...value.inbox.seen },
       finishes: { ...value.inbox.finishes },
-      ...(value.inbox.summaries
-        ? { summaries: inboxRecords(previous.summaries, value.inbox.summaries) }
-        : {}),
+      ...(nextSummaries !== undefined ? { summaries: nextSummaries } : {}),
       ...(value.inbox.supervision
         ? {
           supervision: inboxRecords(
@@ -1122,24 +1320,11 @@ export function createInbox(
           ),
         }
         : {}),
-      ...(value.inbox.entities
-        ? { entities: inboxRecords(previous.entities, value.inbox.entities) }
-        : {}),
+      ...(nextEntities !== undefined ? { entities: nextEntities } : {}),
     };
     setDiscoveryFailure(next, next.discoveryFailure);
     current.inbox = serializableInbox(next);
     directoryIndex = undefined;
-    for (const [key, receipt] of entityReceipts) {
-      if (receipt.revision <= baselineEntityVersion) entityReceipts.delete(key);
-      else {
-        paintEntity(
-          key,
-          receipt.selected
-            ? withCreditedWorkList(receipt.value, next.entities?.[key])
-            : receipt.value,
-        );
-      }
-    }
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
     if (value.epoch !== undefined && value.epoch >= (currentEpoch?.() ?? 0)) {
@@ -1151,7 +1336,11 @@ export function createInbox(
     } else resolveTasks();
     current.ready = true;
     projectsConfirmed = true;
-    if (ready && equal && scope === taskScope && !entityStates.isStale) return;
+    const overlayChanged = recomputeOverlay();
+    if (
+      ready && equal && scope === taskScope && !entityStates.isStale &&
+      !overlayChanged.length
+    ) return;
     advance();
     entityStates.observe("all", "historical");
     publish({
@@ -1172,26 +1361,34 @@ export function createInbox(
         const value = await rpc.call("inbox.get", {}, controller.signal);
         if (!alive || at !== epoch || controller.signal.aborted) return;
         if (
-          observed && !observedSummary && generation === observed.generation &&
+          observedSummary && generation === observedSummary.generation &&
+          summaryRevision >= observedSummary.revision
+        ) {
+          observedSummary = undefined;
+        }
+        if (
+          observed && generation === observed.generation &&
           revision >= observed.revision
         ) {
           observed = undefined;
-          return;
         }
-        // An asynchronous baseline cannot cover a later observed patch. Reacquire
-        // instead of retaining an unbounded replay log or dropping a mark.
-        if (
-          observed?.generation === value.generation &&
-          observed.revision > value.revision
-        ) continue;
-        if (
-          observedSummary?.generation === value.generation &&
-          observedSummary.revision > (value.summaryRevision ?? 0)
-        ) continue;
-        if (
-          value.generation === generation &&
-          (value.summaryRevision ?? 0) < summaryRevision
-        ) continue;
+        if (!observed && !observedSummary) return;
+        // An asynchronous baseline cannot cover a later observed patch or summary
+        // gap. Reacquire instead of retaining an unbounded replay log or dropping
+        // a mark, while preserving fresher already-applied summaries.
+        const decision = evaluateInboxBaseline({
+          currentGeneration: generation === value.generation
+            ? generation
+            : undefined,
+          currentRevision: revision,
+          currentSummaryRevision: summaryRevision,
+          incomingGeneration: value.generation,
+          incomingRevision: value.revision,
+          incomingSummaryRevision: value.summaryRevision,
+          observed,
+          observedSummary,
+        });
+        if (!decision.accept) continue;
         if (generation !== value.generation) generation = undefined;
         baseline(value);
         observed = undefined;
@@ -1209,10 +1406,6 @@ export function createInbox(
   };
   const apply = (draft: InboxSnapshot, op: InboxOp) => {
     switch (op.op) {
-      case "entity.upsert":
-        return paintEntity(entityKey(op.value.kind, op.value.id), op.value);
-      case "entity.remove":
-        return paintEntity(op.key, null);
       case "project.upsert": {
         const at = draft.projects.findIndex((p) =>
           p.directory === op.project.directory
@@ -1307,93 +1500,195 @@ export function createInbox(
     apply(current.inbox, { op: "task.upsert", task });
     return true;
   };
-  const paintEntityReceipt = (
-    key: string,
-    value: EntityState | null,
-    revision: number,
-    selected?: true,
-  ): boolean | undefined => {
-    if (
-      revision <= Math.max(
-        baselineEntityVersion,
-        entityVersions.get(key) ?? -1,
-        entityReceipts.get(key)?.revision ?? -1,
-      )
-    ) return;
-    entityReceipts.set(key, { revision, value, selected });
-    return paintEntity(
-      key,
-      selected
-        ? withCreditedWorkList(value, current.inbox.entities?.[key])
-        : value,
-    );
-  };
-  const publishEntityReceipts = (changed: string[], accepted: boolean) => {
-    if (changed.length) {
-      advance();
-      entityStates.observe(changed, "historical");
-    } else if (!accepted || !entityStates.isStale) {
-      return;
-    }
-    publish({
-      baseline: false,
-      entities: changed,
-      projects: [],
-      sessions: [],
-      tasks: false,
-      discovery: false,
-    });
-  };
-  const selectedEntity = (
-    frame: Extract<ServerFrame, { t: "inbox.selectedEntity" }>,
+  const applyEntities = (
+    frame: Extract<ServerFrame, { t: "inbox.entities" }>,
   ): void => {
     if (
-      !acceptsSelectedEntityEpoch(
-        frame.epoch,
-        (currentViewEpoch ?? currentEpoch)?.(),
-      ) ||
-      (generation ?? entityReceiptGeneration ?? frame.generation) !==
-        frame.generation
+      (generation ?? entityGeneration ?? frame.generation) !== frame.generation
     ) return;
-    entityReceiptGeneration = frame.generation;
-    const key = entityKey("session", frame.sessionID);
-    const changed = paintEntityReceipt(
-      key,
-      frame.value,
-      frame.entityRevision,
-      true,
-    );
-    publishEntityReceipts(
-      changed ? [key] : [],
-      frame.value !== null && changed !== undefined,
-    );
-  };
-  const lamps = (frame: Extract<ServerFrame, { t: "inbox.lamps" }>): void => {
     if (
-      frame.epoch < (currentEpoch?.() ?? 0) ||
-      (generation ?? entityReceiptGeneration ?? frame.generation) !==
-        frame.generation
+      !acceptEntityStreamRevision(
+        Math.max(entityStreamRevision, entityBaselineRevision),
+        frame.entityRevision,
+      )
     ) return;
-    entityReceiptGeneration = frame.generation;
-    const changed: string[] = [];
-    let accepted = false;
-    for (const [key, value] of Object.entries(frame.entities)) {
-      const painted = paintEntityReceipt(key, value, frame.entityRevision);
-      if (painted === undefined) continue;
-      accepted = true;
-      if (painted) changed.push(key);
+    entityGeneration = frame.generation;
+    entityStreamRevision = frame.entityRevision;
+    let selectionUpdated = false;
+    let previousSelectedID: string | undefined;
+    if (
+      frame.selection &&
+      acceptsSelectionEpoch(
+        frame.selection.epoch,
+        currentViewEpoch?.(),
+        selectionEpoch,
+      )
+    ) {
+      previousSelectedID = activeSelection?.sessionID;
+      selectionManaged = true;
+      selectionEpoch = frame.selection.epoch;
+      activeSelection = frame.selection.sessionID === null ? undefined : {
+        sessionID: frame.selection.sessionID,
+        ...(frame.selection.composerLink !== undefined
+          ? { composerLink: frame.selection.composerLink }
+          : {}),
+        ...(frame.selection.taskKey !== undefined
+          ? { taskKey: frame.selection.taskKey }
+          : {}),
+      };
+      selectionUpdated = true;
     }
-    publishEntityReceipts(changed, accepted);
+    const serverChanged = new Set<string>();
+    if (frame.baseline) {
+      const incoming = frame.entities ?? {};
+      for (const key of Object.keys(current.inbox.entities ?? {})) {
+        if ((entityKeyRevisions.get(key) ?? -1) > frame.entityRevision) {
+          continue;
+        }
+        if (!(key in incoming)) {
+          if (paintEntity(key, null)) serverChanged.add(key);
+        }
+      }
+      for (const [key, value] of Object.entries(incoming)) {
+        if ((entityKeyRevisions.get(key) ?? -1) > frame.entityRevision) {
+          continue;
+        }
+        if (
+          paintEntity(
+            key,
+            applySelectionToEntity(value, activeSelection, selectionManaged),
+          )
+        ) {
+          serverChanged.add(key);
+        }
+      }
+      entityBaselineRevision = Math.max(
+        entityBaselineRevision,
+        frame.entityRevision,
+      );
+      for (const [key, rev] of entityKeyRevisions) {
+        if (rev <= entityBaselineRevision) entityKeyRevisions.delete(key);
+      }
+    } else {
+      for (const [key, value] of Object.entries(frame.entities ?? {})) {
+        const floor = Math.max(
+          entityBaselineRevision,
+          entityKeyRevisions.get(key) ?? -1,
+        );
+        if (
+          !acceptEntityKeyRevision({
+            floor,
+            incoming: frame.entityRevision,
+            mode: "stream",
+          })
+        ) continue;
+        entityKeyRevisions.set(key, frame.entityRevision);
+        if (
+          paintEntity(
+            key,
+            applySelectionToEntity(value, activeSelection, selectionManaged),
+          )
+        ) {
+          serverChanged.add(key);
+        }
+      }
+      for (const key of frame.remove ?? []) {
+        const floor = Math.max(
+          entityBaselineRevision,
+          entityKeyRevisions.get(key) ?? -1,
+        );
+        if (
+          !acceptEntityKeyRevision({
+            floor,
+            incoming: frame.entityRevision,
+            mode: "stream",
+          })
+        ) continue;
+        entityKeyRevisions.set(key, frame.entityRevision);
+        if (paintEntity(key, null)) serverChanged.add(key);
+      }
+    }
+    if (selectionUpdated) {
+      if (
+        previousSelectedID && previousSelectedID !== activeSelection?.sessionID
+      ) {
+        const prevKey = entityKey("session", previousSelectedID);
+        const existing = current.inbox.entities?.[prevKey];
+        if (
+          existing &&
+          paintEntity(
+            prevKey,
+            applySelectionToEntity(existing, activeSelection, selectionManaged),
+          )
+        ) {
+          serverChanged.add(prevKey);
+        }
+      }
+      if (activeSelection) {
+        const nextKey = entityKey("session", activeSelection.sessionID);
+        const existing = current.inbox.entities?.[nextKey];
+        if (
+          existing &&
+          paintEntity(
+            nextKey,
+            applySelectionToEntity(existing, activeSelection, selectionManaged),
+          )
+        ) {
+          serverChanged.add(nextKey);
+        }
+      }
+    }
+    const overlayChanged = recomputeOverlay();
+    const observedKeys = mergeObservedEntityKeys(
+      frame.baseline ? "all" : [...serverChanged],
+      overlayChanged,
+    );
+    if (serverChanged.size > 0 || overlayChanged.length > 0) {
+      advance();
+      entityStates.observe(observedKeys, frame.live ? "live" : "historical");
+      publish({
+        baseline: false,
+        entities: [...serverChanged],
+        ...(!frame.live ? { admitted: true } : {}),
+        projects: [],
+        sessions: [],
+        tasks: false,
+        discovery: false,
+      });
+    } else if (entityStates.isStale) {
+      publish({
+        baseline: false,
+        entities: [],
+        ...(!frame.live ? { admitted: true } : {}),
+        projects: [],
+        sessions: [],
+        tasks: false,
+        discovery: false,
+      });
+    }
   };
   return {
     taskProjection(facts) {
       if (facts.generation !== generation) return false;
       let changed = false;
-      const entities: string[] = [];
+      const serverEntities: string[] = [];
       for (const { key, value } of facts.entities) {
-        if (paintEntityReceipt(key, value, facts.entityRevision)) {
-          entities.push(key);
-        }
+        const floor = Math.max(
+          entityBaselineRevision,
+          entityKeyRevisions.get(key) ?? -1,
+        );
+        if (
+          !acceptEntityKeyRevision({
+            floor,
+            incoming: facts.entityRevision,
+            mode: "receipt",
+          })
+        ) continue;
+        entityKeyRevisions.set(key, facts.entityRevision);
+        const nextValue = value
+          ? applySelectionToEntity(value, activeSelection, selectionManaged)
+          : null;
+        if (paintEntity(key, nextValue)) serverEntities.push(key);
       }
       for (const task of facts.tasks) {
         if (
@@ -1405,17 +1700,24 @@ export function createInbox(
         taskReceipts.set(task.id, { revision: facts.revision, task });
         changed = true;
       }
-      if (changed || entities.length) {
+      if (changed || serverEntities.length) {
         const scope = currentScope?.() ?? taskScope;
         if (changed && scope) answerTasks(scope);
+        const overlayChanged = recomputeOverlay();
+        const observedKeys = mergeObservedEntityKeys(
+          serverEntities,
+          overlayChanged,
+        );
         advance();
-        if (entities.length) entityStates.observe(entities, "historical");
+        if (observedKeys.length) {
+          entityStates.observe(observedKeys, "historical");
+        }
         publish({
           baseline: false,
           projects: [],
           sessions: [],
           tasks: changed,
-          entities,
+          ...(serverEntities.length ? { entities: serverEntities } : {}),
           discovery: false,
         });
       }
@@ -1427,12 +1729,7 @@ export function createInbox(
     },
     allTasks() {
       void clock.state.revision;
-      const byID = new Map<string, TaskRecord>();
-      for (const list of projectTasks.values()) {
-        for (const task of list) byID.set(task.id, task);
-      }
-      for (const task of current.inbox.tasks) byID.set(task.id, task);
-      return [...byID.values()];
+      return currentAllTasks();
     },
     tasksRevalidating(directory) {
       void clock.state.revision;
@@ -1480,7 +1777,11 @@ export function createInbox(
         }
       }
       resolveTasks();
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: false,
         projects: [
@@ -1527,7 +1828,11 @@ export function createInbox(
         retainedTaskAnswers.set(leaf, sorted);
       }
       resolveTasks();
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: false,
         projects: [...byLeaf.keys()],
@@ -1556,7 +1861,11 @@ export function createInbox(
         finishes: {},
         pathTemplates: [],
       });
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: true,
         projects: [],
@@ -1611,7 +1920,11 @@ export function createInbox(
         retainedTaskAnswers.set(leaf, leafTasks);
       }
       resolveTasks();
+      const overlayChanged = recomputeOverlay();
       advance();
+      if (overlayChanged.length) {
+        entityStates.observe(overlayChanged, "historical");
+      }
       publish({
         baseline: false,
         projects: [directory],
@@ -1742,20 +2055,15 @@ export function createInbox(
         generation = undefined;
         revision = -1;
         resetTaskEvidence();
-        entityReceipts.clear();
-        entityVersions.clear();
-        baselineEntityVersion = -1;
-        entityReceiptGeneration = undefined;
+        resetEntityFence();
         summaryRevision = 0;
         settlementGeneration = undefined;
         settlementRevision = 0;
         recovering = undefined;
         observed = undefined;
         observedSummary = undefined;
-      } else if (frame.t === "inbox.selectedEntity") {
-        selectedEntity(frame);
-      } else if (frame.t === "inbox.lamps") {
-        lamps(frame);
+      } else if (frame.t === "inbox.entities") {
+        applyEntities(frame);
       } else if (frame.t === "inbox.snapshot") {
         baseline(frame);
         if (
@@ -1763,8 +2071,14 @@ export function createInbox(
           revision >= observed.revision
         ) {
           observed = undefined;
-          recoveryController?.abort();
         }
+        if (
+          observedSummary && observedSummary.generation === generation &&
+          summaryRevision >= observedSummary.revision
+        ) {
+          observedSummary = undefined;
+        }
+        if (!observed && !observedSummary) recoveryController?.abort();
       } else if (frame.t === "inbox.opened") {
         if (generation !== undefined && frame.generation !== generation) return;
         let changed = false;
@@ -1813,6 +2127,13 @@ export function createInbox(
           return;
         }
         summaryRevision = frame.revision;
+        if (
+          observedSummary && observedSummary.generation === generation &&
+          summaryRevision >= observedSummary.revision
+        ) {
+          observedSummary = undefined;
+          if (!observed) recoveryController?.abort();
+        }
         const changed = new Set<string>();
         for (const summary of frame.summaries) {
           if (
@@ -1832,9 +2153,13 @@ export function createInbox(
         if (!changed.size) return;
         directoryIndex = undefined;
         resolveTasks();
+        const overlayChanged = recomputeOverlay();
         clock.update((draft) => {
           draft.revision++;
         });
+        if (overlayChanged.length) {
+          entityStates.observe(overlayChanged, "historical");
+        }
         publish({
           baseline: false,
           projects: [...changed],
@@ -1856,30 +2181,7 @@ export function createInbox(
         }
         revision = frame.revision;
         const content: InboxOp[] = [];
-        let refreshEntityLink = false;
         for (const op of frame.ops) {
-          if (op.op === "entity.upsert" || op.op === "entity.remove") {
-            const key = op.op === "entity.upsert"
-              ? entityKey(op.value.kind, op.value.id)
-              : op.key;
-            const stamp = frame.entityRevision ?? -1;
-            const receipt = entityReceipts.get(key);
-            if (receipt && receipt.revision > stamp) {
-              if (
-                receipt.selected && paintEntity(
-                  key,
-                  withCreditedWorkList(
-                    receipt.value,
-                    op.op === "entity.upsert" ? op.value : null,
-                  ),
-                )
-              ) content.push(op);
-              continue;
-            }
-            entityReceipts.delete(key);
-            entityVersions.set(key, stamp);
-            refreshEntityLink = entityStates.isStale;
-          }
           if (op.op === "task.upsert" || op.op === "task.remove") {
             const id = op.op === "task.upsert" ? op.task.id : op.id;
             if (
@@ -1891,19 +2193,7 @@ export function createInbox(
           }
           if (apply(current.inbox, op)) content.push(op);
         }
-        if (!content.length) {
-          if (refreshEntityLink) {
-            publish({
-              baseline: false,
-              entities: [],
-              projects: [],
-              sessions: [],
-              tasks: false,
-              discovery: false,
-            });
-          }
-          return;
-        }
+        if (!content.length) return;
         if (
           taskScope && taskScope === currentScope?.() &&
           content.some((op) =>
@@ -1912,19 +2202,13 @@ export function createInbox(
         ) {
           answerTasks(taskScope);
         }
+        const overlayChanged = recomputeOverlay();
         advance();
         const projects = new Set<string>(),
-          sessions = new Set<string>(),
-          entities = new Set<string>();
+          sessions = new Set<string>();
         let tasks = false, discovery = false;
         for (const op of content) {
           switch (op.op) {
-            case "entity.upsert":
-              entities.add(entityKey(op.value.kind, op.value.id));
-              break;
-            case "entity.remove":
-              entities.add(op.key);
-              break;
             case "project.upsert":
               projects.add(op.project.directory);
               break;
@@ -1953,18 +2237,11 @@ export function createInbox(
             }
           }
         }
-        if (entities.size) {
-          // Newly admitted facts are known state, never a live transition.
-          entityStates.observe(
-            [...entities],
-            frame.admitted ? "historical" : "live",
-          );
+        if (overlayChanged.length) {
+          entityStates.observe(overlayChanged, "historical");
         }
         publish({
           baseline: false,
-          ...(entities.size || refreshEntityLink
-            ? { entities: [...entities] }
-            : {}),
           ...(frame.admitted ? { admitted: true } : {}),
           projects: [...projects],
           sessions: [...sessions],

@@ -100,12 +100,16 @@ export function activate(ctx) {
     });
   }
   function entity() {
-    return client.frames.flatMap((frame) =>
-      frame.t === "inbox.selectedEntity" && frame.sessionID === session.id &&
-        frame.value
-        ? [frame.value]
-        : []
-    ).at(-1);
+    const key = `session:${session.id}`;
+    return client.frames.flatMap((frame) => {
+      if (frame.t === "inbox.entities" && frame.entities?.[key]) {
+        return [frame.entities[key]];
+      }
+      if (frame.t === "inbox.snapshot" && frame.inbox.entities?.[key]) {
+        return [frame.inbox.entities[key]];
+      }
+      return [];
+    }).at(-1);
   }
   async function toggle(on: boolean, source = "builtin") {
     if (on) {

@@ -2,10 +2,31 @@
 import { assertEquals, assertStrictEquals } from "@std/assert";
 import type { EntityState, IndexMetadata } from "@otk/protocol";
 import {
+  buildEntityFrame,
   createInboxViewHydrator,
   hydrateInboxViewMetadata,
+  sameSelectionMeta,
   selectedSessionEntity,
+  selectedSessionMeta,
+  stripSelectionDecoration,
 } from "../../../core/features/inbox-view.ts";
+import { InboxFeature } from "../../../core/features/inbox.ts";
+import { IndexStore } from "../../../core/index/store.ts";
+import {
+  Finishes,
+  finishesMigrations,
+  OtkDb,
+  Projects,
+  projectsMigrations,
+  ProjectTemplates,
+  projectTemplatesMigrations,
+  Seen,
+  seenMigrations,
+  Tasks,
+  tasksMigrations,
+} from "@otk/store";
+import { fixture } from "../../support/config.ts";
+import { test } from "../../support/resources.ts";
 
 const metadata = (id: string, parentID?: string): IndexMetadata => ({
   id,
@@ -156,4 +177,149 @@ Deno.test("selectedSessionEntity attaches composerLink and owning taskKey when a
   }, base);
   assertEquals(unassigned.composerLink, "none");
   assertEquals("taskKey" in unassigned, false);
+});
+
+Deno.test("2.468a: selectedSessionMeta, sameSelectionMeta, stripSelectionDecoration, and buildEntityFrame own selection metadata cleanly", () => {
+  const base: EntityState = {
+    kind: "session",
+    id: "ses-1",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const states = {
+    get: (key: string) => (key === "session:ses-1" ? base : undefined),
+    composerLink: () => "running" as const,
+    taskOf: (id: string) => (id === "ses-1" ? "task/t1" : undefined),
+  };
+
+  const none = selectedSessionMeta(states, { epoch: 1 });
+  assertEquals(none, { epoch: 1, sessionID: null });
+
+  const missing = selectedSessionMeta(states, { epoch: 2, selected: "ses-x" });
+  assertEquals(missing, { epoch: 2, sessionID: "ses-x" });
+
+  const present = selectedSessionMeta(states, { epoch: 3, selected: "ses-1" });
+  const expectedPresent = {
+    epoch: 3,
+    sessionID: "ses-1",
+    composerLink: "running" as const,
+    taskKey: "task:task/t1",
+  };
+  assertEquals(present, expectedPresent);
+
+  // sameSelectionMeta compares independent of view epoch.
+  assertEquals(sameSelectionMeta(undefined, none), false);
+  assertEquals(sameSelectionMeta(none, { epoch: 9, sessionID: null }), true);
+  assertEquals(
+    sameSelectionMeta(present, { ...expectedPresent, epoch: 9 }),
+    true,
+  );
+  assertEquals(
+    sameSelectionMeta(present, { ...expectedPresent, composerLink: "none" }),
+    false,
+  );
+  assertEquals(
+    sameSelectionMeta(present, {
+      ...expectedPresent,
+      taskKey: "task:task/t2",
+    }),
+    false,
+  );
+
+  // stripSelectionDecoration strips composerLink/taskKey from session entities only.
+  const project: EntityState = {
+    kind: "project",
+    id: "/p",
+    state: "working",
+    previous: "none",
+    counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+  };
+  const stripped = stripSelectionDecoration({
+    "session:ses-1": { ...base, composerLink: "running", taskKey: "task:t1" },
+    "project:/p": project,
+  });
+  assertEquals(stripped["session:ses-1"], base);
+  assertStrictEquals(stripped["project:/p"], project);
+
+  // buildEntityFrame omits empty non-baseline frames and builds exact baseline/live frames.
+  assertEquals(
+    buildEntityFrame({ generation: "g1", entityRevision: 1 }),
+    undefined,
+  );
+  assertEquals(
+    buildEntityFrame({
+      generation: "g1",
+      entityRevision: 1,
+      baseline: true,
+      selection: none,
+    }),
+    {
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 1,
+      baseline: true,
+      selection: none,
+    },
+  );
+  assertEquals(
+    buildEntityFrame({
+      generation: "g1",
+      entityRevision: 2,
+      entities: { "session:ses-1": base },
+      remove: ["task:task/old"],
+      live: true,
+      selection: present,
+    }),
+    {
+      t: "inbox.entities",
+      generation: "g1",
+      entityRevision: 2,
+      entities: { "session:ses-1": base },
+      remove: ["task:task/old"],
+      live: true,
+      selection: present,
+    },
+  );
+});
+
+test("2.468a: InboxFeature.get includes an existing selected session even before leased admits it", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const index = new IndexStore();
+  index.upsertMetadata(metadata("s-selected"));
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  try {
+    const snap = feature.get(
+      {
+        epoch: 1,
+        directory: "/p",
+        selected: "s-selected",
+        crumbs: [],
+        rows: [],
+      },
+      new Set(),
+    );
+    assertEquals(snap.entities?.["session:s-selected"]?.id, "s-selected");
+  } finally {
+    feature.close();
+    await db.close();
+  }
 });

@@ -55,6 +55,7 @@ import type {
 import {
   createInbox,
   createProjectDirectoryIndex,
+  type EntityOverlayContext,
   type InboxModel,
   inboxPatchChangesRoster,
   projectHierarchy,
@@ -2241,13 +2242,13 @@ export function createServerResources(o: {
     string,
     ReadonlyMap<string, readonly PendingDraftLocation[]>
   >();
-  const syncDraftOverlay = (
+  const recomputeDraftOverlay = (
     id: string,
-    origin: EntityTransition["origin"] = "live",
-  ) => {
-    if (stopped || !o.draftAttention) return;
+    context?: EntityOverlayContext,
+  ): readonly string[] => {
+    if (stopped || !o.draftAttention) return [];
     const model = inboxes.get(id);
-    const snapshot = model?.state.inbox;
+    const snapshot = context?.inbox ?? model?.state.inbox;
     const directoryIndex = createProjectDirectoryIndex(
       snapshot?.summaries ?? {},
     );
@@ -2258,7 +2259,7 @@ export function createServerResources(o: {
       unsentKeys,
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
       baseEntities: snapshot?.entities,
-      tasks: model?.allTasks?.() ?? snapshot?.tasks ?? [],
+      tasks: context?.tasks ?? model?.allTasks?.() ?? snapshot?.tasks ?? [],
       summaries: snapshot?.summaries,
       resolveDirectory: (dir, repoID) => directoryIndex.resolve(dir, repoID),
       projectProgram: (dir) => {
@@ -2277,6 +2278,14 @@ export function createServerResources(o: {
     draftOverlays.set(id, next.counts);
     draftSessionsByProject.set(id, next.byProject);
     draftPendingByProject.set(id, next.pendingByProject);
+    return changed;
+  };
+  const syncDraftOverlay = (
+    id: string,
+    origin: EntityTransition["origin"] = "live",
+  ) => {
+    const changed = recomputeDraftOverlay(id);
+    const model = inboxes.get(id);
     if (model && changed.length) {
       model.entities.observe(changed, origin);
     }
@@ -2299,7 +2308,10 @@ export function createServerResources(o: {
             ? visible.project.directory
             : undefined,
         () => sidecars.connection(id).viewEpoch,
-        () => draftOverlays.get(id),
+        {
+          counts: () => draftOverlays.get(id),
+          recompute: (context) => recomputeDraftOverlay(id, context),
+        },
       );
       inboxes.set(id, model);
       const current = model;
@@ -2316,7 +2328,6 @@ export function createServerResources(o: {
             current.entities.stale(true);
           }
         }
-        syncDraftOverlay(id, "historical");
         for (const cache of tabInputs.values()) {
           if (cache.server !== id) continue;
           if (changes.sessions.some((key) => cache.dependencies.has(key))) {

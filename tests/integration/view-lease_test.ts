@@ -572,10 +572,8 @@ test("out-of-view supervised sessions share the scoped inbox revision without le
     );
     assertEquals(
       client.frames.flatMap((frame) =>
-        frame.t === "inbox.patch"
-          ? frame.ops.filter((op) =>
-            op.op === "entity.remove" && op.key === key
-          )
+        frame.t === "inbox.entities"
+          ? (frame.remove ?? []).filter((removed) => removed === key)
           : []
       ).length,
       2,
@@ -713,17 +711,25 @@ for (const admission of ["attention", "task"]) {
       );
       await client.rpc("prefs.get", {});
       assertEquals(
-        client.frames.slice(at).flatMap((frame) =>
-          frame.t === "inbox.patch"
-            ? frame.ops.filter((op) =>
-              ("sessionID" in op && op.sessionID === child.id) ||
-              (op.op === "entity.upsert" && op.value.kind === "session" &&
-                op.value.id === child.id) ||
-              (op.op === "entity.remove" &&
-                op.key === entityKey("session", child.id))
-            )
-            : []
-        ),
+        client.frames.slice(at).flatMap((frame) => {
+          if (frame.t === "inbox.patch") {
+            return frame.ops.filter((op) =>
+              "sessionID" in op && op.sessionID === child.id
+            );
+          }
+          if (frame.t === "inbox.entities") {
+            const childKey = entityKey("session", child.id);
+            const matches: unknown[] = [];
+            if (frame.entities?.[childKey]) {
+              matches.push(frame.entities[childKey]);
+            }
+            if ((frame.remove ?? []).includes(childKey)) {
+              matches.push({ remove: childKey });
+            }
+            return matches;
+          }
+          return [];
+        }),
         [],
         "unchanged admitted facts must not replay twice",
       );

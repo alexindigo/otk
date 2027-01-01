@@ -47,10 +47,10 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
   };
   const project = { ...value, kind: "project", id: "/p" } as const;
   const startup = {
-    t: "inbox.lamps",
-    epoch: 0,
+    t: "inbox.entities",
     generation: "fresh",
     entityRevision: 2,
+    baseline: true,
     entities: { "project:/p": project },
   } as const;
   try {
@@ -69,7 +69,7 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
       t: "inbox.snapshot",
       generation: "fresh",
       revision: 0,
-      entityRevision: 2,
+      entityRevision: 3,
       inbox: {
         projects: [],
         tasks: [],
@@ -85,11 +85,11 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
     servers.update((s) => s.list[0].status = "connected");
     assertEquals(state(), "none");
     resources.receive("local", {
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "fresh",
-      from: 0,
-      revision: 1,
-      ops: [{ op: "entity.upsert", value }],
+      entityRevision: 4,
+      live: true,
+      entities: { "session:s": value },
     });
     assertEquals(state(), "working");
     servers.update((s) => s.list[0].harness = "reconnecting");
@@ -97,35 +97,33 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
     // received OTK operations and durable unseen terminals can still be fresh.
     assertEquals(state(), "working");
     resources.receive("local", {
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "fresh",
-      from: 1,
-      revision: 2,
-      ops: [{ op: "entity.upsert", value: { ...value, state: "none" } }],
+      entityRevision: 5,
+      live: true,
+      entities: { "session:s": { ...value, state: "none" } },
     });
     assertEquals(state(), "none");
     servers.update((s) => s.list[0].harness = "connected");
     assertEquals(state(), "none");
     resources.receive("local", {
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "fresh",
-      from: 2,
-      revision: 3,
-      ops: [{
-        op: "entity.upsert",
-        value: { ...value, state: "blocked", cause: "question" },
-      }],
+      entityRevision: 6,
+      live: true,
+      entities: {
+        "session:s": { ...value, state: "blocked", cause: "question" },
+      },
     });
     assertEquals(state(), "blocked");
 
     servers.update((s) => s.list[0].status = "reconnecting");
     resources.receive("local", {
-      t: "inbox.selectedEntity",
-      epoch: 0,
+      t: "inbox.entities",
       generation: "fresh",
-      entityRevision: 3,
-      sessionID: value.id,
-      value,
+      entityRevision: 7,
+      entities: { "session:s": value },
+      selection: { epoch: 0, sessionID: value.id },
     });
     assertEquals(store.get("session:s"), value);
     assertEquals(state(), "none");
@@ -139,7 +137,12 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
     assertEquals(store.isStale, true, "A rejected receipt cannot revive lamps");
 
     servers.update((s) => s.list[0].status = "reconnecting");
-    resources.receive("local", { ...startup, entityRevision: 3 });
+    resources.receive("local", {
+      t: "inbox.entities",
+      generation: "fresh",
+      entityRevision: 7,
+      entities: { "project:/p": project },
+    });
     servers.update((s) => s.list[0].status = "connected");
     assertEquals(
       store.isStale,

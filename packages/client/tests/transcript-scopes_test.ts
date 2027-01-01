@@ -385,3 +385,73 @@ Deno.test("distinct cross-project attention edges cannot admit transcript preloa
     f.resources.stop();
   }
 });
+
+Deno.test("2.468a: transcript scopes refreshes tabs and scope demand on inbox.entities frames", () => {
+  const f = shellFixture();
+  const scopes: (readonly string[])[] = [];
+  const originalScope = f.resources.scope.bind(f.resources);
+  f.resources.scope = (project, sessions, target, crumbs) => {
+    scopes.push([...(crumbs ?? [])]);
+    return originalScope(project, sessions, target, crumbs);
+  };
+  const session = {
+    demand() {},
+    transcripts: { preload() {} },
+  } as unknown as ClientSession;
+  const owner = createTranscriptScopes({ resources: f.resources, session });
+  try {
+    f.resources.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      entries: [shellEntry("a"), shellEntry("b")],
+    });
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "g-scopes",
+      revision: 0,
+      entityRevision: 1,
+      inbox: {
+        projects: [],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        entities: {},
+      },
+    });
+    owner.update({
+      project: { sidecarId: "local", directory: "/p" },
+      selected: { sidecarId: "local", sessionID: "a" },
+      screen: true,
+    });
+    const before = scopes.length;
+    f.resources.receive("local", {
+      t: "inbox.entities",
+      generation: "g-scopes",
+      entityRevision: 2,
+      live: true,
+      entities: {
+        "project:/p": {
+          kind: "project",
+          id: "/p",
+          state: "working",
+          previous: "none",
+          counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+        },
+        "session:b": {
+          kind: "session",
+          id: "b",
+          state: "working",
+          previous: "none",
+          opened: true,
+          openedAt: 10,
+          counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
+        },
+      },
+    });
+    assertEquals(scopes.length > before, true);
+  } finally {
+    owner.stop();
+    f.resources.stop();
+  }
+});

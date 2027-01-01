@@ -300,20 +300,23 @@ Deno.test("the session entity's paired outcome reaches finish notifications befo
       t: "inbox.patch",
       generation: "review",
       from: 0,
-      revision: 2,
-      ops: [
-        {
-          op: "entity.upsert",
-          value: sessionEntity("root", {
-            state: "needsYou",
-            terminal: 20,
-            unseen: true,
-            outcome: "failed",
-            terminalOrigin: "live",
-          }),
-        },
-        { op: "finish", sessionID: "root", time: 20 },
-      ],
+      revision: 1,
+      ops: [{ op: "finish", sessionID: "root", time: 20 }],
+    });
+    f.resources.receive("local", {
+      t: "inbox.entities",
+      generation: "review",
+      entityRevision: 1,
+      live: true,
+      entities: {
+        "session:root": sessionEntity("root", {
+          state: "needsYou",
+          terminal: 20,
+          unseen: true,
+          outcome: "failed",
+          terminalOrigin: "live",
+        }),
+      },
     });
     assertEquals(notes.map((note) => [note.title, note.kind]), [[
       "Running session failed for root: The provider reported a failed execution without a reason. Open the session to inspect the provider response before sending a new prompt.",

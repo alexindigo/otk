@@ -125,38 +125,38 @@ Deno.test("projectTaskEntityChanges delivers attended upserts, removes cleared r
   assertEquals(
     projectTaskEntityChanges(
       [
-        { value: { op: "entity.upsert", value: remoteFinished } },
-        { value: { op: "entity.upsert", value: localFinished } },
+        { kind: "upsert", key: remoteKey, value: remoteFinished },
+        { kind: "upsert", key: localKey, value: localFinished },
       ],
       delivered,
       hooks,
     ),
-    [
-      { op: "entity.upsert", value: remoteFinished },
-      { op: "entity.upsert", value: localFinished },
-    ],
+    {
+      entities: { [remoteKey]: remoteFinished, [localKey]: localFinished },
+      remove: [],
+    },
   );
   assertEquals(delivered.has(remoteKey), true);
   assertEquals(delivered.has(localKey), true);
 
-  // Both clear to "none" and leave published set: remote emits entity.remove,
-  // local emits entity.upsert(state="none").
+  // Both clear to "none" and leave published set: remote emits remove,
+  // local emits upsert(state="none").
   published.clear();
   const remoteNone = taskEntity("task/remote", "none");
   const localNone = taskEntity("task/local", "none");
   assertEquals(
     projectTaskEntityChanges(
       [
-        { value: { op: "entity.upsert", value: remoteNone } },
-        { value: { op: "entity.upsert", value: localNone } },
+        { kind: "upsert", key: remoteKey, value: remoteNone },
+        { kind: "upsert", key: localKey, value: localNone },
       ],
       delivered,
       hooks,
     ),
-    [
-      { op: "entity.remove", key: remoteKey },
-      { op: "entity.upsert", value: localNone },
-    ],
+    {
+      entities: { [localKey]: localNone },
+      remove: [remoteKey],
+    },
   );
   assertEquals(delivered.has(remoteKey), false);
   assertEquals(delivered.get(localKey)?.state, "none");
@@ -164,31 +164,31 @@ Deno.test("projectTaskEntityChanges delivers attended upserts, removes cleared r
   // Subsequent quiet remote upsert is dropped.
   assertEquals(
     projectTaskEntityChanges(
-      [{ value: { op: "entity.upsert", value: remoteNone } }],
+      [{ kind: "upsert", key: remoteKey, value: remoteNone }],
       delivered,
       hooks,
     ),
-    [],
+    { entities: {}, remove: [] },
   );
 
-  // Close-triggered entity.remove keeps local task while its state still exists,
+  // Close-triggered remove keeps local task while its state still exists,
   // but retires it once state disappears.
   assertEquals(
     projectTaskEntityChanges(
-      [{ value: { op: "entity.remove", key: localKey } }],
+      [{ kind: "remove", key: localKey }],
       delivered,
       hooks,
     ),
-    [],
+    { entities: {}, remove: [] },
   );
   states.delete(localKey);
   assertEquals(
     projectTaskEntityChanges(
-      [{ value: { op: "entity.remove", key: localKey } }],
+      [{ kind: "remove", key: localKey }],
       delivered,
       hooks,
     ),
-    [{ op: "entity.remove", key: localKey }],
+    { entities: {}, remove: [localKey] },
   );
 });
 

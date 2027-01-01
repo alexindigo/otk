@@ -1218,15 +1218,13 @@ test("the inbox publishes session entities with the snapshot and as lease patche
     index.upsert({ ...entry, activity: { work: keys("run") } });
     await Promise.resolve();
     await Promise.resolve();
-    const ops = frames.flatMap((frame) =>
-      frame.t === "inbox.patch" ? frame.ops : []
-    );
-    const upsert = ops.find((op) =>
-      op.op === "entity.upsert" && op.value.kind === "session" &&
-      op.value.id === entry.id
+    const entityFrame = frames.find((frame) =>
+      frame.t === "inbox.entities" && frame.entities?.[key] !== undefined
     );
     assertEquals(
-      upsert?.op === "entity.upsert" ? upsert.value.state : undefined,
+      entityFrame?.t === "inbox.entities"
+        ? entityFrame.entities?.[key]?.state
+        : undefined,
       "working",
     );
     const terminal = 10;
@@ -1371,12 +1369,8 @@ test("the inbox leases one task identity independently of D8, and refreshes its 
     assertEquals(get()?.state, "blocked");
     assertEquals(
       frames.some((frame) =>
-        frame.t === "inbox.patch" &&
-        frame.ops.some((op) =>
-          op.op === "entity.upsert" &&
-          op.value.id === taskEntityID("task", task.id) &&
-          op.value.state === "blocked"
-        )
+        frame.t === "inbox.entities" &&
+        frame.entities?.[key]?.state === "blocked"
       ),
       true,
     );

@@ -190,13 +190,77 @@ export interface ConnectionRequests {
   };
 }
 /** Decide whether an incoming view lease requires a fresh inbox.snapshot
- * baseline: true before the first baseline or whenever directory changes. */
+ * baseline: true before the first baseline, while InboxDelivery awaits a
+ * rebaseline, or whenever directory changes. */
 export function shouldRunInboxSnapshot(
   hasInboxSnapshot: boolean,
   snapshotDirectory: string | undefined,
   nextDirectory: string | undefined,
+  needsRebaseline = false,
 ): boolean {
-  return !hasInboxSnapshot || nextDirectory !== snapshotDirectory;
+  return !hasInboxSnapshot || needsRebaseline ||
+    nextDirectory !== snapshotDirectory;
+}
+
+export type SnapshotMode = "full" | "onlyInbox" | "skipInbox";
+
+/** Coalesce a pending snapshot mode with an incoming request without losing
+ * either an inbox rebaseline or non-inbox view snapshots / view.ready. */
+export function mergeSnapshotMode(
+  current: SnapshotMode | undefined,
+  incoming: SnapshotMode,
+): SnapshotMode {
+  if (!current || current === incoming) return incoming;
+  return "full";
+}
+
+export interface SnapshotPassResult {
+  readonly superseded: boolean;
+}
+
+export interface ConnectionSnapshots {
+  run(mode: SnapshotMode): Promise<void>;
+}
+
+/** Serialize all snapshot and InboxDelivery rebaseline runs on one connection
+ * so at most one pass is active at a time, coalescing overlapping requests.
+ * Auto-retries `"onlyInbox"` ONLY when a pass was superseded by a newer view
+ * epoch or ran as `"skipInbox"` while `needsRebaseline` remained true,
+ * guaranteeing forward progress with zero possibility of spinning. */
+export function createConnectionSnapshots(o: {
+  aborted(): boolean;
+  needsRebaseline(): boolean;
+  execute(mode: SnapshotMode): Promise<SnapshotPassResult>;
+}): ConnectionSnapshots {
+  let active: Promise<void> | undefined;
+  let pending: SnapshotMode | undefined;
+  const drain = async () => {
+    while (!o.aborted()) {
+      const mode = pending;
+      if (!mode) return;
+      pending = undefined;
+      const { superseded } = await o.execute(mode);
+      if (o.aborted()) return;
+      if (
+        !pending && o.needsRebaseline() &&
+        (superseded || mode === "skipInbox")
+      ) {
+        pending = "onlyInbox";
+      }
+    }
+  };
+  return {
+    run(mode) {
+      if (o.aborted()) return Promise.resolve();
+      pending = mergeSnapshotMode(pending, mode);
+      if (!active) {
+        active = drain().finally(() => {
+          active = undefined;
+        });
+      }
+      return active;
+    },
+  };
 }
 
 /** Socket recipients own delivery and leases, never action execution. */
@@ -1127,7 +1191,7 @@ export class Connections {
     };
     const inbox = new InboxDelivery({
       wake: () => c.outbox.bulkAvailable(),
-      rebaseline: () => void snapshots("onlyInbox"),
+      rebaseline: () => void snapshotRunner.run("onlyInbox"),
       watchCredit: () => {
         const timer = setTimeout(
           () => retire("Inbox credit unavailable"),
@@ -1203,11 +1267,12 @@ export class Connections {
     }
     let hasInboxSnapshot = false;
     let inboxSnapshotDirectory: string | undefined;
-    const snapshots = async (
-      mode: "full" | "onlyInbox" | "skipInbox" = "full",
-    ) => {
+    const snapshotInboxSources = new WeakSet<FrameSource>();
+    const executeSnapshotPass = async (
+      mode: SnapshotMode,
+    ): Promise<SnapshotPassResult> => {
       const onlyInbox = mode === "onlyInbox";
-      const skipInbox = mode === "skipInbox";
+      const skipInbox = mode === "skipInbox" && !inbox.needsRebaseline;
       const epoch = c.view.epoch;
       const directory = c.view.directory;
       const current = () =>
@@ -1242,20 +1307,27 @@ export class Connections {
             await source.inboxSnapshot(controller.signal, (wire) => {
               if (current()) offer(wire);
             });
-            if (!current()) return;
+            if (!current()) return { superseded: true };
             continue;
           }
-          if (!source.snapshot || onlyInbox) continue;
+          if (
+            !source.snapshot ||
+            (onlyInbox && !snapshotInboxSources.has(source))
+          ) continue;
           const frame = await source.snapshot(controller.signal);
-          if (!current()) return;
+          if (!current()) return { superseded: true };
           if (frame.t === "inbox.snapshot") {
+            snapshotInboxSources.add(source);
             if (!skipInbox) offer([JSON.stringify({ ...frame, epoch })]);
-          } else this.#send(c, { ...frame, epoch });
+          } else if (!onlyInbox) {
+            this.#send(c, { ...frame, epoch });
+          }
         }
         othersInstalled = true;
         ready();
+        return { superseded: false };
       } catch (cause) {
-        if (!current()) return;
+        if (!current()) return { superseded: true };
         publicFailure(
           cause,
           (id, error) => this.requests.diagnostic?.("view.snapshot", id, error),
@@ -1263,8 +1335,14 @@ export class Connections {
         // The baseline is incomplete. Retire its leases and let the client
         // reconnect through its ordinary recovery path, never acknowledge it.
         retire("View snapshot unavailable");
+        return { superseded: false };
       }
     };
+    const snapshotRunner = createConnectionSnapshots({
+      aborted: () => controller.signal.aborted,
+      needsRebaseline: () => inbox.needsRebaseline,
+      execute: executeSnapshotPass,
+    });
     let selectionGeneration = 0;
     const changed = () => {
       for (const source of c.sources) source.viewChanged?.();
@@ -1464,7 +1542,7 @@ export class Connections {
           this.#send(c, this.#harnessFrame());
           c.index.snapshot();
           this.#send(c, this.#prefsFrame());
-          await snapshots();
+          await snapshotRunner.run("full");
           return;
         }
         if (
@@ -1544,10 +1622,11 @@ export class Connections {
             hasInboxSnapshot,
             inboxSnapshotDirectory,
             next.directory,
+            inbox.needsRebaseline,
           );
           changed();
           c.index.refresh();
-          await snapshots(runInbox ? "full" : "skipInbox");
+          await snapshotRunner.run(runInbox ? "full" : "skipInbox");
         } else if (frame.t === "subscribe" || frame.t === "unsubscribe") {
           const id = sessionID(raw)!;
           this.requests.requested?.();

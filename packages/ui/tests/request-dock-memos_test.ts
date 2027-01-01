@@ -118,11 +118,11 @@ function verifyDockIdentity(): void {
   let revision = 0;
   const publish = (value: EntityState) =>
     inbox.receive({
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: "one",
-      from: revision,
-      revision: ++revision,
-      ops: [{ op: "entity.upsert", value }],
+      entityRevision: ++revision,
+      live: true,
+      entities: { [`${value.kind}:${value.id}`]: value },
     });
   const { attention } = connection;
   const after = <T>(read: () => T, change: () => void): T => {

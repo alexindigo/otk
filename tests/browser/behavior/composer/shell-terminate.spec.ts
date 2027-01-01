@@ -19,17 +19,16 @@ function entityValues(frames: readonly Frame[]): EntityState[] {
         )
       ) values.set(key, value);
     }
-    if (frame.t === "inbox.patch") {
+    if (frame.t === "inbox.entities") {
+      if (frame.baseline) values.clear();
       for (
-        const op of frame.ops as Array<
-          { op: string; value?: EntityState; key?: string }
-        >
+        const [key, value] of Object.entries(
+          (frame.entities ?? {}) as Record<string, EntityState>,
+        )
       ) {
-        if (op.op === "entity.upsert" && op.value) {
-          values.set(`${op.value.kind}:${op.value.id}`, op.value);
-        }
-        if (op.op === "entity.remove" && op.key) values.delete(op.key);
+        values.set(key, value);
       }
+      for (const key of (frame.remove ?? []) as string[]) values.delete(key);
     }
   }
   return [...values.values()];

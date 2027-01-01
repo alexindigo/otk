@@ -6,9 +6,9 @@ import {
   type EntityKind,
   entityRequiresVisibility,
   type EntityState,
-  type InboxOp,
   type InboxSnapshot,
   parseEntityKey,
+  type ServerFrame,
 } from "../mod.ts";
 
 const counts = { blocked: 1, working: 0, finished: 0, unseen: 0 };
@@ -117,12 +117,16 @@ Deno.test("entity state inbox contract retains request identity evidence without
     pathTemplates: [],
     entities: { [key]: entity },
   };
-  const ops: InboxOp[] = [{ op: "entity.upsert", value: entity }, {
-    op: "entity.remove",
-    key,
-  }];
+  const frame: Extract<ServerFrame, { t: "inbox.entities" }> = {
+    t: "inbox.entities",
+    generation: "test",
+    entityRevision: 1,
+    entities: { [key]: entity },
+    remove: [key],
+    live: true,
+  };
   assertEquals(JSON.parse(JSON.stringify(inbox)).entities[key], entity);
-  assertEquals(JSON.parse(JSON.stringify(ops)), ops);
+  assertEquals(JSON.parse(JSON.stringify(frame)), frame);
   assertEquals(
     entity.evidence?.requests?.permissions.map((request) => request.arrivedAt),
     [0, 300],

@@ -240,7 +240,18 @@ test("sessions.sidebar-a2-no-jump-on-reload", tags, async ({
         releasePrefs = () => browser.send(raw);
         return;
       }
-      const next = transform(frame);
+      const next = frame.t === "inbox.entities" && frame.entities?.[key]
+        ? {
+          ...frame,
+          entities: {
+            ...frame.entities,
+            [key]: {
+              ...frame.entities[key],
+              stateSince: eightDaysFourteenHoursAgo,
+            },
+          },
+        }
+        : transform(frame);
       browser.send(next === frame ? raw : JSON.stringify(next));
     });
   });

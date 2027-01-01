@@ -100,7 +100,7 @@ export function createTranscriptScopes(
         if (resources.indexChanges(server)?.metadata.length) update();
       } else if (
         frame.t === "inbox.snapshot" || frame.t === "inbox.patch" ||
-        frame.t === "approvals"
+        frame.t === "inbox.entities" || frame.t === "approvals"
       ) update();
     },
   });

@@ -834,7 +834,6 @@ async function eventMatrix(
     const kind of [
       "welcome",
       "view.ready",
-      "inbox.selectedEntity",
       "load.chunk",
       "prefs",
       "request.accepted",
@@ -842,23 +841,6 @@ async function eventMatrix(
       "request.result",
     ] as const
   ) replay(kind);
-  // An idle fixture may never have had an active lamp during its startup.
-  add("inbox.lamps", () =>
-    captured("inbox.lamps").at(-1) ?? {
-      t: "inbox.lamps",
-      epoch: inbox.epoch ?? 0,
-      generation: inbox.generation,
-      entityRevision: inbox.entityRevision ?? 0,
-      entities: {
-        [`project:${entry.directory}`]: {
-          kind: "project",
-          id: entry.directory,
-          state: "working",
-          previous: "none",
-          counts: { blocked: 0, working: 1, finished: 0, unseen: 0 },
-        },
-      },
-    });
 
   // A receipt for a still-live RPC may legitimately change the UI. Use a
   // captured terminal result to prove that this request was already retired.
@@ -1181,13 +1163,6 @@ async function eventMatrix(
     baselineRevision = patch.revision;
     for (const op of patch.ops) {
       switch (op.op) {
-        case "entity.upsert":
-          (currentInbox.entities ??= {})[`${op.value.kind}:${op.value.id}`] =
-            op.value;
-          break;
-        case "entity.remove":
-          delete currentInbox.entities?.[op.key];
-          break;
         case "project.upsert":
           currentInbox.projects = [
             ...currentInbox.projects.filter(({ directory }) =>
@@ -1241,6 +1216,19 @@ async function eventMatrix(
       delete currentInbox.summaries?.[directory];
     }
   }
+  for (const frame of captured("inbox.entities")) {
+    if (frame.generation !== inbox.generation) continue;
+    if (frame.baseline) {
+      currentInbox.entities = { ...(frame.entities ?? {}) };
+      continue;
+    }
+    for (const [key, value] of Object.entries(frame.entities ?? {})) {
+      (currentInbox.entities ??= {})[key] = value;
+    }
+    for (const key of frame.remove ?? []) {
+      delete currentInbox.entities?.[key];
+    }
+  }
   const helperEntity = currentInbox.entities?.[`session:${helper}`];
   if (!helperEntity) throw new Error("Missing helper entity in inbox");
   const helperRows = [
@@ -1250,18 +1238,17 @@ async function eventMatrix(
   ];
   const entityRevision = Math.max(
     inbox.entityRevision ?? 0,
-    ...captured("inbox.patch").map((patch) => patch.entityRevision ?? 0),
+    ...captured("inbox.entities").map((frame) => frame.entityRevision),
   );
-  add("inbox.patch:helper", (i) => {
+  add("inbox.entities", (i) => {
     const value = { ...helperEntity, terminal: now - (i + 1) * 60_000 };
     currentInbox.entities![`session:${helper}`] = value;
     return {
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: inbox.generation,
-      from: inboxRev,
-      revision: ++inboxRev,
       entityRevision: entityRevision + i + 1,
-      ops: [{ op: "entity.upsert", value }],
+      live: true,
+      entities: { [`session:${helper}`]: value },
     };
   }, helperRows);
   add(
@@ -1313,8 +1300,7 @@ async function eventMatrix(
     "index.snapshot": true,
     "inbox.fragment": true,
     "inbox.patch": true,
-    "inbox.selectedEntity": true,
-    "inbox.lamps": true,
+    "inbox.entities": true,
     "inbox.snapshot": true,
     "inbox.summaries": true,
     "inbox.opened": true,

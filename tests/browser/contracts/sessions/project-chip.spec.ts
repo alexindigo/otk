@@ -45,12 +45,17 @@ test("sessions.project-lamp-row-header-share-the-project-publication", {
   const snapshot = [...frames].reverse().find((frame) =>
     frame.t === "inbox.snapshot"
   )!;
-  const patches = frames.slice(frames.lastIndexOf(snapshot) + 1).filter(
-    (frame) => frame.t === "inbox.patch",
+  let entityRevision = Math.max(
+    snapshot.entityRevision ?? 0,
+    ...frames.flatMap((frame) =>
+      frame.t === "inbox.entities" && frame.generation === snapshot.generation
+        ? [frame.entityRevision]
+        : []
+    ),
   );
-  let revision = patches.at(-1)?.revision ?? snapshot.revision;
   socket.hold((frame) =>
-    frame.t === "inbox.snapshot" || frame.t === "inbox.patch"
+    frame.t === "inbox.snapshot" || frame.t === "inbox.patch" ||
+    frame.t === "inbox.entities"
   );
   const cases: {
     state: EntityState["state"];
@@ -75,13 +80,12 @@ test("sessions.project-lamp-row-header-share-the-project-publication", {
   ];
   for (const value of cases) {
     socket.fault({
-      t: "inbox.patch",
+      t: "inbox.entities",
       generation: snapshot.generation,
-      from: revision,
-      revision: ++revision,
-      ops: [{
-        op: "entity.upsert",
-        value: {
+      entityRevision: ++entityRevision,
+      live: true,
+      entities: {
+        [`project:${state.directory}`]: {
           kind: "project",
           id: state.directory,
           state: value.state,
@@ -95,7 +99,7 @@ test("sessions.project-lamp-row-header-share-the-project-publication", {
             unseen: value.unseen ? 1 : 0,
           },
         },
-      }],
+      },
     });
     const ring = value.running && value.state !== "working";
     for (const light of [row, header]) {
@@ -107,7 +111,7 @@ test("sessions.project-lamp-row-header-share-the-project-publication", {
   }
   socket.hold((frame) =>
     frame.t === "welcome" || frame.t === "inbox.snapshot" ||
-    frame.t === "inbox.patch"
+    frame.t === "inbox.patch" || frame.t === "inbox.entities"
   );
   socket.close();
   for (const light of [row, header]) {

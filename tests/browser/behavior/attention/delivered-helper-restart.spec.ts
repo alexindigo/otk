@@ -64,12 +64,14 @@ function observeInbox(page: Page, references: string[]) {
         if (frame.t === "inbox.snapshot") {
           inbox.entities = { ...frame.inbox.entities };
           inbox.summaries = { ...frame.inbox.summaries };
-        } else if (frame.t === "inbox.patch") {
-          for (const op of frame.ops) {
-            if (op.op === "entity.upsert") {
-              inbox.entities![`${op.value.kind}:${op.value.id}`] = op.value;
+        } else if (frame.t === "inbox.entities") {
+          if (frame.baseline) {
+            inbox.entities = { ...(frame.entities ?? {}) };
+          } else {
+            for (const [key, value] of Object.entries(frame.entities ?? {})) {
+              inbox.entities![key] = value;
             }
-            if (op.op === "entity.remove") delete inbox.entities![op.key];
+            for (const key of frame.remove ?? []) delete inbox.entities![key];
           }
         } else if (frame.t === "inbox.summaries") {
           for (const summary of frame.summaries) {
