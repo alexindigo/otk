@@ -55,6 +55,13 @@ export function classifyFileFactSettlement(
     : "failed";
 }
 
+/** Re-check absent, outside-root, and non-previewable file stats after a root grant. */
+export function shouldRevalidateFileStatOnRootChange(fact: FileFact): boolean {
+  return fact.status === "absent" ||
+    (fact.status === "file" &&
+      (fact.outside === true || fact.preview === "none"));
+}
+
 const keyFor = (sessionID: string, path: string) => `${sessionID}\0${path}`;
 type Demand = {
   key: string;
@@ -95,10 +102,7 @@ export function createFileFacts(
     fact: stat.fact,
     invalidate: stat.invalidate,
     invalidateRoots() {
-      stat.invalidateMatching((fact) =>
-        fact.status === "absent" ||
-        (fact.status === "file" && fact.preview === "none")
-      );
+      stat.invalidateMatching(shouldRevalidateFileStatOnRootChange);
       images.invalidateMatching((fact) =>
         fact.status === "unavailable" &&
         (fact.reason === "outside" || fact.reason === "missing")

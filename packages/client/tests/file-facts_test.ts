@@ -5,7 +5,10 @@ import {
   type InlineImageFact,
   MAX_STAT_PATHS,
 } from "@otk/protocol";
-import { createFileFacts } from "../file-facts.ts";
+import {
+  createFileFacts,
+  shouldRevalidateFileStatOnRootChange,
+} from "../file-facts.ts";
 import { RequestFailure } from "../failures.ts";
 
 const found = (path: string): FileFact => ({
@@ -292,4 +295,175 @@ Deno.test("invalidateRoots re-fetches outside/missing images and none/absent sta
   blockedImg.release();
   readyStat.release();
   blockedStat.release();
+});
+
+Deno.test("shouldRevalidateFileStatOnRootChange covers absent, outside, and non-previewable files", () => {
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({ path: "a", status: "absent" }),
+    true,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({ path: "a", status: "unknown" }),
+    false,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({
+      path: "dir",
+      status: "directory",
+      resolved: "/dir",
+      size: 0,
+      preview: "none",
+    }),
+    false,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({
+      path: "ok.txt",
+      status: "file",
+      resolved: "/ok.txt",
+      size: 10,
+      preview: "text",
+    }),
+    false,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({
+      path: "ok.png",
+      status: "file",
+      resolved: "/ok.png",
+      size: 10,
+      preview: "image",
+    }),
+    false,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({
+      path: "inside.pdf",
+      status: "file",
+      resolved: "/inside.pdf",
+      size: 10,
+      preview: "none",
+    }),
+    true,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({
+      path: "outside.pdf",
+      status: "file",
+      resolved: "/outside.pdf",
+      size: 10,
+      preview: "none",
+      outside: true,
+      grantFolder: "/",
+    }),
+    true,
+  );
+  assertEquals(
+    shouldRevalidateFileStatOnRootChange({
+      path: "outside.txt",
+      status: "file",
+      resolved: "/outside.txt",
+      size: 10,
+      preview: "text",
+      outside: true,
+    }),
+    true,
+  );
+});
+
+Deno.test("invalidateRoots refreshes outside PDF and text stats to clear outside and grantFolder without refetching allowed stats", async () => {
+  const f = fixture();
+  let granted = false;
+  f.answer((paths) =>
+    paths.map((path) => {
+      if (path === "inside.txt") return found(path);
+      if (path === "outside.pdf") {
+        return granted
+          ? {
+            path,
+            status: "file",
+            resolved: "/Downloads/outside.pdf",
+            size: 100,
+            preview: "none",
+          }
+          : {
+            path,
+            status: "file",
+            resolved: "/Downloads/outside.pdf",
+            size: 100,
+            preview: "none",
+            outside: true,
+            grantFolder: "/Downloads",
+          };
+      }
+      return granted
+        ? {
+          path,
+          status: "file",
+          resolved: "/Downloads/outside.md",
+          size: 20,
+          preview: "text",
+        }
+        : {
+          path,
+          status: "file",
+          resolved: "/Downloads/outside.md",
+          size: 20,
+          preview: "none",
+          outside: true,
+          grantFolder: "/Downloads",
+        };
+    })
+  );
+
+  const inside = f.facts.fact("s", "inside.txt");
+  const outsidePdf = f.facts.fact("s", "outside.pdf");
+  const outsideText = f.facts.fact("s", "outside.md");
+  await f.flush();
+
+  assertEquals(outsidePdf(), {
+    path: "outside.pdf",
+    status: "file",
+    resolved: "/Downloads/outside.pdf",
+    size: 100,
+    preview: "none",
+    outside: true,
+    grantFolder: "/Downloads",
+  });
+  assertEquals(outsideText(), {
+    path: "outside.md",
+    status: "file",
+    resolved: "/Downloads/outside.md",
+    size: 20,
+    preview: "none",
+    outside: true,
+    grantFolder: "/Downloads",
+  });
+
+  granted = true;
+  f.facts.invalidateRoots();
+  await f.flush();
+
+  assertEquals(f.calls, [
+    { sessionID: "s", paths: ["inside.txt", "outside.pdf", "outside.md"] },
+    { sessionID: "s", paths: ["outside.pdf", "outside.md"] },
+  ]);
+  assertEquals(outsidePdf(), {
+    path: "outside.pdf",
+    status: "file",
+    resolved: "/Downloads/outside.pdf",
+    size: 100,
+    preview: "none",
+  });
+  assertEquals(outsideText(), {
+    path: "outside.md",
+    status: "file",
+    resolved: "/Downloads/outside.md",
+    size: 20,
+    preview: "text",
+  });
+
+  inside.release();
+  outsidePdf.release();
+  outsideText.release();
 });

@@ -327,7 +327,7 @@ test("file.roots.grant unlocks scoped inline images, previews, and local files a
 
     // Sibling session in same project remains blocked for session-scoped grant
     const [factBBlocked] = await client.rpc<
-      { path: string; status: string; reason?: string }[]
+      { path: string; status: string; reason?: string; grantFolder?: string }[]
     >("file.images", {
       sessionID: sessionB,
       paths: [imgSession],
@@ -336,6 +336,7 @@ test("file.roots.grant unlocks scoped inline images, previews, and local files a
       path: imgSession,
       status: "unavailable",
       reason: "outside",
+      grantFolder: folderSession,
     });
     assertEquals((await inlineGet(sessionB, imgSession)).status, 403);
 
