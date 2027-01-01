@@ -6,18 +6,157 @@ export interface DeliveryScalar {
   id: string;
   delivered: Omit<DeliveryReceiptFact, "parentID"> & { parentID: string };
 }
+export interface PendingDeliveryReceipt {
+  id: string;
+  receipt: string;
+}
+export type WitnessOutcome =
+  | "missing"
+  | "non_delivery"
+  | "joined"
+  | "pending";
+export type DeliveryScanIntent = "check" | "tail" | "full";
+
 export interface DeliveryScan {
   cursor: string;
   complete: boolean;
   updates: DeliveryScalar[];
   /** Stronger receipt evidence can rule out a previous join. */
   revalidated?: readonly string[];
+  /** Unjoined subagent receipts or non-terminal in-progress tool calls. */
+  pending?: readonly PendingDeliveryReceipt[];
+  /** Previously pending receipts that disappeared or reached a terminal non-delivery state. */
+  dropped?: readonly string[];
+  /** Explicit classification for single-witness scans. */
+  witnessOutcome?: WitnessOutcome;
 }
 export interface DeliveryPage {
   updates: DeliveryScalar[];
   reset?: boolean;
   invalidated?: string[];
   after?: string;
+  /** Explicit classification for single-witness record() calls. */
+  witnessOutcome?: WitnessOutcome;
+}
+export interface DeliveryScanRow {
+  source: unknown;
+  revision: unknown;
+  cursor: unknown;
+  complete: unknown;
+}
+export interface DeliveryStepPlan {
+  mode:
+    | "replay"
+    | "pending"
+    | "pending_before_tail"
+    | "resume"
+    | "tail"
+    | "full";
+  cursor: string;
+  reset: boolean;
+  clearRows: boolean;
+  pendingAfter?: string;
+}
+
+const PENDING_PREFIX = "pending:";
+const PENDING_TAIL_PREFIX = "pending-tail:";
+
+/** Normalize explicit intent or legacy refresh/full flags to one ScanIntent. */
+export function resolveScanIntent(
+  input: { intent?: DeliveryScanIntent; refresh?: boolean; full?: boolean },
+): DeliveryScanIntent {
+  if (input.intent) return input.intent;
+  if (input.full) return "full";
+  if (input.refresh) return "tail";
+  return "check";
+}
+
+/** Decide the single bounded (<= limit) operation for DeliveryIndex.step.
+ * Never combines pending re-evaluation and tail cursor scanning in one step. */
+export function decideDeliveryStep(
+  stored: DeliveryScanRow | undefined,
+  source: string,
+  revision: number,
+  input: {
+    after?: string;
+    intent?: DeliveryScanIntent;
+    refresh?: boolean;
+    full?: boolean;
+  },
+  hasPending = false,
+): DeliveryStepPlan {
+  const sourceChanged = !!stored && stored.source !== source;
+  if (!stored || sourceChanged) {
+    return { mode: "full", cursor: "", reset: true, clearRows: sourceChanged };
+  }
+  const intent = resolveScanIntent(input);
+  if (input.after === undefined && intent === "full") {
+    return { mode: "full", cursor: "", reset: true, clearRows: false };
+  }
+  if (input.after?.startsWith(PENDING_TAIL_PREFIX)) {
+    return {
+      mode: "pending_before_tail",
+      cursor: String(stored.cursor),
+      reset: false,
+      clearRows: false,
+      pendingAfter: input.after.slice(PENDING_TAIL_PREFIX.length),
+    };
+  }
+  if (input.after === "tail") {
+    return {
+      mode: "tail",
+      cursor: String(stored.cursor),
+      reset: false,
+      clearRows: false,
+    };
+  }
+  if (input.after?.startsWith(PENDING_PREFIX)) {
+    return {
+      mode: "pending",
+      cursor: "",
+      reset: false,
+      clearRows: false,
+      pendingAfter: input.after.slice(PENDING_PREFIX.length),
+    };
+  }
+  if (!stored.complete) {
+    return {
+      mode: "resume",
+      cursor: String(stored.cursor),
+      reset: false,
+      clearRows: false,
+    };
+  }
+  if (
+    input.after === undefined &&
+    (stored.revision !== revision || intent === "tail")
+  ) {
+    if (hasPending) {
+      return {
+        mode: "pending_before_tail",
+        cursor: String(stored.cursor),
+        reset: true,
+        clearRows: false,
+        pendingAfter: "",
+      };
+    }
+    return {
+      mode: "tail",
+      cursor: String(stored.cursor),
+      reset: true,
+      clearRows: false,
+    };
+  }
+  if (input.after === undefined && hasPending) {
+    return {
+      mode: "pending",
+      cursor: "",
+      reset: false,
+      clearRows: false,
+      pendingAfter: "",
+    };
+  }
+  return { mode: "replay", cursor: "", reset: false, clearRows: false };
 }
 
 /** Rebuildable scalar index for receipts proved from V2's native storage. */
@@ -41,8 +180,13 @@ export class DeliveryIndex {
     revision: number,
     page: DeliveryScan,
   ): DeliveryPage {
-    if (!page.updates.length && !page.revalidated?.length) {
-      return { updates: [] };
+    const outcome = page.witnessOutcome
+      ? { witnessOutcome: page.witnessOutcome }
+      : {};
+    if (
+      !page.updates.length && !page.revalidated?.length && !page.pending?.length
+    ) {
+      return { updates: [], ...outcome };
     }
     const table = this.table;
     return this.transaction(() => {
@@ -62,31 +206,113 @@ export class DeliveryIndex {
         updates: page.updates,
         reset,
         invalidated: this.#write(parentID, page),
+        ...outcome,
       };
     });
   }
+  #hasPending(parentID: string): boolean {
+    return this.sql.prepare(
+      `SELECT 1 FROM ${this.table} WHERE parent_id=? AND run_id IS NULL LIMIT 1`,
+    ).get(parentID) !== undefined;
+  }
+  #pendingReceipts(parentID: string, after: string, limit: number): string[] {
+    return this.sql.prepare(
+      `SELECT receipt FROM ${this.table} WHERE parent_id=? AND run_id IS NULL AND receipt>? ORDER BY receipt LIMIT ?`,
+    ).all(parentID, after, limit).map((row) => String(row.receipt));
+  }
   step(
-    input: { parentID: string; after?: string; refresh?: boolean },
+    input: {
+      parentID: string;
+      after?: string;
+      refresh?: boolean;
+      full?: boolean;
+      intent?: DeliveryScanIntent;
+    },
     source: string,
     revision: number,
     scan: (cursor: string) => DeliveryScan,
+    recheckPending?: (receipts: readonly string[]) => DeliveryScan,
   ): DeliveryPage {
     const table = this.table;
     const stored = this.sql.prepare(
       `SELECT * FROM ${table}_scan WHERE parent_id=?`,
-    ).get(input.parentID);
-    // A credited scan owns its cursor until it reaches the tail. The parent's
-    // mutable revision is an invalidation for the next pass, not a generation
-    // change for the active pass. Otherwise a busy parent can starve discovery
-    // even though every requested page has successfully run.
-    const reset = !stored || stored.source !== source || !!stored.complete &&
-        input.after === undefined &&
-        (stored.revision !== revision || input.refresh);
-    const cursor = reset ? "" : String(stored.cursor);
-    if (reset || !stored.complete) {
-      const page = scan(cursor);
+    ).get(input.parentID) as DeliveryScanRow | undefined;
+    const hasPending = recheckPending !== undefined &&
+      input.after === undefined &&
+      this.#hasPending(input.parentID);
+    let plan = decideDeliveryStep(stored, source, revision, input, hasPending);
+    if (plan.mode === "pending_before_tail") {
+      const batch = recheckPending
+        ? this.#pendingReceipts(
+          input.parentID,
+          plan.pendingAfter ?? "",
+          this.limit,
+        )
+        : [];
+      if (batch.length > 0 && recheckPending) {
+        const rechecked = recheckPending(batch);
+        const invalidated = this.transaction(() =>
+          this.#write(input.parentID, rechecked)
+        );
+        return {
+          updates: rechecked.updates,
+          reset: plan.reset,
+          ...(invalidated.length ? { invalidated } : {}),
+          after: batch.length === this.limit
+            ? `${PENDING_TAIL_PREFIX}${batch.at(-1)!}`
+            : "tail",
+        };
+      }
+      plan = {
+        mode: "tail",
+        cursor: plan.cursor,
+        reset: plan.reset,
+        clearRows: false,
+      };
+    }
+    if (plan.mode === "pending") {
+      const batch = recheckPending
+        ? this.#pendingReceipts(
+          input.parentID,
+          plan.pendingAfter ?? "",
+          this.limit,
+        )
+        : [];
+      if (batch.length > 0 && recheckPending) {
+        const rechecked = recheckPending(batch);
+        const invalidated = this.transaction(() =>
+          this.#write(input.parentID, rechecked)
+        );
+        return {
+          updates: rechecked.updates,
+          ...(invalidated.length ? { invalidated } : {}),
+          after: batch.length === this.limit
+            ? `${PENDING_PREFIX}${batch.at(-1)!}`
+            : "scan",
+        };
+      }
+      if (stored && !stored.complete) {
+        plan = {
+          mode: "resume",
+          cursor: String(stored.cursor),
+          reset: false,
+          clearRows: false,
+        };
+      } else {
+        plan = { mode: "replay", cursor: "", reset: false, clearRows: false };
+      }
+    }
+    if (
+      plan.mode === "full" || plan.mode === "resume" || plan.mode === "tail"
+    ) {
+      const checkPendingAfter = plan.mode === "resume" ||
+        (plan.mode === "full" && !plan.clearRows);
+      const hadPendingBefore = checkPendingAfter &&
+        recheckPending !== undefined &&
+        this.#hasPending(input.parentID);
+      const page = scan(plan.cursor);
       const invalidated = this.transaction(() => {
-        if (stored && stored.source !== source) {
+        if (plan.clearRows) {
           this.sql.prepare(`DELETE FROM ${table} WHERE parent_id=?`).run(
             input.parentID,
           );
@@ -97,25 +323,35 @@ export class DeliveryIndex {
         ).run(
           input.parentID,
           source,
-          reset ? revision : stored.revision,
+          plan.mode === "resume" ? Number(stored!.revision) : revision,
           page.cursor,
           Number(page.complete),
         );
         return invalidated;
       });
+      const after = checkPendingAfter && page.complete && hadPendingBefore
+        ? PENDING_PREFIX
+        : "scan";
       return {
         updates: page.updates,
-        reset: !!reset,
+        reset: plan.reset,
         ...(invalidated.length ? { invalidated } : {}),
-        after: "scan",
+        after,
       };
     }
+    const replayAfter = input.after === undefined ||
+        input.after === "scan" ||
+        input.after === "tail" ||
+        input.after.startsWith(PENDING_PREFIX) ||
+        input.after.startsWith(PENDING_TAIL_PREFIX)
+      ? ""
+      : input.after;
     const rows = this.sql.prepare(
       `SELECT child_id,terminal,receipt,run_id FROM ${table} d WHERE parent_id=? AND child_id>? AND run_id IS NOT NULL
        AND receipt=(SELECT receipt FROM ${table} WHERE parent_id=d.parent_id AND child_id=d.child_id AND run_id IS NOT NULL ORDER BY terminal DESC,run_id DESC,receipt LIMIT 1) ORDER BY child_id LIMIT ?`,
     ).all(
       input.parentID,
-      input.after === "scan" ? "" : input.after ?? "",
+      replayAfter,
       this.limit,
     );
     return {
@@ -166,6 +402,22 @@ export class DeliveryIndex {
         `UPDATE ${table} SET run_id=NULL WHERE parent_id=? AND receipt=? AND run_id IS NOT NULL RETURNING child_id`,
       ).get(parentID, receipt);
       if (typeof row?.child_id === "string") invalidated.add(row.child_id);
+    }
+    if (page.pending?.length) {
+      const insertPending = this.sql.prepare(
+        `INSERT OR IGNORE INTO ${table}(parent_id,receipt,child_id,terminal,run_id) VALUES(?,?,?,0,NULL)`,
+      );
+      for (const { id, receipt } of page.pending) {
+        insertPending.run(parentID, receipt, id);
+      }
+    }
+    if (page.dropped?.length) {
+      const dropPending = this.sql.prepare(
+        `DELETE FROM ${table} WHERE parent_id=? AND receipt=? AND run_id IS NULL`,
+      );
+      for (const receipt of page.dropped) {
+        dropPending.run(parentID, receipt);
+      }
     }
     const revoked = [...invalidated];
     if (revoked.length) this.revoke?.(revoked);

@@ -15,13 +15,15 @@ import {
   startHarness,
 } from "../../support/native-testing.ts";
 
+const fixtureProvider = "opencode-v1";
+
 test("project-only worker startup has no phantom session enumeration or unrequested progress", async () => {
   const statePath = await tempDir("project-only-progress-");
   const settings = cfg();
   settings.harness.db = statePath + "/absent.db";
   const bridge = new DigestBridge({
     statePath,
-    provider: "opencode-v1",
+    provider: fixtureProvider,
     native: settings,
     policy: settings.digest,
     publish() {},
@@ -602,6 +604,34 @@ test("a malformed aggregate is scoped to its session and cannot starve another d
       3000,
     );
   } finally {
+    await bridge.stop();
+  }
+});
+
+test("DigestBridge.loadTurns and observeRecovery fire cleanly after worker crash", async () => {
+  const statePath = await tempDir("digest-bridge-recovery-");
+  const settings = cfg();
+  settings.harness.db = statePath + "/absent.db";
+  let recoveries = 0;
+  const failWorker = digestWorkerFault();
+  const bridge = new DigestBridge({
+    statePath,
+    provider: fixtureProvider,
+    native: settings,
+    policy: { ...settings.digest, retryms: 10 },
+    publish() {},
+    diagnostic() {},
+  });
+  const stopRecovery = bridge.observeRecovery(() => recoveries++);
+  try {
+    await bridge.start();
+    assertEquals(recoveries, 0);
+    await bridge.loadTurns("ses_missing", new AbortController().signal);
+    failWorker();
+    await waitFor(() => recoveries, (count) => count === 1);
+    assertEquals(recoveries, 1);
+  } finally {
+    stopRecovery();
     await bridge.stop();
   }
 });

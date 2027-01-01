@@ -107,12 +107,12 @@ export class InstanceDigest {
           };
         });
       },
-      publish: ({ sessionID, revision, delta }) => {
+      publish: ({ sessionID, revision, delta, sequence }) => {
         const index = this.#index;
         if (!index) return;
         const wasDeleted = !!index.get(sessionID)?.deleted;
         if (
-          index.applyDigest({ id: sessionID, revision, ...delta }) &&
+          index.applyDigest({ id: sessionID, revision, ...delta }, sequence) &&
           (delta.deleted || wasDeleted)
         ) {
           options.deletionChanged?.(sessionID, !!delta.deleted);
@@ -230,8 +230,46 @@ export function bindInstanceDigests(
   signal = new AbortController().signal,
 ) {
   const bridges = new Map<string, DigestBridge>();
+  const recoveryStops = new Map<string, () => void>();
   const bridgeListeners = new Set<() => void>();
   const absentListeners = new Set<(ids: readonly string[]) => void>();
+  // Legacy cold links and retained references may predate durable ownership.
+  // In a singleton the sole native inventory can prove them; multi-instance
+  // reads must never probe a guessed owner. No lookup itself claims the ID.
+  const owner = (id: string) =>
+    ownership.get(id) ??
+      (instances.size === 1 ? instances.default.descriptor.id : undefined);
+  const digestFor = (id: string) => bridges.get(owner(id) ?? "");
+  const ensureTurnLoader = () => {
+    if (index.turnLoader || (!bridges.size && !instances.expandable)) return;
+    index.turnLoader = (id, leaseSignal) => {
+      const bridge = digestFor(id);
+      if (!bridge) return;
+      const loadSignal = leaseSignal
+        ? AbortSignal.any([signal, leaseSignal])
+        : signal;
+      void bridge.loadTurns(id, loadSignal).catch((error) => {
+        if (!isCancellation(error)) {
+          diagnostic(
+            "warn",
+            `session digest (${bridge.options.instance})`,
+            error,
+          );
+        }
+      });
+    };
+  };
+  const reloadOwnedTurnLeases = (
+    instanceID: string,
+    onlyIncomplete: boolean,
+  ) => {
+    const ids = onlyIncomplete
+      ? index.incompleteTurnLeases()
+      : index.activeTurnLeases();
+    for (const id of ids) {
+      if (owner(id) === instanceID) index.reloadTurnLease(id);
+    }
+  };
   const reportAbsent = (
     instance: InstanceRuntime,
     requested: readonly string[],
@@ -250,25 +288,35 @@ export function bindInstanceDigests(
     if (!digest) return;
     digest.bindIndex(index.scoped(ownership.scope(instance.publication())));
     bridges.set(instance.descriptor.id, digest.bridge);
+    ensureTurnLoader();
+    recoveryStops.get(instance.descriptor.id)?.();
+    recoveryStops.set(
+      instance.descriptor.id,
+      digest.bridge.observeRecovery(() =>
+        reloadOwnedTurnLeases(instance.descriptor.id, false)
+      ),
+    );
+    reloadOwnedTurnLeases(instance.descriptor.id, true);
     for (const listener of bridgeListeners) listener();
   };
   for (const instance of instances.values()) add(instance);
+  ensureTurnLoader();
   const stopAdding = instances.onAdd(add);
   const stopRemoving = instances.onRemove((instance) => {
+    recoveryStops.get(instance.descriptor.id)?.();
+    recoveryStops.delete(instance.descriptor.id);
     if (bridges.delete(instance.descriptor.id)) {
       for (const listener of bridgeListeners) listener();
+    }
+  });
+  const stopAdmitted = ownership.observeAdmission((id) => {
+    if (index.turnResidency(id) === "loading" && digestFor(id)) {
+      index.reloadTurnLease(id);
     }
   });
   const closed = new AbortController();
   const lifetime = AbortSignal.any([closed.signal, signal]);
   const pending = new WeakMap<InstanceRuntime, Map<AbortSignal, InboxReplay>>();
-  // Legacy cold links and retained references may predate durable ownership.
-  // In a singleton the sole native inventory can prove them; multi-instance
-  // reads must never probe a guessed owner. No lookup itself claims the ID.
-  const owner = (id: string) =>
-    ownership.get(id) ??
-      (instances.size === 1 ? instances.default.descriptor.id : undefined);
-  const digestFor = (id: string) => bridges.get(owner(id) ?? "");
   function inboxReplay(
     instance: InstanceRuntime,
     bridge: DigestBridge,
@@ -374,7 +422,7 @@ export function bindInstanceDigests(
     entry.reads++;
     try {
       entry.signal.throwIfAborted();
-      await bridge.hydrate(keys, entry.signal, true);
+      await bridge.hydrate(keys, entry.signal, true, { turns: false });
       // A selected view needs its exact route before it attaches. Once native
       // is ready, a cache miss must not fall behind the population walk.
       const selected = options?.selected;
@@ -393,21 +441,6 @@ export function bindInstanceDigests(
       entry.release();
     }
   }
-  if (bridges.size || instances.expandable) {
-    index.turnLoader = (id) => {
-      const bridge = digestFor(id);
-      if (!bridge) return;
-      void bridge.hydrate([id], signal, true).catch((error) => {
-        if (!isCancellation(error)) {
-          diagnostic(
-            "warn",
-            `session digest (${bridge.options.instance})`,
-            error,
-          );
-        }
-      });
-    };
-  }
   return {
     bridges,
     observeBridges(listener: () => void) {
@@ -425,6 +458,9 @@ export function bindInstanceDigests(
       closed.abort();
       stopAdding();
       stopRemoving();
+      stopAdmitted();
+      for (const stop of recoveryStops.values()) stop();
+      recoveryStops.clear();
       bridgeListeners.clear();
       absentListeners.clear();
     },

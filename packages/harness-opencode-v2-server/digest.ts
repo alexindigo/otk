@@ -85,11 +85,17 @@ import { Messages, type NativeSession, SCAN_ROWS } from "./messages.ts";
 import { millis, record, reported, text, tokens } from "./map.ts";
 import { toolProgress } from "./tool-interpretation.ts";
 import { DeliveryIndex, type DeliveryPage } from "./delivery-index.ts";
-import { type DeliveryWitness, scanDeliveries } from "./delivery.ts";
 import {
-  type DeliveryObservation,
-  DeliveryObservations,
-} from "./delivery-observations.ts";
+  type DeliveryWitness,
+  scanDeliveries,
+  scanPendingDeliveries,
+} from "./delivery.ts";
+import { DeliveryObservations } from "./delivery-observations.ts";
+import {
+  DeliveryQueue,
+  retireKeysForStep,
+  type ScanIntent,
+} from "./delivery-queue.ts";
 import {
   type NativeTranscriptMetadata,
   type ScalarMessage,
@@ -273,14 +279,6 @@ type TerminalScan = ReaderSource & {
   revokedAfter?: string;
   preferDelivery?: boolean;
 };
-type DeliveryWork = {
-  witnesses: Map<string, DeliveryWitness>;
-  refresh: boolean;
-  observations?: string[];
-  after?: string;
-  retired?: true;
-  preferHistory?: boolean;
-};
 type ReaderDeliveryPage = DeliveryPage & { retiredParent?: string };
 /** The same worker/scheduler/native permission as V1; no second SQL owner. */
 export class OpencodeV2DigestSink {
@@ -301,7 +299,7 @@ export class OpencodeV2DigestSink {
   #proofRevision = 0;
   #terminalScan?: TerminalScan;
   #deliverySource?: ReaderSource;
-  #deliveryWork = new Map<string, DeliveryWork>();
+  readonly #deliveryQueue: DeliveryQueue;
   readonly #deliveryObservations = new DeliveryObservations(
     () => this.readiness.records,
   );
@@ -328,6 +326,7 @@ export class OpencodeV2DigestSink {
     ) => void,
   ) {
     this.#wait = readiness.wait ?? ((p) => p);
+    this.#deliveryQueue = new DeliveryQueue(policy.maxpending);
     this.#readiness = new NativeReadiness(
       readiness.ioWait ?? this.#wait,
       readiness.admission,
@@ -418,6 +417,7 @@ export class OpencodeV2DigestSink {
     input: {
       parentID: string;
       after?: string;
+      intent?: ScanIntent;
       refresh?: boolean;
       witness?: DeliveryWitness;
       retired?: true;
@@ -456,64 +456,31 @@ export class OpencodeV2DigestSink {
       native.identity,
       Number(parent.time_updated),
       (cursor) => scanDeliveries(native.db, input.parentID, cursor, limit),
+      (receipts) => scanPendingDeliveries(native.db, input.parentID, receipts),
     );
   }
 
   observeDelivery(dirty: DeliveryRequest): void {
     const { sessionID, delivery } = dirty;
-    const work = this.#observeDelivery(
-      sessionID,
-      delivery?.witnesses ?? [],
-      delivery?.refresh === true || !delivery,
+    const witnesses = delivery?.witnesses ?? [];
+    const intent: ScanIntent | undefined =
+      !delivery || delivery.refresh === true
+        ? "tail"
+        : witnesses.length === 0
+        ? "check"
+        : undefined;
+    this.#deliveryQueue.enqueueDirect(sessionID, witnesses, intent);
+  }
+
+  async #readRegistration(signal: AbortSignal): Promise<string> {
+    // Local ~180-byte registration read: preserve turn wait accounting and
+    // abort handling, without queuing behind 1-slot HTTP background reads.
+    return await this.#readiness.run(
+      signal,
+      () => Deno.readTextFile(this.config.serviceFile),
+      "background",
+      false,
     );
-    this.#deliveryWork.set(sessionID, work);
-  }
-
-  #observeDelivery(
-    parentID: string,
-    witnesses: readonly DeliveryWitness[],
-    refresh: boolean,
-  ): DeliveryWork {
-    const work = this.#deliveryWork.get(parentID) ?? {
-      witnesses: new Map(),
-      refresh: false,
-    };
-    for (const witness of witnesses) {
-      const key = JSON.stringify([witness.id, witness.call]);
-      if (
-        work.witnesses.has(key) || work.witnesses.size < this.policy.maxpending
-      ) {
-        work.witnesses.set(key, witness);
-      } else work.refresh = true;
-    }
-    work.refresh ||= refresh;
-    return work;
-  }
-
-  async #loadDeliveryObservations(
-    limit: number,
-    signal: AbortSignal,
-  ): Promise<boolean> {
-    if (this.#deliveryWork.size) return false;
-    const records = await this.#deliveryObservations.pending(limit, signal);
-    signal.throwIfAborted();
-    const invalid: string[] = [];
-    for (const { key, observation } of records) {
-      if (!observation) invalid.push(key);
-      else this.#queueDeliveryObservation(key, observation);
-    }
-    await this.#deliveryObservations.retire(invalid, signal);
-    return records.length > 0;
-  }
-
-  #queueDeliveryObservation(key: string, item: DeliveryObservation): void {
-    const work = this.#observeDelivery(
-      item.parentID,
-      item.witness ? [item.witness] : [],
-      !!item.refresh,
-    );
-    (work.observations ??= []).push(key);
-    this.#deliveryWork.set(item.parentID, work);
   }
 
   async #proveReaderSource(
@@ -522,10 +489,7 @@ export class OpencodeV2DigestSink {
     sourceChanged: () => void,
   ): Promise<void> {
     try {
-      const registration = await this.#io(
-        signal,
-        () => Deno.readTextFile(this.config.serviceFile),
-      );
+      const registration = await this.#readRegistration(signal);
       this.#check(signal, cut.connection);
       if (
         cut.native !== this.#native || cut.source !== this.#source ||
@@ -544,8 +508,16 @@ export class OpencodeV2DigestSink {
     signal: AbortSignal,
     sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
-    const loaded = await this.#loadDeliveryObservations(limit, signal);
-    if (!this.#deliveryWork.size) return { done: !loaded };
+    const { loaded, more } = await this.#deliveryQueue.load(
+      this.#deliveryObservations,
+      limit,
+      signal,
+    );
+    if (!this.#deliveryQueue.size) {
+      return {
+        done: !loaded && !more && !this.#deliveryQueue.needsVerification,
+      };
+    }
     let cut = this.#deliverySource;
     if (cut) await this.#proveReaderSource(cut, signal, sourceChanged);
     else {
@@ -561,7 +533,13 @@ export class OpencodeV2DigestSink {
         registration: this.#registration!,
       };
     }
-    return await this.#scanDeliveryWork(cut, limit, signal, sourceChanged);
+    const result = await this.#scanDeliveryWork(
+      cut,
+      limit,
+      signal,
+      sourceChanged,
+    );
+    return more ? { ...result, done: false } : result;
   }
 
   async #scanDeliveryWork(
@@ -571,51 +549,49 @@ export class OpencodeV2DigestSink {
     sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
     const { native } = cut;
-    const next = this.#deliveryWork.entries().next();
-    if (next.done) return { done: true };
-    const [parentID, work] = next.value;
-    const witness =
-      !work.preferHistory || (!work.refresh && work.after === undefined)
-        ? work.witnesses.entries().next().value
-        : undefined;
-    const refresh = !witness && work.after === undefined && work.refresh;
-    const page = this.#deliveryPage(native, {
-      parentID,
-      retired: work.retired,
-      ...(witness ? { witness: witness[1] } : { after: work.after, refresh }),
-    }, limit);
-    this.#deliveryWork.delete(parentID);
-    work.preferHistory = !!witness;
-    if (witness) {
-      if (page.after === undefined) work.witnesses.delete(witness[0]);
-      if (!page.updates.length && !page.invalidated?.length) {
-        work.refresh = true;
+    const step = this.#deliveryQueue.peek();
+    if (!step) return { done: !this.#deliveryQueue.needsVerification };
+    let page: ReaderDeliveryPage;
+    let retireKeys: readonly string[];
+    try {
+      page = this.#deliveryPage(
+        native,
+        step.kind === "retire"
+          ? { parentID: step.parentID, retired: true }
+          : step.kind === "witness"
+          ? { parentID: step.parentID, witness: step.witness }
+          : {
+            parentID: step.parentID,
+            after: step.after,
+            intent: step.intent,
+          },
+        limit,
+      );
+      retireKeys = retireKeysForStep(step, page);
+      if (retireKeys.length) {
+        const affected = [
+          ...new Set([
+            ...page.updates.map(({ id }) => id),
+            ...(page.invalidated ?? []),
+          ]),
+        ];
+        if (affected.length) {
+          this.storage.transaction(() => this.#rememberRevocations(affected));
+        }
+        await this.#deliveryObservations.retire(retireKeys, signal);
       }
-    } else {
-      if (refresh && (page.reset || page.after === undefined)) {
-        work.refresh = false;
-      }
-      work.after = page.after;
+    } catch (error) {
+      this.#deliveryQueue.fail(step);
+      throw error;
     }
-    const pending = work.witnesses.size || work.after !== undefined ||
-      work.refresh;
-    if (pending) {
-      this.#deliveryWork.set(parentID, work);
-    } else if (work.observations?.length) {
-      const affected = [
-        ...new Set([
-          ...page.updates.map(({ id }) => id),
-          ...(page.invalidated ?? []),
-        ]),
-      ];
-      if (affected.length) {
-        this.storage.transaction(() => this.#rememberRevocations(affected));
-      }
-      await this.#deliveryObservations.retire(work.observations, signal);
+    this.#deliveryQueue.commit(step, page, retireKeys);
+    if (retireKeys.length) {
       await this.#proveReaderSource(cut, signal, sourceChanged);
     }
     return {
-      done: this.#deliveryWork.size === 0 && !work.observations?.length,
+      done: this.#deliveryQueue.size === 0 &&
+        retireKeys.length === 0 &&
+        !this.#deliveryQueue.needsVerification,
       report: { sessions: this.#deliveryFacts(native, page) },
     };
   }
@@ -677,10 +653,12 @@ export class OpencodeV2DigestSink {
 
     let rows: NativeMetadata[];
     if (cut.preferDelivery && !cut.ancestors.size) {
-      await this.#loadDeliveryObservations(limit, signal);
+      await this.#deliveryQueue.load(this.#deliveryObservations, limit, signal);
       await this.#proveReaderSource(cut, signal, sourceChanged);
     }
-    if (cut.preferDelivery && this.#deliveryWork.size && !cut.ancestors.size) {
+    if (
+      cut.preferDelivery && this.#deliveryQueue.size > 0 && !cut.ancestors.size
+    ) {
       cut.preferDelivery = false;
       return {
         ...await this.#scanDeliveryWork(cut, limit, signal, sourceChanged),
@@ -754,6 +732,31 @@ export class OpencodeV2DigestSink {
                 }),
               },
             };
+          }
+        }
+        if (
+          this.#deliveryQueue.size > 0 ||
+          this.#deliveryQueue.needsVerification
+        ) {
+          await this.#deliveryQueue.load(
+            this.#deliveryObservations,
+            limit,
+            signal,
+          );
+          await this.#proveReaderSource(cut, signal, sourceChanged);
+          if (this.#deliveryQueue.size > 0) {
+            return {
+              ...await this.#scanDeliveryWork(
+                cut,
+                limit,
+                signal,
+                sourceChanged,
+              ),
+              done: false,
+            };
+          }
+          if (this.#deliveryQueue.needsVerification) {
+            return { done: false };
           }
         }
         this.#terminalScan = undefined;
@@ -915,7 +918,7 @@ export class OpencodeV2DigestSink {
     if (value === this.#connection) return;
     this.#connection = value;
     this.#deliverySource = undefined;
-    this.#deliveryWork.clear();
+    this.#deliveryQueue.clear();
     this.#transcripts.connection(value);
     this.#resetDiscovery();
     this.#lists.reset();
@@ -1004,10 +1007,7 @@ export class OpencodeV2DigestSink {
     this.#check(signal);
     // Proof belongs to a service/DB generation, not each bounded SQL chunk.
     // Registration replacement and the existing inode/connection fences retire it.
-    const registration = await this.#io(
-      signal,
-      () => Deno.readTextFile(this.config.serviceFile),
-    );
+    const registration = await this.#readRegistration(signal);
     this.#check(signal, connection);
     if (!refresh) {
       const proven = this.#proven(registration, terminals);
@@ -1123,10 +1123,7 @@ export class OpencodeV2DigestSink {
     registration: string,
     signal: AbortSignal,
   ): Promise<void> {
-    if (
-      registration !==
-        await this.#io(signal, () => Deno.readTextFile(this.config.serviceFile))
-    ) {
+    if (registration !== await this.#readRegistration(signal)) {
       throw new Error("V2 service registration changed during source proof");
     }
   }
@@ -1687,11 +1684,7 @@ export class OpencodeV2DigestSink {
     metadata?: NativeMetadata,
   ): Promise<void> {
     if (connection === this.#connection) {
-      this.#deliveryWork.set(id, {
-        witnesses: new Map(),
-        refresh: true,
-        retired: true,
-      });
+      this.#deliveryQueue.markRetired(id);
       this.storage.transaction(() => {
         this.storage.sql.prepare("DELETE FROM opcv2_delivery WHERE child_id=?")
           .run(id);

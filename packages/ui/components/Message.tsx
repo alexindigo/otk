@@ -223,6 +223,12 @@ export default function Message(
     /** Whether the continuous turn-path spine links into this row from above/below. */
     connectAbove?: boolean;
     connectBelow?: boolean;
+    /** Slice-scoped spine work when this message is one slice of a split turn. */
+    stepWork?: WorkRuns;
+    /** Full reply segments for failure-recovery checks across split slices. */
+    fullSegments?: readonly import("@otk/client").TranscriptReply["segments"][
+      number
+    ][];
     work?: {
       runs: WorkRuns;
       shown: boolean;
@@ -236,8 +242,10 @@ export default function Message(
   const pathSemantics = usePathSemantics();
   const layout = createMessageLayout();
   const sourceID = (part: Part) => layout.source(part.id) ?? props.message.id;
+  const stepRuns = () => props.stepWork ?? props.work?.runs;
   const partFailure = (part: Part) => {
-    if (props.work) return props.work.runs.failureOf(part.id);
+    const runs = stepRuns();
+    if (runs) return runs.failureOf(part.id);
     framing();
     return layout.failure(part.id);
   };
@@ -463,7 +471,8 @@ export default function Message(
       ? projectReplyTurnPath({
         ownerID: props.ownerID ?? props.message.id,
         segments: segments(),
-        runs: props.work?.runs.runs,
+        replySegments: props.fullSegments,
+        runs: stepRuns()?.runs,
         runStatus: props.runStatus,
         isTailRun: isTailRun(),
         showWorkStrip: !!props.work?.runs.showStrip,
@@ -481,7 +490,7 @@ export default function Message(
   const endFailedRuns = createMemo(function visibleEndFailedRuns() {
     return selectExecutionStoppingFailures(props.work?.runs.failed ?? [], {
       runStatus: props.runStatus,
-      segments: segments(),
+      segments: props.fullSegments ?? segments(),
     });
   });
   const hasFailedRuns = () =>
@@ -670,7 +679,7 @@ export default function Message(
       hasRecovery: !!props.recovery,
       hasActivity: !!path &&
         (path.before.length > 0 || path.after.length > 0 ||
-          (props.work?.runs.actions ?? 0) > 0),
+          (stepRuns()?.actions ?? 0) > 0),
     });
   }
   function showReplyRow() {

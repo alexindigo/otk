@@ -392,6 +392,8 @@ export function createShellState(
   const work: ShellWork = {
     read,
     runs: (target, turn) => workModel(target)?.runs(turn),
+    sliceRuns: (target, turn, segments) =>
+      workModel(target)?.sliceRuns(turn, segments),
     show(target) {
       const current = selection();
       if (

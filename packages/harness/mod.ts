@@ -36,7 +36,14 @@ export { EventRefresh } from "./event-refresh.ts";
 /** Harness-neutral lifecycle, session contracts and optional capabilities. */
 export * from "./types.ts";
 export { CapabilityRegistry, requireCapability } from "./registry.ts";
-export { SessionIndex, type SessionIndexView } from "./index.ts";
+export {
+  applyTurnResidencyDelta,
+  SessionIndex,
+  type SessionIndexView,
+  type TurnResidency,
+  type TurnResidencyState,
+  type TurnResidencyTransition,
+} from "./index.ts";
 export { ContentReplay } from "./content-replay.ts";
 export { readTranscriptPage, TranscriptReadRace } from "./transcript-read.ts";
 export type * from "./transcript-publication.ts";

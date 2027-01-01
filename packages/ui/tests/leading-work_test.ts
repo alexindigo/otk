@@ -910,3 +910,116 @@ export default { ...config, plugins: [solid({ compiler: "native", ssr: true,
     await Deno.remove(temp, { recursive: true });
   }
 });
+
+Deno.test("question-split turns project per-slice work without stray folds and wire isTailRun, fullSegments, sliceWork", async () => {
+  const preTool: Part = {
+    id: "q-pre-read",
+    kind: "tool",
+    call: {
+      tool: "read",
+      callID: "q-pre-read",
+      status: "completed",
+      path: "plan.md",
+      loaded: [],
+      time: { start: 1000, end: 1100 },
+    },
+  };
+  const questionPart: Part = {
+    id: "q-call",
+    kind: "tool",
+    call: {
+      tool: "question",
+      callID: "q-call",
+      status: "completed",
+      time: { start: 1200, end: 1300 },
+      questions: [{ text: "Continue?", options: [], answer: ["Yes"] }],
+    },
+  };
+  const slice0 = assistant("q-slice-0", 0, false);
+  const slice1 = assistant("q-slice-1", 0, true);
+  if (slice0.role !== "assistant" || slice1.role !== "assistant") {
+    throw new Error("Expected assistants");
+  }
+  slice0.replyTo = slice1.replyTo = "turn-q";
+  slice0.parts = [preTool, questionPart];
+
+  const state = project([slice0, slice1]);
+  const reply = state.repliesByID["reply:turn-q"];
+  const turns = projectQuestionTranscript(
+    reply,
+    [
+      {
+        turnID: "turn-q",
+        firstID: "q-slice-0",
+        lastID: "q-slice-0",
+        calls: ["q-call"],
+      },
+      {
+        turnID: "turn-q",
+        firstID: "q-slice-1",
+        lastID: "q-slice-1",
+        calls: [],
+      },
+    ],
+    state.messagesByID,
+  );
+  assertEquals(turns.length, 2);
+
+  const present = (part: Part) =>
+    part.kind === "tool"
+      ? {
+        work: { start: part.call.time.start, end: part.call.time.end },
+        run: { label: `Call ${part.call.tool}` },
+      }
+      : unknownPartPresentation(part);
+  const slice0Work = workRuns({
+    parts: turns[0].segments.flatMap((s) => s.parts),
+    segments: turns[0].segments,
+    terminal: true,
+    now: 2000,
+    presentation: present,
+  });
+  const slice1Work = workRuns({
+    parts: turns[1].segments.flatMap((s) => s.parts),
+    segments: turns[1].segments,
+    terminal: true,
+    now: 2000,
+    presentation: present,
+  });
+
+  const path0 = projectReplyTurnPath({
+    ownerID: "question-turn:q-slice-0",
+    segments: turns[0].segments,
+    replySegments: reply.segments,
+    runs: slice0Work.runs,
+  });
+  const path1 = projectReplyTurnPath({
+    ownerID: "question-turn:q-slice-1",
+    segments: turns[1].segments,
+    replySegments: reply.segments,
+    runs: slice1Work.runs,
+    showWorkStrip: true,
+  });
+
+  // Slice 0 preserves its pre-question work on its own spine; slice 1 has zero stray folds.
+  assertEquals(path0.before.length, 1);
+  assertEquals(path0.after, []);
+  assertEquals(path1.before, []);
+  assertEquals(path1.after, []);
+
+  // Verify SessionView -> QuestionTurnMessages -> Message wiring.
+  const session = await Deno.readTextFile(
+    new URL("../components/SessionView.tsx", import.meta.url),
+  );
+  const question = await Deno.readTextFile(
+    new URL("../components/QuestionTurnMessages.tsx", import.meta.url),
+  );
+  const branch = session.slice(session.indexOf("<QuestionTurnMessages"));
+  assertMatch(branch, /isTailRun=\{isTailRun\(\)\}/);
+  assertMatch(branch, /fullSegments=\{reply\(\)\s*\.segments\}/);
+  assertMatch(branch, /sliceWork=\{/);
+  assertMatch(question, /questionSliceFooterProps\(/);
+  assertMatch(question, /isTailRun=\{sliceIsTailRun\(\)\}/);
+  assertMatch(question, /stepWork=\{props\.sliceWork\?\.\(turn\(\)\)\}/);
+  assertMatch(question, /fullSegments=\{props\.fullSegments\}/);
+});

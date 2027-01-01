@@ -49,6 +49,37 @@ export function questionTurnLeadingWork<Row>(
     : { ownerID: sliceOwner };
 }
 
+/** Only the final question slice of a tail reply is a tail run. */
+export function questionSliceIsTailRun(
+  replyIsTailRun: boolean,
+  sliceIndex: number,
+  sliceCount: number,
+): boolean {
+  return replyIsTailRun && sliceIndex === sliceCount - 1;
+}
+
+/** Gate turn-wide footer controls to the final question slice while keeping
+ * tail-only metadata off non-tail split replies and preserving SolidJS getters. */
+export function questionSliceFooterProps<
+  Footer extends { work?: unknown; openRunWork?: unknown },
+>(
+  replyFooter: Footer,
+  replyIsTailRun: boolean,
+  sliceIndex: number,
+  sliceCount: number,
+): Partial<Footer> {
+  if (sliceIndex !== sliceCount - 1) return {};
+  if (replyIsTailRun) return replyFooter;
+  return {
+    get work() {
+      return replyFooter.work;
+    },
+    get openRunWork() {
+      return replyFooter.openRunWork;
+    },
+  } as Partial<Footer>;
+}
+
 /** Whole leading rows render once even when a breakout splits their stops. */
 export function firstLeadingTurnPathSegment(
   segments: readonly { stops: readonly Pick<TurnPathStop, "id">[] }[],
