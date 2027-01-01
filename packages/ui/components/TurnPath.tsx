@@ -251,21 +251,36 @@ export function TurnPathRow(props: {
               (at) => clockText(at, false, today?.()),
             );
           const tooltipText = () => metaList([stop().preview, timing()]);
+          const mark = () => (
+            <TurnPathMark
+              kind={props.kind}
+              statusLabel={stop().memberIDs && props.kind === "error"
+                ? "Failed"
+                : undefined}
+            />
+          );
           return (
             <TurnPathPin>
-              <ActionButton
-                class="otk-turn-path-bead"
-                label={tooltipText()}
-                tooltip={tooltipText()}
-                action={beadAction}
+              <Show
+                when={!!props.onBeadClick}
+                fallback={
+                  <span
+                    class="otk-turn-path-bead is-passive"
+                    {...tooltip(tooltipText())}
+                  >
+                    {mark()}
+                  </span>
+                }
               >
-                <TurnPathMark
-                  kind={props.kind}
-                  statusLabel={stop().memberIDs && props.kind === "error"
-                    ? "Failed"
-                    : undefined}
-                />
-              </ActionButton>
+                <ActionButton
+                  class="otk-turn-path-bead"
+                  label={tooltipText()}
+                  tooltip={tooltipText()}
+                  action={beadAction}
+                >
+                  {mark()}
+                </ActionButton>
+              </Show>
               <Show when={timing()}>
                 {(text) => (
                   <span class="otk-turn-path-hover-time" aria-hidden="true">

@@ -84,6 +84,7 @@ import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import { settledQuestionCalls } from "./question-answers.ts";
 import {
   projectReplyTurnPath,
+  replyEndBeadClick,
   turnPathErrorStop,
   type TurnPathSkill,
   type TurnPathStop,
@@ -453,6 +454,7 @@ export default function Message(
     const timing = presentation().time?.timing;
     return timing?.state === "known" ? timing.workingMs : undefined;
   };
+  const isTailRun = () => props.isTailRun !== false;
   const turnPath = createMemo(() =>
     assistant()
       ? projectReplyTurnPath({
@@ -460,6 +462,7 @@ export default function Message(
         segments: segments(),
         runs: props.work?.runs.runs,
         runStatus: props.runStatus,
+        isTailRun: isTailRun(),
         showWorkStrip: !!props.work?.runs.showStrip,
         workSummary: props.work?.runs.summary,
         workActionText: props.work?.runs.actionText,
@@ -469,7 +472,6 @@ export default function Message(
       })
       : undefined
   );
-  const isTailRun = () => props.isTailRun !== false;
   const beforeStops = createMemo(() =>
     preReplyTurnPathStops(props.leadingStops, turnPath()?.before)
   );
@@ -965,7 +967,10 @@ export default function Message(
                               tailGap={props.connectBelow
                                 ? "message"
                                 : undefined}
-                              onBeadClick={props.openRunWork}
+                              onBeadClick={replyEndBeadClick(
+                                props.work?.runs.showStrip,
+                                props.openRunWork,
+                              )}
                             >
                               <span
                                 ref={sourceRegion(() =>
@@ -989,10 +994,17 @@ export default function Message(
                       <TurnPathRow
                         kind="end"
                         stop={turnPath()?.end}
+                        first={!props.connectAbove && !showReplyRow() &&
+                          beforeStops().length === 0 &&
+                          (turnPath()?.after.length ?? 0) === 0 &&
+                          !hasFailedRuns()}
                         last={!props.connectBelow}
                         rail={props.connectBelow}
                         tailGap={props.connectBelow ? "message" : undefined}
-                        onBeadClick={props.openRunWork}
+                        onBeadClick={replyEndBeadClick(
+                          props.work?.runs.showStrip,
+                          props.openRunWork,
+                        )}
                       >
                         {runLine()}
                         <MessageFooter

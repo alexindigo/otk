@@ -15,7 +15,9 @@ import {
   permissionStopTargets,
   projectIntervalStops,
   projectMilestoneStop,
+  projectReplyEndStop,
   projectReplyTurnPath,
+  replyEndBeadClick,
   skillEmptyMessage,
   skillStopPayload,
   turnPathErrorStop,
@@ -460,7 +462,7 @@ Deno.test("tool spine stops unfold each run member's payload rather than its chi
   assertEquals(grouped.toolDetails?.map(({ id }) => id), ["command", "bash"]);
 });
 
-Deno.test("projectReplyTurnPath orders pre-prose and post-prose runs around reply and optional Work log end", () => {
+Deno.test("projectReplyTurnPath orders pre-prose and post-prose runs around reply, uniform tail end anchor, and optional non-tail Work log end", () => {
   const textPart = (id: string): Part => ({
     kind: "text",
     id,
@@ -503,10 +505,147 @@ Deno.test("projectReplyTurnPath orders pre-prose and post-prose runs around repl
     ownerID: "reply:u2",
     segments: [{ messageID: "a2", parts: [textPart("txt-2")] }],
     showWorkStrip: false,
+    replyStartedAt: 1000,
+    replyDurationMs: 250,
   });
   assertEquals(plain.before, []);
   assertEquals(plain.after, []);
-  assertEquals(plain.end, undefined);
+  assertEquals(plain.end, {
+    id: "reply:u2:end",
+    kind: "end",
+    label: "End of reply",
+    preview: "End of reply",
+    startedAt: 1000,
+    durationMs: 250,
+  });
+
+  const nonTailPlain = projectReplyTurnPath({
+    ownerID: "reply:u3",
+    segments: [{ messageID: "a3", parts: [textPart("txt-3")] }],
+    isTailRun: false,
+    showWorkStrip: false,
+  });
+  assertEquals(nonTailPlain.end, undefined);
+
+  const nonTailWork = projectReplyTurnPath({
+    ownerID: "reply:u4",
+    segments: [{ messageID: "a4", parts: [textPart("txt-4")] }],
+    isTailRun: false,
+    showWorkStrip: true,
+    workActionText: "1 tool",
+  });
+  assertEquals(nonTailWork.end, {
+    id: "reply:u4:end",
+    kind: "end",
+    label: "Work log",
+    preview: "Turn path - Work log - 1 tool",
+  });
+});
+
+Deno.test("projectReplyEndStop and replyEndBeadClick enforce tail end anchors and Work log click gating", () => {
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:1",
+      showWorkStrip: true,
+      workSummary: "Work log - 3 actions",
+      startedAt: 500,
+      durationMs: 120,
+    }),
+    {
+      id: "reply:1:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - Work log - 3 actions",
+      startedAt: 500,
+      durationMs: 120,
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:2",
+      showWorkStrip: true,
+      workActionText: "2 tools",
+    }),
+    {
+      id: "reply:2:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - Work log - 2 tools",
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:3",
+      showWorkStrip: true,
+    }),
+    {
+      id: "reply:3:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - Open turn work log",
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:4",
+      showWorkStrip: false,
+      startedAt: 1000,
+      durationMs: 250,
+    }),
+    {
+      id: "reply:4:end",
+      kind: "end",
+      label: "End of reply",
+      preview: "End of reply",
+      startedAt: 1000,
+      durationMs: 250,
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:5",
+      isTailRun: true,
+      showWorkStrip: false,
+      startedAt: 2000,
+      durationMs: 400,
+    }),
+    {
+      id: "reply:5:end",
+      kind: "end",
+      label: "End of reply",
+      preview: "End of reply",
+      startedAt: 2000,
+      durationMs: 400,
+    },
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:6",
+      isTailRun: false,
+      showWorkStrip: false,
+    }),
+    undefined,
+  );
+  assertEquals(
+    projectReplyEndStop({
+      ownerID: "reply:7",
+      isTailRun: false,
+      showWorkStrip: true,
+      workActionText: "1 tool",
+    }),
+    {
+      id: "reply:7:end",
+      kind: "end",
+      label: "Work log",
+      preview: "Turn path - Work log - 1 tool",
+    },
+  );
+
+  const openRunWork = () => {};
+  assertEquals(replyEndBeadClick(true, openRunWork), openRunWork);
+  assertEquals(replyEndBeadClick(false, openRunWork), undefined);
+  assertEquals(replyEndBeadClick(undefined, openRunWork), undefined);
+  assertEquals(replyEndBeadClick(true, undefined), undefined);
 });
 
 Deno.test("projectMilestoneStop selects pure single subagent/shell completions and leaves mixed/error groups to ActivityGroup", () => {

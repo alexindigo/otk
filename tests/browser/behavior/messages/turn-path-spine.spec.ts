@@ -454,7 +454,9 @@ for (
     );
     const fold = interval.getByRole("button", { name: /^\d+ steps$/ });
     const rows = interval.locator("[data-turn-path-kind]");
-    await expect(above.locator(".otk-turn-path-pin").last()).toHaveClass(
+    const aboveEnd = above.locator('[data-turn-path-kind="end"]');
+    await expect(aboveEnd.locator(".otk-turn-path-mark.is-end")).toBeVisible();
+    await expect(aboveEnd.locator(".otk-turn-path-pin")).not.toHaveClass(
       /\bis-passthrough\b/,
     );
     const aboveAnchor = await spineAnchor(above, ".otk-reply-end", true);
@@ -2989,4 +2991,142 @@ test("messages.turn-path-single-silent-turn-compacts-without-double-folding", {
   await expect(fold).toHaveCount(0);
   await expect(skillRows).toHaveText(["Load skills a, b, c", "Load skill d"]);
   await expect(toolRows).toHaveCount(3);
+});
+
+test("messages.turn-path-uniform-reply-end-bounds-plain-and-tool-replies", {
+  tag: ["@messages"],
+}, async ({ state, page }) => {
+  await page.setViewportSize({ width: 1440, height: 960 });
+  const session = await state.native<{ id: string }>("/session", "POST", {
+    title: "Uniform reply end anchor",
+  });
+  await openSession(state, page, session.id, {
+    leftCollapsed: false,
+    rightCollapsed: true,
+  });
+
+  const plainText = "A plain single-call assistant reply without tools.";
+  await state.queue([plainText]);
+  await prompt(page, "Send a plain text-only reply.");
+  const plainID = await settledNativeReply(state, session.id, plainText);
+  const plainReply = page.locator(`[data-message="${plainID}"]`);
+  await expect(plainReply.getByText(plainText)).toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+
+  await state.controller.call("writeProjectFiles", {
+    lease: state.lease.lease,
+    files: { "uniform-end-check.txt": "tool read payload" },
+  });
+  const toolText = "A two-call assistant reply with a read tool.";
+  await toolScript(state, "read", {
+    filePath: `${state.directory}/uniform-end-check.txt`,
+  }, toolText);
+  await prompt(page, "Send a tool-backed reply.");
+  await settledNativeReply(state, session.id, toolText);
+  const toolReply = page.locator("[data-role=assistant]").last();
+  await expect(toolReply.getByText(toolText)).toBeVisible();
+  await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+  const toolMessageID = (await toolReply.getAttribute("data-message"))!;
+
+  const plainReplyRow = plainReply.locator('[data-turn-path-kind="reply"]');
+  const plainEndRow = plainReply.locator('[data-turn-path-kind="end"]');
+  await expect(plainReplyRow).toBeVisible();
+  await expect(plainReplyRow).not.toHaveClass(/\bis-last\b/);
+  await expect(plainEndRow).toBeVisible();
+  await expect(plainEndRow).toHaveClass(/\bis-last\b/);
+  await expect(plainEndRow.locator(".otk-turn-path-mark.is-end")).toBeVisible();
+
+  const toolEndRow = toolReply.locator('[data-turn-path-kind="end"]');
+  await expect(toolEndRow).toBeVisible();
+  await expect(toolEndRow).toHaveClass(/\bis-last\b/);
+  await expect(toolEndRow.locator(".otk-turn-path-mark.is-end")).toBeVisible();
+
+  const plainReplyAnchor = await spineAnchor(
+    plainReplyRow,
+    ".otk-message-content p",
+  );
+  const plainEndAnchor = await spineAnchor(plainEndRow, ".otk-message-footer");
+  expectSpineJoin(
+    "plain reply -> end anchor",
+    plainReplyAnchor,
+    plainEndAnchor,
+    0,
+  );
+  expect(plainReplyAnchor.railAfter).toBe("1px");
+  expect(plainEndAnchor.railBefore).toBe("1px");
+  expect(plainEndAnchor.railAfter).toBe("hidden");
+
+  const compare = await page.evaluate(({ plainSel, toolSel }) => {
+    const plainArticle = document.querySelector(plainSel)!;
+    const toolArticle = document.querySelector(toolSel)!;
+    const plainReplyMark = plainArticle
+      .querySelector('[data-turn-path-kind="reply"] .otk-turn-path-mark')!
+      .getBoundingClientRect();
+    const plainEndMarkEl = plainArticle.querySelector(
+      '[data-turn-path-kind="end"] .otk-turn-path-mark.is-end',
+    )!;
+    const toolEndMarkEl = toolArticle.querySelector(
+      '[data-turn-path-kind="end"] .otk-turn-path-mark.is-end',
+    )!;
+    const plainEndMark = plainEndMarkEl.getBoundingClientRect();
+    const toolEndMark = toolEndMarkEl.getBoundingClientRect();
+    const plainEndBead = plainArticle.querySelector(
+      '[data-turn-path-kind="end"] .otk-turn-path-bead',
+    )!;
+    const toolEndBead = toolArticle.querySelector(
+      '[data-turn-path-kind="end"] .otk-turn-path-bead',
+    )!;
+    return {
+      plainReplyMarkCenterX: plainReplyMark.left + plainReplyMark.width / 2,
+      plainEndMarkCenterX: plainEndMark.left + plainEndMark.width / 2,
+      plainEndMarkWidth: Math.round(plainEndMark.width),
+      plainEndMarkHeight: Math.round(plainEndMark.height),
+      toolEndMarkWidth: Math.round(toolEndMark.width),
+      toolEndMarkHeight: Math.round(toolEndMark.height),
+      plainEndMarkBg: getComputedStyle(plainEndMarkEl).backgroundColor,
+      toolEndMarkBg: getComputedStyle(toolEndMarkEl).backgroundColor,
+      plainEndBeadTag: plainEndBead.tagName,
+      plainEndBeadPassive: plainEndBead.classList.contains("is-passive"),
+      plainEndBeadCursor: getComputedStyle(plainEndBead).cursor,
+      plainEndButtons: plainArticle.querySelectorAll(
+        '[data-turn-path-kind="end"] button.otk-turn-path-bead',
+      ).length,
+      toolEndBeadTag: toolEndBead.tagName,
+      toolEndBeadPassive: toolEndBead.classList.contains("is-passive"),
+    };
+  }, {
+    plainSel: `[data-message="${plainID}"]`,
+    toolSel: `[data-message="${toolMessageID}"]`,
+  });
+
+  expect(
+    Math.abs(compare.plainReplyMarkCenterX - compare.plainEndMarkCenterX),
+  ).toBeLessThanOrEqual(1);
+  expect(compare.plainEndMarkWidth).toBe(compare.toolEndMarkWidth);
+  expect(compare.plainEndMarkHeight).toBe(compare.toolEndMarkHeight);
+  expect(compare.plainEndMarkBg).toBe(compare.toolEndMarkBg);
+  expect(compare.plainEndBeadTag).toBe("SPAN");
+  expect(compare.plainEndBeadPassive).toBe(true);
+  expect(compare.plainEndBeadCursor).toBe("default");
+  expect(compare.plainEndButtons).toBe(0);
+  expect(compare.toolEndBeadTag).toBe("BUTTON");
+  expect(compare.toolEndBeadPassive).toBe(false);
+
+  const plainEndBead = plainEndRow.locator(".otk-turn-path-bead.is-passive");
+  await plainEndBead.hover();
+  const help = page.getByRole("tooltip").locator(".otk-action-help");
+  await expect(help).toBeVisible();
+  await expect(help).toContainText("End of reply");
+  await expect(help).not.toContainText("Open turn work log");
+  await expect(help).not.toContainText("Work log");
+  await plainEndBead.click();
+  await expect(workPanel(page)).toBeHidden();
+
+  await page.mouse.move(0, 0);
+  const toolEndBead = toolEndRow.locator("button.otk-turn-path-bead");
+  await toolEndBead.hover();
+  await expect(help).toBeVisible();
+  await expect(help).toContainText("Turn path -");
+  await toolEndBead.click();
+  await expect(workPanel(page)).toBeVisible();
 });

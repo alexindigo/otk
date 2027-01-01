@@ -634,6 +634,52 @@ export function coalesceSkillStops(
   return result;
 }
 
+/** Project the reply's terminal spine stop (orange square beside the footer).
+ * Tail replies always emit the end anchor so the vertical spine bounds every
+ * response down to its footer; non-tail split slices emit it only when they
+ * render an inline WorkStrip. */
+export function projectReplyEndStop(input: {
+  ownerID: string;
+  isTailRun?: boolean;
+  showWorkStrip?: boolean;
+  workSummary?: string;
+  workActionText?: string;
+  startedAt?: number;
+  durationMs?: number;
+}): TurnPathStop | undefined {
+  const isTailRun = input.isTailRun !== false;
+  if (!isTailRun && !input.showWorkStrip) return undefined;
+  const timing = timingFields(input.startedAt, input.durationMs);
+  if (input.showWorkStrip) {
+    const workDetail = input.workSummary?.trim() ||
+      (input.workActionText
+        ? `Work log - ${input.workActionText}`
+        : "Open turn work log");
+    return {
+      id: `${input.ownerID}:end`,
+      kind: "end",
+      label: "Work log",
+      preview: `Turn path - ${workDetail}`,
+      ...timing,
+    };
+  }
+  return {
+    id: `${input.ownerID}:end`,
+    kind: "end",
+    label: "End of reply",
+    preview: "End of reply",
+    ...timing,
+  };
+}
+
+/** Gate end-bead click activation strictly to replies with a Work log strip. */
+export function replyEndBeadClick(
+  showWorkStrip: boolean | undefined,
+  openRunWork: (() => void) | undefined,
+): (() => void) | undefined {
+  return showWorkStrip ? openRunWork : undefined;
+}
+
 /** Project one assistant reply's chronological Variant C spine stops from its
  * segments and prepared WorkRuns (single source of truth). */
 export function projectReplyTurnPath(input: {
@@ -641,6 +687,7 @@ export function projectReplyTurnPath(input: {
   segments: readonly TranscriptReply["segments"][number][];
   runs?: readonly WorkRun[];
   runStatus?: RunStatus;
+  isTailRun?: boolean;
   showWorkStrip?: boolean;
   workSummary?: string;
   workActionText?: string;
@@ -692,19 +739,15 @@ export function projectReplyTurnPath(input: {
     preview: snippet ? `Reply - ${snippet}` : "Assistant reply",
     ...replyTiming,
   };
-  const workDetail = input.workSummary?.trim() ||
-    (input.workActionText
-      ? `Work log - ${input.workActionText}`
-      : "Open turn work log");
-  const end: TurnPathStop | undefined = input.showWorkStrip
-    ? {
-      id: `${input.ownerID}:end`,
-      kind: "end",
-      label: "Work log",
-      preview: `Turn path - ${workDetail}`,
-      ...replyTiming,
-    }
-    : undefined;
+  const end = projectReplyEndStop({
+    ownerID: input.ownerID,
+    isTailRun: input.isTailRun,
+    showWorkStrip: input.showWorkStrip,
+    workSummary: input.workSummary,
+    workActionText: input.workActionText,
+    startedAt: input.replyStartedAt,
+    durationMs: input.replyDurationMs,
+  });
   return {
     before: coalesceTurnPathStops(before),
     reply,
