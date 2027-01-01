@@ -13,7 +13,6 @@ import {
   fstatSync,
   lstatSync,
   openSync,
-  readlinkSync,
   readSync,
   realpathSync,
   type Stats,
@@ -301,9 +300,11 @@ export function verifyProviderHomeDescriptor(
   signal: AbortSignal,
 ): boolean {
   signal.throwIfAborted();
-  const actual = readlinkSync(`/proc/${Deno.pid}/fd/${fd}`);
+  const held = fstatSync(fd);
+  const entry = lstatSync(expected);
   signal.throwIfAborted();
-  return actual === expected;
+  return held.isFile() && held.size <= MAX_PROVIDER_HOME_FILE_BYTES &&
+    entry.isFile() && sameHomeEntry(entry, held);
 }
 
 function verifyProviderHomePath(
@@ -314,11 +315,7 @@ function verifyProviderHomePath(
   if (!verifyProviderHomeDescriptor(fd, path.expected, signal)) {
     return false;
   }
-  const held = fstatSync(fd);
-  const entry = lstatSync(path.expected);
-  return held.isFile() && held.size <= MAX_PROVIDER_HOME_FILE_BYTES &&
-    entry.isFile() && sameHomeEntry(entry, held) &&
-    realpathSync(path.mappedRoot) === path.root &&
+  return realpathSync(path.mappedRoot) === path.root &&
     realpathSync(path.mappedFile) === path.expected &&
     sameHomeEntry(lstatSync(path.root), path.rootInfo) &&
     (!path.parent || (
@@ -366,8 +363,6 @@ export async function readProviderHomeFile(
       constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
     );
     try {
-      const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > MAX_PROVIDER_HOME_FILE_BYTES) return;
       if (!verifyProviderHomePath(path, fd, signal)) return;
       const result = readBoundedProviderHomeFile(fd, signal);
       if (!verifyProviderHomePath(path, fd, signal)) return;

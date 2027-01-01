@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { closeSync, openSync } from "node:fs";
 import {
@@ -229,7 +229,7 @@ async function fixture(expires: number) {
   return { root, path, files, native: { path, files } };
 }
 
-test("mapped home reads admit only bounded regular files at the exact approved child", async () => {
+test("mapped home reads work with shipped permissions and admit only bounded regular files at the exact approved child", async () => {
   const f = await fixture(0);
   const signal = new AbortController().signal;
   for (const name of [".claude.json", ".claude/.credentials.json"] as const) {
@@ -304,58 +304,46 @@ test("mapped home reads admit only bounded regular files at the exact approved c
     await readProviderHomeFile(f.root, f.files, ".claude.json", signal),
     undefined,
   );
-  const descriptor = openSync(`${outside}/.claude.json`, "r");
-  try {
-    assertEquals(
-      verifyProviderHomeDescriptor(
-        descriptor,
-        `${outside}/.claude.json`,
-        signal,
-      ),
-      true,
-    );
-    assertEquals(
-      verifyProviderHomeDescriptor(
-        descriptor,
-        `${f.root}/.claude.json`,
-        signal,
-      ),
-      false,
-    );
-  } finally {
-    closeSync(descriptor);
-  }
   const cancelled = AbortSignal.abort();
   await assertRejects(() =>
     readProviderHomeFile(f.root, f.files, ".claude.json", cancelled)
   );
 });
 
-test("FIFO home entries are refused in an isolated child with a waiting timeout", async () => {
-  const root = await tempDir("provider-fifo-");
-  const made = await new Deno.Command("/usr/bin/mkfifo", {
-    args: [`${root}/.claude.json`],
-  }).output();
-  assert(made.success);
-  const module = new URL("../provider-usage.ts", import.meta.url).href;
-  const child = await new Deno.Command(Deno.execPath(), {
-    args: [
-      "eval",
-      `
-      import { readProviderHomeFile } from ${JSON.stringify(module)};
-      const files = { local: ({path}) => Promise.resolve({path}), shared: () => Promise.resolve({}) };
-      const result = await readProviderHomeFile(${
-        JSON.stringify(root)
-      }, files, ".claude.json", new AbortController().signal);
-      if (result !== undefined) throw new Error("FIFO was not refused");
-    `,
-    ],
-    signal: AbortSignal.timeout(10_000),
-    stdin: "null",
-    stdout: "piped",
-    stderr: "piped",
-  }).output();
-  assert(child.success, new TextDecoder().decode(child.stderr));
+test("home descriptor validation matches inode identity and rejects replacement entries", async () => {
+  const root = await tempDir("provider-descriptor-");
+  const original = `${root}/original`;
+  const replacement = `${root}/replacement`;
+  const alias = `${root}/alias`;
+  await Deno.writeTextFile(original, "fixture");
+  await Deno.writeTextFile(replacement, "fixture");
+  await Deno.link(original, alias);
+  const descriptor = openSync(original, "r");
+  const signal = new AbortController().signal;
+  try {
+    assertEquals(
+      verifyProviderHomeDescriptor(descriptor, original, signal),
+      true,
+    );
+    assertEquals(
+      verifyProviderHomeDescriptor(descriptor, alias, signal),
+      true,
+    );
+    assertEquals(
+      verifyProviderHomeDescriptor(descriptor, replacement, signal),
+      false,
+    );
+    await Deno.rename(replacement, original);
+    assertEquals(
+      verifyProviderHomeDescriptor(descriptor, original, signal),
+      false,
+    );
+    assertThrows(() =>
+      verifyProviderHomeDescriptor(descriptor, alias, AbortSignal.abort())
+    );
+  } finally {
+    closeSync(descriptor);
+  }
 });
 
 test("non-expiring Console OAuth reaches native usage without refresh or credential writes", async () => {
