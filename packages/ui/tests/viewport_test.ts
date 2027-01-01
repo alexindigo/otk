@@ -4,6 +4,7 @@ import type { TranscriptInsertion } from "@otk/client";
 import {
   acquireViewport,
   followViewport,
+  shouldCompensateTail,
   type ViewportPosition,
 } from "../components/viewport.ts";
 
@@ -1381,6 +1382,57 @@ Deno.test("a transcript without a vertical scroll range leaves wheel input uncla
     assertEquals(wheel.defaultPrevented, false);
     assertEquals(pane.scrollTop, 0);
   });
+});
+
+Deno.test("2.453b: shouldCompensateTail gates early Follow tail compensation under active leases", () => {
+  const base = {
+    leases: 1,
+    sameTail: true,
+    sameRevision: true,
+    hasSource: false,
+    hasTrack: false,
+    hasInsertion: false,
+  };
+  assertEquals(shouldCompensateTail(base), true);
+  assertEquals(shouldCompensateTail({ ...base, leases: 0 }), false);
+  assertEquals(shouldCompensateTail({ ...base, sameTail: false }), false);
+  assertEquals(shouldCompensateTail({ ...base, sameRevision: false }), false);
+  assertEquals(shouldCompensateTail({ ...base, hasSource: true }), false);
+  assertEquals(shouldCompensateTail({ ...base, hasTrack: true }), false);
+  assertEquals(shouldCompensateTail({ ...base, hasInsertion: true }), false);
+});
+
+Deno.test("2.453b: Follow keeps scrollTop at maximum on first commit when committed trailing row grows under a measurement lease", async () => {
+  await viewportFixture(async ({ pane, height, flush, writes }) => {
+    const lease = acquireViewport(pane), { owner } = lease;
+    const transcript = bindTailFixture(owner, pane);
+    try {
+      owner.follow();
+      flush();
+      await Promise.resolve();
+      assertEquals(pane.scrollTop, 900);
+      const written = writes();
+
+      // Simulate ResizeObserver holding a lease while the committed trailing
+      // row grows during streaming; trailingRow still returns the same node.
+      const release = owner.hold();
+      owner.transaction(() => height(1048));
+      assertEquals(
+        pane.scrollTop,
+        948,
+        "Follow must track trailing-row growth on frame 1 without a 1-frame stutter",
+      );
+      assertEquals(writes() - written, 1);
+      release();
+      flush();
+      await Promise.resolve();
+      assertEquals(pane.scrollTop, 948);
+      assertEquals(owner.snapshot().distanceFromBottom, 0);
+    } finally {
+      transcript.dispose();
+      lease.release();
+    }
+  }, { tail: false });
 });
 
 /** Controlled native event/frame order; assertions observe viewport position. */
