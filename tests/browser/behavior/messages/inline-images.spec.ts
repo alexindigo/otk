@@ -4,7 +4,6 @@ import { basename, dirname, join } from "node:path";
 import type { Page } from "@playwright/test";
 import type { ProjectOrderFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -38,21 +37,23 @@ async function showGallery(state: TestState, page: Page) {
 test(
   "messages.file-path-preview-allowed-folders",
   { tag: "@messages" },
-  async ({ isolatedState: state, page }) => {
+  async ({ isolatedState: state, page, context }) => {
     await openImages(state, page);
     const allowed = `Documents/${basename(state.directory)}/allowed.png`;
     const png = samplePng(40, 20, 0).toString("base64");
+    const notesText = "Outside folder notes line 1\nline 2";
     await state.controller.call("writeHomeFiles", {
       lease: state.lease.lease,
       files: {
         [allowed]: png,
         "Downloads/blocked.png": png,
+        "Downloads/notes.md": Buffer.from(notesText).toString("base64"),
       },
     });
     await showReply(
       state,
       page,
-      `[Allowed image](~/${allowed}) and [Outside image](~/Downloads/blocked.png)`,
+      `[Allowed image](~/${allowed}), [Outside image](~/Downloads/blocked.png), and [Outside notes](~/Downloads/notes.md)`,
     );
     await page.getByRole("button", { name: "Allowed image", exact: true })
       .click();
@@ -60,17 +61,133 @@ test(
     await expect(dialog.getByRole("img")).toHaveJSProperty("naturalWidth", 40);
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
-    await page.getByRole("button", { name: "Outside image", exact: true })
-      .click();
-    await expectOtkNotice(page, {
-      title: "Open preview failed",
-      kind: "error",
-      lifetime: "sticky",
-      reason: "Outside allowed folders",
+
+    const outsideImage = page.getByRole("button", {
+      name: "Outside image",
+      exact: true,
     });
-    await expect(page.getByRole("dialog", { name: "blocked.png" })).toHaveCount(
-      0,
+    const outsideNotes = page.getByRole("button", {
+      name: "Outside notes",
+      exact: true,
+    });
+    await expect(outsideImage).toHaveAccessibleDescription(
+      /^File - outside allowed folders;/,
     );
+    await expect(outsideNotes).toHaveAccessibleDescription(
+      /^File - outside allowed folders;/,
+    );
+
+    // Clicking an outside PathLink opens the context menu without Open preview or Open in new tab.
+    await outsideNotes.click();
+    const menu = page.getByRole("menu", { name: "Context menu" });
+    await expect(menu).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: "Open preview", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", { name: "Open in new tab", exact: true }),
+    ).toHaveCount(0);
+    await expect(page.getByText("Open preview failed")).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", { name: "Copy path", exact: true }),
+    ).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Open folder in terminal",
+        exact: true,
+      }),
+    ).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: This session",
+        exact: true,
+      }),
+    ).toBeEnabled();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: This project",
+        exact: true,
+      }),
+    ).toBeEnabled();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: This program",
+        exact: true,
+      }),
+    ).toBeDisabled();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: All sessions",
+        exact: true,
+      }),
+    ).toBeEnabled();
+
+    // Granting for this session closes the menu and unlocks both files live without reload.
+    await menu.getByRole("menuitem", {
+      name: "Allow folder: This session",
+      exact: true,
+    }).click();
+    await expect(menu).toBeHidden();
+    await expect(outsideNotes).toHaveAccessibleDescription(
+      /^File - open its preview at the referenced line when available\./,
+    );
+    await expect(outsideImage).toHaveAccessibleDescription(
+      /^File - open its preview at the referenced line when available\./,
+    );
+
+    // Clicking Outside notes now opens the text preview dialog.
+    await outsideNotes.click();
+    const notesDialog = page.getByRole("dialog", { name: "notes.md" });
+    await expect(notesDialog).toBeVisible();
+    await expect(notesDialog.locator("code")).toContainText(
+      "Outside folder notes line 1",
+    );
+    await page.keyboard.press("Escape");
+    await expect(notesDialog).toBeHidden();
+
+    // Right-clicking Outside notes now exposes Open preview and Open in new tab (HTTP 200) and zero Allow folder items.
+    await outsideNotes.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: "Open preview", exact: true }),
+    ).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: "Open in new tab", exact: true }),
+    ).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: /^Allow folder:/ }),
+    ).toHaveCount(0);
+
+    const opened = context.waitForEvent("page");
+    const served = context.waitForEvent("response", {
+      predicate: (response) => {
+        const url = new URL(response.url());
+        return url.pathname.endsWith("/api/local-file") &&
+          url.searchParams.get("path") === "~/Downloads/notes.md";
+      },
+    });
+    await menu.getByRole("menuitem", { name: "Open in new tab", exact: true })
+      .click();
+    const tab = await opened;
+    try {
+      const response = await served;
+      expect(response.status()).toBe(200);
+      await expect(tab.locator("body")).toContainText(
+        "Outside folder notes line 1",
+      );
+    } finally {
+      await tab.close();
+    }
+
+    // Clicking Outside image now opens the image preview dialog.
+    await outsideImage.click();
+    const blockedDialog = page.getByRole("dialog", { name: "blocked.png" });
+    await expect(blockedDialog.getByRole("img")).toHaveJSProperty(
+      "naturalWidth",
+      40,
+    );
+    await page.keyboard.press("Escape");
+    await expect(blockedDialog).toBeHidden();
   },
 );
 
