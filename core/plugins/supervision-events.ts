@@ -43,6 +43,17 @@ export function liveRunEnded(value: EntityState): value is EntityState & {
     value.evidence?.work === false && value.outcome !== undefined;
 }
 
+/** A successor can already own work when its predecessor's live end arrives. */
+export function supersededLiveRunEnded(
+  value: EntityState,
+): value is EntityState & { terminal: number; outcome: TerminalOutcome } {
+  const terminal = value.terminal ?? 0;
+  return value.kind === "session" && terminal > 0 &&
+    (value.terminalObservedLive === true || value.terminalOrigin === "live") &&
+    value.outcome !== undefined && value.evidence?.work === true &&
+    value.runStartedAt !== undefined && value.runStartedAt >= terminal;
+}
+
 /** Missing facts from an older peer never authorize automation. PTYs and
  * unseen-failed helpers are intentionally not native work or pending input. */
 export function hasNoPendingActivity(value: EntityState): boolean {

@@ -16,6 +16,7 @@ import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 import ButtonFace from "./ButtonFace.tsx";
 import type { ButtonAppearance } from "./button-appearance.ts";
+import { unsettled, type UnsettledPaint } from "./Unsettled.tsx";
 import {
   showActionButtonDescription,
   showActionButtonPendingStatus,
@@ -61,6 +62,7 @@ export default function ActionButton(
     ref?(element: HTMLElement): void;
     selection?: ReturnType<typeof selection>;
     location?: ReturnType<typeof location>;
+    unsettled?: UnsettledPaint;
     "data-action"?: string;
     attributes?: {
       [attribute: `data-${string}`]: string | number | undefined;
@@ -107,10 +109,11 @@ export default function ActionButton(
       ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
       : help();
   const nativeButton = () => !props.inline && props.href === undefined;
+  const unsettledPaint = () => unsettled(props.unsettled);
   const busy = () =>
     props.menu?.kind === "command"
       ? props.menu.busy
-      : pending() || !!props.busy;
+      : pending() || !!props.busy || !!props.unsettled;
   // Reject repeated activation without blurring the invoking control while
   // the action opens a panel or dialog that needs to remember focus.
   const unavailableOrBusy = () =>
@@ -165,7 +168,11 @@ export default function ActionButton(
     "data-action": props["data-action"] ?? props.attributes?.["data-action"],
     ...props.selection,
     ...props.location,
-    class: props.location?.class ?? props.selection?.class ?? props.class,
+    class: [
+      props.location?.class ?? props.selection?.class ?? props.class,
+      unsettledPaint()?.class,
+    ].filter(Boolean).join(" ") || undefined,
+    style: unsettledPaint()?.style,
     autofocus: props.autofocus || undefined,
     onClick: activate,
     onKeyDown: props.inline

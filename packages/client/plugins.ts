@@ -339,6 +339,11 @@ export function createPlugins(o: {
       } else if (frame.t === "plugins.snapshot") catalog(frame);
       else if (frame.t === "plugins.controls") {
         state.update((draft) => {
+          if (
+            catalogEpoch === epoch &&
+            draft.catalog.tag === "ready" &&
+            frame.catalogRevision < draft.catalog.value.revision
+          ) return;
           const previous = controlsEpoch === epoch
             ? (draft.pendingControls ?? draft.controls)
             : draft.pendingControls;

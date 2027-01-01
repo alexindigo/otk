@@ -8,9 +8,16 @@
   color: var(--otk-fg-2);
   font-size: var(--text-meta);
 }
-.otk-composer-plugin-slot {
-  display: inline-flex;
-  flex-shrink: 0;
+.otk-composer-icon-slot {
+  inline-size: var(--control-size);
+  block-size: var(--control-size);
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  position: relative;
+}
+.otk-composer-icon-slot > .otk-icon-button {
+  position: relative;
 }
 .otk-prompt-context:has(.otk-composer-plugin-slot ~ .otk-composer-plugin-slot) {
   flex-wrap: wrap;

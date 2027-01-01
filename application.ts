@@ -945,6 +945,7 @@ export async function startApplication(
       savedBranches,
       helperStartLabels,
       collapsedParts,
+      originsByMessageIDs: (ids) => promptOrigins.originsByMessageIDs(ids),
       hasPendingPrompt: (id) => promptLedger.hasPending(id),
       bindRequestEffects: (coordinator, principal) =>
         promptLedger.start(coordinator, principal),

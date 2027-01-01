@@ -75,7 +75,10 @@ function resolved(
 }
 
 Deno.test("babysitter constants and record baseline/reset are exact and immutable", () => {
-  assertEquals(PING_TEXT, "Why did you stop?");
+  assertEquals(
+    PING_TEXT,
+    "Are you sure it's time to stop? Should we be working on something instead of completely stopping?",
+  );
   assertEquals(COOLDOWN_MS, 1_800_000);
   assertEquals(armed(), {
     schemaVersion: 1,
@@ -168,6 +171,54 @@ Deno.test("armed -> pending -> delivered -> next dot quiet -> following dot ping
     onPromptResolved(again.next, resolved(13)).next?.quietTerminal,
     undefined,
   );
+});
+
+for (const state of ["delivered", "unknown"] as const) {
+  for (const outcome of ["succeeded", "interrupted"] as const) {
+    Deno.test(`late ${state} preserves a pending ${outcome} quiet turn and the following turn pings below 30 minutes`, () => {
+      const pending = onSessionSettled(armed(), settled()).next;
+      const quiet = onRunEnded(Object.freeze(pending), ended(12, outcome));
+      assert(quiet.changed);
+      assertEquals(quiet.next?.pendingQuietTerminal, 12);
+      assertStrictEquals(onRunEnded(quiet.next, ended(13)).next, quiet.next);
+      const promoted = onPromptResolved(quiet.next, resolved(11, state));
+      assertEquals(promoted.next?.quietTerminal, 12);
+      assertEquals(promoted.next?.pendingQuietTerminal, undefined);
+      assertEquals(promoted.next?.pendingPing, undefined);
+      assert(onSessionSettled(promoted.next, settled(13, at + 200)).shouldPing);
+    });
+  }
+}
+
+for (const state of ["withdrawn", "failed"] as const) {
+  Deno.test(`late ${state} clears pending quiet evidence without changing the prior ping`, () => {
+    const pending = {
+      ...pinged(),
+      pendingPing: { terminal: 13, at: at + 100 },
+      pendingQuietTerminal: 14,
+      quietTerminal: 12,
+    };
+    const result = onPromptResolved(pending, resolved(13, state));
+    assertEquals(result.next?.pendingQuietTerminal, undefined);
+    assertEquals(result.next?.pendingPing, undefined);
+    assertEquals(result.next?.quietTerminal, 12);
+    assertEquals(result.next?.ping, pending.ping);
+  });
+}
+
+Deno.test("pending quiet evidence requires a newer outcome-qualified terminal and promotion never borrows old evidence", () => {
+  const pending = onSessionSettled(armed(), settled()).next;
+  for (const terminal of [10, 11]) {
+    assertEquals(onRunEnded(pending, ended(terminal)).changed, false);
+  }
+  assertEquals(onRunEnded(pending, ended(12, "failed")).changed, false);
+  for (const pendingQuietTerminal of [10, 11]) {
+    assertEquals(
+      onPromptResolved({ ...pending, pendingQuietTerminal }, resolved(11))
+        .next?.quietTerminal,
+      undefined,
+    );
+  }
 });
 
 for (const preconsumed of [false, true]) {
@@ -437,6 +488,8 @@ function serviceFixture() {
   const decisions: StopDecision[] = [], warnings: string[] = [];
   const tooltips: ({ lastPingAt?: number } | null)[] = [];
   let refusal: DecisionResult | undefined, conflict = false;
+  let transientSets = 0, transientDecisions = 0;
+  let concurrent: (() => BabysitRecord) | undefined;
   let sets = 0;
   const ctx: PluginContext = {
     pluginId: "session-babysitter",
@@ -453,6 +506,14 @@ function serviceFixture() {
       get: () => Promise.resolve(record),
       set(_id, value, options) {
         sets++;
+        if (transientSets > 0) {
+          transientSets--;
+          record = {
+            value: concurrent?.() ?? record?.value,
+            revision: (record?.revision ?? 0) + 1,
+          };
+          return Promise.resolve({ ok: false, code: "conflict" });
+        }
         if (conflict || (record?.revision ?? 0) !== options?.expectedRevision) {
           return Promise.resolve({ ok: false, code: "conflict" });
         }
@@ -463,6 +524,18 @@ function serviceFixture() {
     actions: {
       commitStopDecision(input) {
         decisions.push(input);
+        if (transientDecisions > 0) {
+          transientDecisions--;
+          record = {
+            value: concurrent?.() ?? record?.value,
+            revision: (record?.revision ?? 0) + 1,
+          };
+          return Promise.resolve({
+            ok: false,
+            code: "conflict",
+            message: "concurrent write",
+          });
+        }
         if (refusal) return Promise.resolve(refusal);
         assertEquals(input.expectedRevision, record?.revision ?? 0);
         record = {
@@ -496,6 +569,11 @@ function serviceFixture() {
     sets: () => sets,
     conflict() {
       conflict = true;
+    },
+    race(sets: number, decisions: number, next: () => BabysitRecord) {
+      transientSets = sets;
+      transientDecisions = decisions;
+      concurrent = next;
     },
     refuse(code: Exclude<DecisionResult, { ok: true }>["code"]) {
       refusal = { ok: false, code, message: "refused" };
@@ -558,13 +636,13 @@ for (
     "rejected",
   ] as const
 ) {
-  Deno.test(`service ${code} never marks a refused decision as pinged and never loops`, async () => {
+  Deno.test(`service ${code} never marks a refused decision as pinged and retries only bounded conflicts`, async () => {
     const f = serviceFixture();
     await f.emit("session.reconcile", reconcile());
     f.refuse(code);
     await f.emit("session.settled", settled());
     assertEquals(f.record(), armed());
-    assertEquals(f.decisions.length, 1);
+    assertEquals(f.decisions.length, code === "conflict" ? 3 : 1);
     assertEquals(f.warnings, [`Babysitter decision refused: ${code}`]);
     assertEquals(f.tooltips, [null]);
   });
@@ -574,8 +652,101 @@ Deno.test("service CAS conflict diagnoses without overwriting newer state or set
   const f = serviceFixture();
   f.conflict();
   await f.emit("session.reconcile", reconcile());
-  assertEquals(f.sets(), 1);
+  assertEquals(f.sets(), 3);
   assertEquals(f.tooltips, []);
   assertEquals(f.record(), undefined);
   assertEquals(f.warnings, ["Babysitter state conflict"]);
+});
+
+for (
+  const hook of [
+    "control.changed",
+    "session.runEnded",
+    "prompt.resolved",
+    "session.reconcile",
+  ] as const
+) {
+  Deno.test(`service ${hook} retries CAS against fresh state and revisions`, async () => {
+    const f = serviceFixture();
+    await f.emit("session.reconcile", reconcile());
+    await f.emit("session.settled", settled());
+    const pending = f.record()!;
+    const before = f.sets();
+    f.race(2, 0, () => ({ ...pending, pendingQuietTerminal: 12 }));
+    switch (hook) {
+      case "control.changed":
+        await f.emit(hook, {
+          sessionID,
+          controlID: "babysit",
+          on: false,
+          controlRevision: 2,
+          baselineTerminal: 13,
+          at,
+        });
+        assertEquals(f.record()?.controlRevision, 2);
+        assertEquals(f.tooltips.at(-1), null);
+        break;
+      case "session.runEnded":
+        await f.emit(hook, ended(13));
+        // A concurrent earlier end already consumed the quiet turn.
+        assertEquals(f.record()?.pendingQuietTerminal, 12);
+        assertEquals(f.sets(), before + 1);
+        break;
+      case "prompt.resolved":
+        await f.emit(hook, resolved(11));
+        assertEquals(f.record()?.quietTerminal, 12);
+        assertEquals(f.tooltips.at(-1), { lastPingAt: at });
+        break;
+      case "session.reconcile":
+        await f.emit(
+          hook,
+          reconcile({
+            pendingEffect: {
+              terminal: 11,
+              occurrenceKey: "babysit:11",
+              state: "delivered",
+              proposedAt: at,
+            },
+          }),
+        );
+        assertEquals(f.record()?.quietTerminal, 12);
+        assertEquals(f.tooltips.at(-1), { lastPingAt: at });
+        break;
+    }
+    if (hook !== "session.runEnded") assertEquals(f.sets(), before + 3);
+    assertEquals(f.warnings, []);
+  });
+}
+
+Deno.test("service decision CAS retry recomputes pendingPing rather than sending a duplicate prompt", async () => {
+  const f = serviceFixture();
+  await f.emit("session.reconcile", reconcile());
+  f.race(0, 2, () => onSessionSettled(armed(), settled()).next);
+  await f.emit("session.settled", settled());
+  assertEquals(f.decisions.map((decision) => decision.expectedRevision), [
+    1,
+    2,
+    3,
+  ]);
+  assertEquals(f.decisions.map((decision) => decision.prompt), [
+    { text: PING_TEXT },
+    undefined,
+    undefined,
+  ]);
+  assertEquals(f.record()?.pendingPing, { terminal: 11, at });
+  assertEquals(f.warnings, []);
+});
+
+Deno.test("service runEnded recovers on the third CAS attempt without losing concurrent fields", async () => {
+  const f = serviceFixture();
+  await f.emit("session.reconcile", reconcile());
+  await f.emit("session.settled", settled());
+  const pending = f.record()!;
+  const before = f.sets();
+  f.race(2, 0, () => ({ ...pending, handledTerminal: 12 }));
+  await f.emit("session.runEnded", ended(13));
+  assertEquals(f.sets(), before + 3);
+  assertEquals(f.record()?.pendingQuietTerminal, 13);
+  assertEquals(f.record()?.handledTerminal, 12);
+  assertEquals(f.warnings, []);
 });

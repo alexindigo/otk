@@ -25,7 +25,8 @@ import { bounded, resources, test } from "../support/resources.ts";
 import { WsClient } from "../support/ws-client.ts";
 
 const pluginId = "session-babysitter";
-const text = "Why did you stop?";
+const text =
+  "Are you sure it's time to stop? Should we be working on something instead of completely stopping?";
 
 /** Real stock native service, shipped application/Worker, and public RPCs. */
 async function nativeBabysitter(override = false) {

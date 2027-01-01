@@ -168,6 +168,8 @@ export interface OpencodeV2ServerConfig {
 type MetadataRefresh = {
   event: V2Event;
   execution?: V2Event;
+  terminalExecution?: V2Event;
+  terminalFailure?: PublicFailure;
   executionStarted?: boolean;
   failure?: PublicFailure;
   retry?: V2Event;
@@ -200,6 +202,19 @@ function startupCancelled(): DOMException {
  * and must never re-queue "inventory" while a resync is in flight. */
 export function isInventoryInvalidationEvent(type: string): boolean {
   return /^(worktree\.(updated|resolved)|location\.shutdown)$/.test(type);
+}
+
+/** Job events carry their session inside info, not the outer event scope. */
+export function jobUpdatedSessionID(
+  event: { type: string; data?: Record<string, unknown> },
+): string | undefined {
+  if (event.type !== "experimental.job.updated") return;
+  const info = event.data?.info;
+  if (!info || typeof info !== "object" || Array.isArray(info)) return;
+  const sid = Reflect.get(info, "sessionID");
+  return typeof sid === "string" && sid.length > 0 && sid !== "global"
+    ? sid
+    : undefined;
 }
 
 /** Managed-service connection, native identity and capability composition. */
@@ -2252,7 +2267,12 @@ export class OpencodeV2ServerAdapter implements Adapter {
         /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
       ) {
         const parent = this.#cache.fact(changedID)?.parentID;
-        if (parent) this.#observeDelivery(parent, undefined, true);
+        if (parent) {
+          this.#observeDelivery(parent, undefined, true);
+          if (this.#completionCandidates.has(parent)) {
+            this.#confirmCompletion(parent, client, signal);
+          }
+        }
       }
     }
     if (changedID && event.type === "session.deleted") {
@@ -2330,7 +2350,19 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (/^(permission\.|form\.)/.test(event.type)) {
       return;
     }
+    const jobSid = jobUpdatedSessionID(event);
+    if (jobSid) {
+      const id = ids.encode(jobSid);
+      if (this.#completionCandidates.has(id)) {
+        this.#confirmCompletion(id, client, signal);
+      }
+      return;
+    }
     if (typeof sid !== "string" || sid === "global") return;
+    if (
+      event.type === "session.compaction.ended" &&
+      this.#completionCandidates.has(ids.encode(sid))
+    ) this.#confirmCompletion(ids.encode(sid), client, signal);
     const shellEnd = sessionShellTerminal(event);
     if (shellEnd) {
       this.#queueMetadata(
@@ -2405,10 +2437,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const sid = event.data.sessionID as string;
     const previous = this.#metadataRefresh.get(sid);
     const execution = /^session\.execution\./.test(event.type);
+    const terminalExec = /^session\.execution\.(succeeded|failed|interrupted)$/
+      .test(event.type);
     if (execution) this.#executionRevision++;
     const value: MetadataRefresh = {
       ...previous,
       event,
+      terminalExecution: terminalExec ? event : previous?.terminalExecution,
+      terminalFailure: terminalExec ? failure : previous?.terminalFailure,
       executionStarted: event.type === "session.execution.started" ||
         previous?.executionStarted,
       ...(execution ? { execution: event, failure } : {}),
@@ -2569,6 +2605,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (!live()) return;
     }
     if (
+      value.terminalExecution ||
       /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
     ) {
       this.#workObserved.delete(sid);
@@ -2633,23 +2670,35 @@ export class OpencodeV2ServerAdapter implements Adapter {
     ) {
       entry.activity = { ...entry.activity, terminalOrigin: "live" };
     }
+    const liveTerminalEvent = value.terminalExecution ??
+      (/^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)
+        ? event
+        : undefined);
+    const liveTerminalFailure = value.terminalExecution
+      ? value.terminalFailure
+      : executionFailure;
     if (
-      /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type) &&
-      event.data.reason !== "shutdown" &&
-      (event.created === undefined || event.created === ended) &&
-      event.type === `session.execution.${entry.activity?.outcome}` &&
+      liveTerminalEvent &&
+      liveTerminalEvent.data.reason !== "shutdown" &&
+      (liveTerminalEvent.created === undefined ||
+        liveTerminalEvent.created === ended) &&
+      liveTerminalEvent.type ===
+        `session.execution.${entry.activity?.outcome}` &&
       entry.activity?.terminal === ended && ended
     ) {
       entry.activity = {
         ...entry.activity,
         terminalOrigin: "live",
-        ...(entry.parentID && event.id?.startsWith("evt_")
-          ? { runID: event.id.replace(/^evt_/, "msg_") }
+        ...(entry.parentID && liveTerminalEvent.id?.startsWith("evt_")
+          ? { runID: liveTerminalEvent.id.replace(/^evt_/, "msg_") }
           : {}),
-        ...(executionFailure ? { terminalFailure: executionFailure } : {}),
+        ...(liveTerminalFailure
+          ? { terminalFailure: liveTerminalFailure }
+          : {}),
       };
       if (
-        entry.activity.outcome === "succeeded" && millis(raw.time.busy) <= ended
+        entry.activity.outcome === "succeeded" &&
+        millis(raw.time.busy) <= ended && !this.#running.has(sid)
       ) {
         this.#completionCandidates.set(entry.id, ended);
       }

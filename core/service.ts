@@ -43,7 +43,11 @@ import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
 import type { HeldTranscriptWindow } from "./features/held-transcripts.ts";
 import type { HelperStartLabels } from "./features/helper-start-labels.ts";
-import type { CollapsedPartCache } from "./features/message-bodies.ts";
+import {
+  type CollapsedPartCache,
+  type DeliverBodiesOptions,
+  withMessageOrigin,
+} from "./features/message-bodies.ts";
 import type { WebSocketPeerTransport } from "./peers/websocket.ts";
 import type { StartupPhase } from "./startup-phases.ts";
 import { publishAfterJoin } from "./ready-join.ts";
@@ -93,6 +97,7 @@ export interface CoreOptions {
   savedBranches?: Pick<SavedBranches, "reclaimOneRetired">;
   helperStartLabels?: HelperStartLabels;
   collapsedParts?: CollapsedPartCache;
+  originsByMessageIDs?: DeliverBodiesOptions["originsByMessageIDs"];
   hasPendingPrompt?: (sessionID: string) => boolean;
   bindRequestEffects?(coordinator: RequestCoordinator, principal: string): void;
   wakeRequestEffects?(harnessID: string, generation: string): void;
@@ -151,6 +156,7 @@ export function startInstance(
   requests?: Pick<RequestCoordinator, "wake" | "wakeReadable">,
   held?: HeldTranscriptWindow,
   phase?: StartupPhase,
+  originsByMessageIDs?: CoreOptions["originsByMessageIDs"],
 ): Promise<void> {
   const admission = ownership.scope(instance.publication());
   const view = index.scoped(admission);
@@ -283,6 +289,9 @@ export function startInstance(
     }
   };
   const emitContent: HarnessSink["content"] = (id, event, clock) => {
+    if (originsByMessageIDs) {
+      event = withMessageOrigin(event, originsByMessageIDs);
+    }
     for (const source of sources) source.content?.(id, event);
     connections.content(
       id,
@@ -603,6 +612,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       sources,
       options.diagnostics,
       options.helperStartLabels,
+      options.originsByMessageIDs,
       options.collapsedParts,
       options.hasPendingPrompt,
     );
@@ -647,6 +657,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
           readiness,
           options.heldTranscripts,
           options.phase,
+          options.originsByMessageIDs,
         );
       }).catch(async (cause) => {
         if (stopping || owner.publicationSignal.aborted) return;
@@ -794,6 +805,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       readiness,
       options.heldTranscripts,
       options.phase,
+      options.originsByMessageIDs,
     );
     check();
     options.phase?.("default-adapter-started");
