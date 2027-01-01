@@ -1,101 +1,71 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { ExecutionIndicator } from "@otk/client";
+import type { ExecutionIndicator, OwnerDetails } from "@otk/client";
+import { projectOwnerDetails } from "@otk/client";
 import { Show } from "solid-js";
-import ActionButton from "./ActionButton.tsx";
 import { ContainerIcon, ServerIcon } from "./ChromeIcons.tsx";
 import { ExecutionLed } from "./ConnectionLight.tsx";
-import {
-  effectiveExecutionStatus,
-  executionStatuses,
-} from "./ExecutionStatus.tsx";
 import { fittedActionControl } from "./fitted-action-control.ts";
-import { nativeAttributes } from "./native-attributes.ts";
 import { factHelp } from "./tooltip.ts";
+import Popover from "./surface/Popover.tsx";
+import OwnerDetailsPopover from "./OwnerDetailsPopover.tsx";
+import {
+  ownerDetailsRefreshAction,
+  ownerIndicatorView,
+} from "./owner-indicator.ts";
 import "./OwnerIndicator.css" with { type: "text" };
 
-export default function OwnerIndicator(
-  props: {
-    owner: ExecutionIndicator;
-    small?: boolean;
-    onOpenDrain?(owner: ExecutionIndicator): void;
-  },
-) {
-  const effective = () =>
-    effectiveExecutionStatus(props.owner.status, props.owner.drain);
-  const status = () => {
-    const value = effective();
-    return value ? executionStatuses[value] : undefined;
-  };
-  const drainBlocked = () => effective() === "drain-blocked";
-  const interactive = () => drainBlocked() && !!props.onOpenDrain;
-  const hint = () => {
-    const { name, count, source, drain } = props.owner;
-    const sessions = count === undefined
-      ? undefined
-      : `${count} ${count === 1 ? "session" : "sessions"}`;
-    const missing = drainBlocked() && drain?.missingModels?.length
-      ? `Missing: ${drain.missingModels.join(", ")}`
-      : undefined;
-    const actionHint = interactive() ? "Click for details" : undefined;
-    return {
-      name,
-      details: [status()?.word, missing, sessions, actionHint]
-        .filter(Boolean)
-        .join(", "),
-      source,
-    };
-  };
-  const native = nativeAttributes(() => factHelp(hint()));
-  const artwork = () => (
-    <Show when={props.owner.kind !== "host-custom"} fallback={<ServerIcon />}>
-      <ContainerIcon />
-      <Show when={status()?.led}>
-        {(led) => (
-          <span aria-hidden="true">
-            <ExecutionLed tiny state={led()} />
-          </span>
-        )}
-      </Show>
-    </Show>
-  );
+export default function OwnerIndicator(props: {
+  owner: ExecutionIndicator;
+  small?: boolean;
+  details?: OwnerDetails;
+  onManageProviders?(): void;
+  onOpenDrain?(owner: ExecutionIndicator): void;
+}) {
+  const presentation = () => ownerIndicatorView(props.owner, !!props.details);
+  const view = () =>
+    props.details?.view() ?? projectOwnerDetails({
+      owner: props.owner,
+      integrations: [],
+      tools: [],
+      error: "Provider details unavailable here",
+    });
   return (
-    <Show
-      when={interactive()}
-      fallback={
+    <Popover
+      label="Container details"
+      triggerLabel={factHelp(presentation().help)["aria-label"]}
+      triggerClass="otk-owner-indicator"
+      triggerAttributes={factHelp(presentation().help)}
+      size="content"
+      onOpen={props.details?.open}
+      onClose={props.details?.close}
+      trigger={
         <span
-          ref={native.ref}
-          class="otk-owner-indicator"
+          class="otk-owner-artwork"
           data-owner-kind={props.owner.kind}
           data-small={props.small || undefined}
-          data-otk-focus="content"
-          role="img"
-          tabindex={0}
-          {...native.attributes}
         >
-          {artwork()}
+          <Show when={!presentation().host} fallback={<ServerIcon />}>
+            <ContainerIcon />
+            <Show when={presentation().led}>
+              {(led) => <ExecutionLed tiny state={led()} />}
+            </Show>
+          </Show>
         </span>
       }
     >
-      <ActionButton
-        action={fittedActionControl(() => ({
-          run: () => props.onOpenDrain?.(props.owner),
+      <OwnerDetailsPopover
+        view={view()}
+        status={presentation().effective}
+        refresh={props.details && ownerDetailsRefreshAction(props.details)}
+        manage={props.onManageProviders && fittedActionControl(() => ({
+          run: props.onManageProviders!,
         }))}
-        class="otk-owner-indicator otk-owner-indicator-button"
-        label={[hint().name, hint().details, hint().source]
-          .filter(Boolean)
-          .join("\n")}
-        tooltip={[hint().name, hint().details, hint().source]
-          .filter(Boolean)
-          .join(" - ")}
-        attributes={{
-          "data-owner-kind": props.owner.kind,
-          "data-small": props.small ? "true" : undefined,
-          "data-drain-blocked": "true",
-          "data-otk-focus": "content",
-        }}
-      >
-        {artwork()}
-      </ActionButton>
-    </Show>
+        drain={presentation().blocked && props.onOpenDrain
+          ? fittedActionControl(() => ({
+            run: () => props.onOpenDrain?.(props.owner),
+          }))
+          : undefined}
+      />
+    </Popover>
   );
 }

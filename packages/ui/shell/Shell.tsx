@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { bindSourceSelectionCopy, copyText } from "../clipboard.ts";
 import { solidState } from "../state/binding.ts";
+import { bindOwnerDetails } from "./owner-details.ts";
 import { otkMark } from "../components/brand.ts";
 import {
   acquireProviderInventory,
@@ -1849,6 +1850,33 @@ export default function Shell(
                                   : undefined;
                               };
                               const liveWaiting = () => waitingPane();
+                              const ownerServer = () =>
+                                liveTarget()?.sidecarId ??
+                                  liveWaiting()?.target.sidecarId;
+                              const executionOwner = () => {
+                                const t = liveTarget();
+                                if (t) {
+                                  return resources.executionOwner(
+                                    t.sidecarId,
+                                    actions.selectedEntry() ?? info(),
+                                    project()?.directory,
+                                  );
+                                }
+                                const w = liveWaiting();
+                                return w
+                                  ? resources.executionOwner(
+                                    w.target.sidecarId,
+                                    undefined,
+                                    w.target.directory,
+                                  )
+                                  : undefined;
+                              };
+                              const ownerDetails = bindOwnerDetails(
+                                resources,
+                                ownerServer,
+                                executionOwner,
+                                () => void commands.run("settings.open"),
+                              );
                               const activeKey = () => {
                                 const t = liveTarget();
                                 if (t) {
@@ -2178,24 +2206,10 @@ export default function Shell(
                                       draftRecoveries={drafts
                                         .orphanRecoveries()}
                                       draftRecoveryDestination={activeKey()}
-                                      executionOwner={(() => {
-                                        const t = liveTarget();
-                                        if (t) {
-                                          return resources.executionOwner(
-                                            t.sidecarId,
-                                            actions.selectedEntry() ?? info(),
-                                            project()?.directory,
-                                          );
-                                        }
-                                        const w = liveWaiting();
-                                        return w
-                                          ? resources.executionOwner(
-                                            w.target.sidecarId,
-                                            undefined,
-                                            w.target.directory,
-                                          )
-                                          : undefined;
-                                      })()}
+                                      executionOwner={executionOwner()}
+                                      ownerDetails={ownerDetails.details}
+                                      onManageOwnerProviders={ownerDetails
+                                        .manage()}
                                       onOpenOwnerDrain={(owner) => {
                                         const sid = liveTarget()?.sidecarId ??
                                           liveWaiting()?.target.sidecarId;

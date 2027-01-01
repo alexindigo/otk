@@ -25,3 +25,5 @@ export function factHelp(facts: HelpFacts) {
     "data-otk-help-source": facts.source,
   } as const;
 }
+
+export type NativeHelpAttributes = Partial<ReturnType<typeof factHelp>>;

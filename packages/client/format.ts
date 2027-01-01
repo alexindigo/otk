@@ -2,6 +2,10 @@
 const exact = new Intl.NumberFormat("en-US");
 /** Exact audit counts; compact labels remain the usage formatter's concern. */
 export const exactCount = (value: number): string => exact.format(value);
+/** A numeric reading and its total share one presentation separator. */
+export function formatRatio(value: string, total: string): string {
+  return `${value} / ${total}`;
+}
 /** Unknown attribution (including legacy empty models) has no model label. */
 export function formatAssistantModelLabel(
   ref?: { provider?: string; model?: string },

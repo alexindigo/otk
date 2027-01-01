@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-owner-details {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+.otk-owner-details-header,
+.otk-owner-details-providers,
+.otk-owner-provider,
+.otk-owner-quota {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-inline-size: 0;
+}
+.otk-owner-provider {
+  padding-block: var(--space-2);
+  border-block-start: thin solid var(--otk-border);
+}
+.otk-owner-provider-heading,
+.otk-owner-account,
+.otk-owner-quota-caption,
+.otk-owner-budget,
+.otk-owner-details-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.otk-owner-account-identity {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.otk-owner-quota-lane {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-variant-numeric: tabular-nums;
+}

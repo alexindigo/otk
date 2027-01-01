@@ -146,7 +146,7 @@ async function checkTree(
 export async function installTargetsWrapper(
   path: string,
   uid?: number,
-  body = renderTargetsCliWrapper(),
+  body: string = renderTargetsCliWrapper(),
   isManaged = isManagedTargetsWrapper,
 ): Promise<void> {
   try {

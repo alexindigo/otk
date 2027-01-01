@@ -25,6 +25,7 @@ import { V2ProjectSeeds } from "./project-seeds.ts";
 import { V2Providers } from "./providers.ts";
 import type { ClaudeExternalRuntime } from "./claude-external.ts";
 import { readNativeCredentialIdentities } from "./credential-identity.ts";
+import { collectProviderUsage, readClaudeAccount } from "./provider-usage.ts";
 import {
   affectedProjectDirectories,
   nativeProjectMetadata,
@@ -239,6 +240,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       call,
       input.environment.facets.files,
       input.retainedSessions,
+      input.environment.facets.home?.path,
     );
     return {};
   };
@@ -345,7 +347,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   readonly pending: V2Pending;
   readonly prompts: V2Prompt;
   readonly #shells = new V2Shells();
-  #run?: { files?: Files };
+  #run?: { files?: Files; home?: string };
   #retainedSessions: readonly SessionID[] = [];
   #stopping?: Promise<void>;
   #reportStream?: StreamID;
@@ -684,6 +686,22 @@ export class OpencodeV2ServerAdapter implements Adapter {
           );
         }
       },
+      async (signal) => {
+        const client = this.stream.client;
+        const active = AbortSignal.any([signal, client.signal]);
+        return await collectProviderUsage({
+          native: this.#nativeTranscript(active)?.source,
+          home: this.#run?.home,
+          files: this.#run?.files,
+          nativeLimits: async (bounded) =>
+            (await client.read(
+              (api) => api.experimental.usage.limits(),
+              bounded,
+              "interactive",
+            )).data,
+        }, active);
+      },
+      (signal) => readClaudeAccount(this.#run?.home, this.#run?.files, signal),
     );
     this.providers.observe(() =>
       config.report.status({ changed: ["providers"] })
@@ -954,12 +972,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
     { signal }: Call,
     files: Files | undefined,
     retainedSessions: readonly SessionID[] = [],
+    home?: string,
   ): Promise<void> {
     signal.throwIfAborted();
     if (this.#run || this.#stopping) {
       throw new HarnessError("started", "Harness is already started");
     }
-    const run = this.#run = { files };
+    const run = this.#run = { files, home };
     this.#readerConnected = false;
     this.#retainedSessions = retainedSessions;
     const { config } = this;

@@ -22,7 +22,7 @@ import {
   afterFocusLayout,
   focusControl,
 } from "../../keyboard/focus.ts";
-import { tooltip } from "../tooltip.ts";
+import { type factHelp, tooltip } from "../tooltip.ts";
 import { type DisclosureCause, SurfaceDisclosure } from "../Disclosure.tsx";
 import { placeHelp } from "./help-placement.ts";
 
@@ -164,10 +164,12 @@ export default function Popover(props: {
   triggerClass?: string;
   triggerOn?: boolean;
   triggerUnsettled?: UnsettledPaint;
-  triggerAttributes?: Pick<
-    ComponentProps<"button">,
-    "name" | "aria-describedby" | "aria-invalid"
-  >;
+  triggerAttributes?:
+    & Pick<
+      ComponentProps<"button">,
+      "name" | "aria-describedby" | "aria-invalid"
+    >
+    & Partial<ReturnType<typeof factHelp>>;
   title?: string;
   titleAction?: Element;
   size?: "wide" | "content" | "fit" | "picker";
@@ -478,6 +480,7 @@ export default function Popover(props: {
       openedBy = "keyboard";
     },
   }));
+  const triggerFacts = nativeAttributes(() => props.triggerAttributes ?? {});
   function draggingSelection(): boolean {
     const selected = document.getSelection();
     if (
@@ -568,6 +571,7 @@ export default function Popover(props: {
               port={popupPort}
               label={triggerLabel()}
               hint={hint()}
+              attributes={triggerFacts.attributes}
               class={triggerClass(
                 `${props.triggerClass ?? ""} ${
                   unsettled(props.triggerUnsettled)?.class ?? ""
@@ -575,6 +579,7 @@ export default function Popover(props: {
               )}
               ref={(element) => {
                 trigger = element;
+                triggerFacts.ref(element);
               }}
               face={{
                 name: props.triggerAttributes?.name,
@@ -596,6 +601,7 @@ export default function Popover(props: {
           <a
             href={props.href}
             draggable={false}
+            {...tooltip(hint(), props.preview)}
             {...triggerNative.attributes}
             {...selection({
               kind: "candidate",
@@ -604,7 +610,6 @@ export default function Popover(props: {
               class: triggerClass(props.triggerClass),
             })}
             aria-label={triggerLabel()}
-            {...tooltip(hint(), props.preview)}
             aria-describedby={props.preview
               ? anchor
               : props.triggerAttributes?.["aria-describedby"]}

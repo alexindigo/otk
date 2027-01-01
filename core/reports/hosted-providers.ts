@@ -248,7 +248,8 @@ export function hostedProviders(
   declared: (name: string) => boolean,
   host: ProviderHost,
 ): Legacy.ProvidersCapability | undefined {
-  const { list, start, attempt, complete, cancel, account, models } = ports;
+  const { list, start, attempt, complete, cancel, account, models, usage } =
+    ports;
   if (
     !list || !start || !attempt || !complete || !cancel || !account ||
     !declared("providers.list") || !declared("providers.start") ||
@@ -308,6 +309,14 @@ export function hostedProviders(
     return items.map((item) => providerIntegration(item, host.tools));
   }
   return {
+    ...(usage && declared("providers.usage") && {
+      async usage(signal?: AbortSignal) {
+        const call = providerCall(host, host.signal(), signal);
+        const result = await host.result(usage.call(ports, {}, call));
+        call.signal.throwIfAborted();
+        return result;
+      },
+    }),
     ...(host.tools && {
       signIn({ directory, integrationID, methodID }) {
         const id = cachedToolID(directory, integrationID, methodID);

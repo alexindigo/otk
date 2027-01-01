@@ -145,6 +145,45 @@ export interface ProviderAccountIdentity {
   org?: string;
 }
 
+/** Secret-free subscription facts, never credentials or native HTTP bodies. @implementedBy adapter */
+export interface ProviderQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetsAt?: number;
+  detail?: string;
+}
+/** Normalized monetary quota facts. @implementedBy adapter */
+export interface ProviderQuotaBudget {
+  id: string;
+  label: string;
+  spent: number;
+  limit: number;
+  currency?: string;
+  resetsAt?: number;
+  scope?: string;
+}
+/** One independently observed quota source. @implementedBy adapter */
+export interface ProviderQuotaEntry {
+  providerID: string;
+  label: string;
+  state: "ready" | "unavailable" | "stale" | "expired" | "unsupported";
+  observedAt?: number;
+  plan?: string;
+  account?: ProviderAccountIdentity;
+  windows: readonly ProviderQuotaWindow[];
+  budgets?: readonly ProviderQuotaBudget[];
+  detail?: string;
+}
+/** Demand-owned quota observation. @implementedBy adapter */
+export interface ProviderQuotaSnapshot {
+  observedAt: number;
+  entries: readonly ProviderQuotaEntry[];
+}
+/** Quotas use instance context, never caller-supplied credential inputs. @implementedBy adapter */
+// deno-lint-ignore no-empty-interface -- The instance owns all quota selectors.
+export interface ProviderUsageInput {}
+
 /** Draft 9 A6 row 10. @implementedBy adapter */
 export interface ProviderSourceFact {
   description: string;
@@ -280,6 +319,10 @@ export interface ProviderSignInResult {
 }
 /** Draft 9 A6 row 10; legacy `providers`, including `readAgentModels`. @implementedBy adapter */
 export interface ProvidersCapability {
+  usage?(
+    input: ProviderUsageInput,
+    call: Call,
+  ): Promise<ProviderQuotaSnapshot>;
   list?(input: ProvidersListInput, call: Call): Promise<ProvidersListResult>;
   models?(
     input: ProviderModelsInput,
