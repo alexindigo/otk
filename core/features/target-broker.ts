@@ -1711,6 +1711,11 @@ export class TargetBroker {
     });
   }
 
+  /** Read current grants and scope liveness without coupling brokers to provider kinds. */
+  grantedTargetsForScope(scope: TargetScope): readonly TargetRecord[] {
+    return this.feature.targetsForScope(scope);
+  }
+
   /** Return true if any non-destroy broker job is currently active for `targetID`. */
   hasActiveWork(targetID: string): boolean {
     return hasActiveBrokerJob(this.#activeJobs, targetID);

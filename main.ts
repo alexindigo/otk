@@ -118,7 +118,16 @@ import {
   signingProcessOwner,
   signingWrapperVersion,
 } from "@otk/signing";
-import { installTargets, renderTargetsLaunchShim } from "@otk/targets";
+import {
+  installTargets,
+  renderAdbLaunchShim,
+  renderTargetsLaunchShim,
+} from "@otk/targets";
+import {
+  createAdbBrokerProxy,
+  createAdbDeviceProvider,
+  validateAdbDeviceConfig,
+} from "@otk/target-adb";
 import { createLibvirtLocalProvider } from "@otk/target-libvirt-local";
 import { createSshTargetProvider } from "@otk/target-ssh";
 import { createProxmoxLxcProvider } from "@otk/target-proxmox-lxc";
@@ -532,13 +541,46 @@ async function compose(
       },
       targets: {
         wrapper: renderTargetsLaunchShim(),
+        adbWrapper: renderAdbLaunchShim(),
         async open({ home, control }) {
           const directory = await installTargets(home, signingUid);
-          return await targetBroker.open({
+          const broker = await targetBroker.open({
             scope,
             directory,
             stagingDir: control,
           });
+          try {
+            const adb = await createAdbBrokerProxy({
+              socketPath: directory.adbSocketPath,
+              validateDirectory: directory.validate,
+              resolveAllowedDevices: () =>
+                targetBroker.grantedTargetsForScope(scope)
+                  .filter((target) => target.provider === "adb-device")
+                  .map((target) => validateAdbDeviceConfig(target.config)),
+              subscribeGrants: (changed) =>
+                targetBroker.feature.listenAuthorization(changed),
+            });
+            return {
+              async close() {
+                const results = await Promise.allSettled([
+                  adb.close(),
+                  broker.close(),
+                ]);
+                const errors = results.flatMap((r) =>
+                  r.status === "rejected" ? [r.reason] : []
+                );
+                if (errors.length) {
+                  throw new AggregateError(
+                    errors,
+                    "Target endpoints failed to close",
+                  );
+                }
+              },
+            };
+          } catch (error) {
+            await broker.close();
+            throw error;
+          }
         },
       },
       log: (level, message) => diagnostic(level, message),
@@ -1192,6 +1234,7 @@ async function compose(
         await startHostSigning(broker, env.HOME, signingUid, diagnostic);
       },
       targetProviders: [
+        createAdbDeviceProvider(),
         createLibvirtLocalProvider(
           isAbsolute(cfg.state.path) ? { stateDir: cfg.state.path } : undefined,
         ),

@@ -517,6 +517,8 @@ export async function startApplication(
       new ComputeTargetsStore(store),
       options.targetProviders ?? [],
       {
+        listenScopeChanges: (changed) =>
+          inbox.programs?.store.listen(() => changed()) ?? (() => {}),
         scopeActive(scope) {
           if (scope.kind !== "program") return true;
           return inbox.programs?.store.hasActive(principal(), scope.id) ?? true;
