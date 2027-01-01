@@ -59,3 +59,21 @@ export function claimPendingReply(
     owner_run: ownerRun,
   };
 }
+
+/** Reconcile unknown post-dispatch outcomes on initial execution, or once
+ * immediately after a custody receipt crosses its one-shot replay fence. */
+export function shouldReconcileUnknownEffect(input: {
+  dispatched: boolean;
+  recover: boolean;
+  replayed: boolean;
+  reconcileUnknown: boolean;
+  hasCustody: boolean;
+  recoversOnStart: boolean;
+  isUnknownOutcome: boolean;
+}): boolean {
+  return input.dispatched &&
+    (!input.recover || input.replayed) &&
+    input.reconcileUnknown &&
+    (!input.hasCustody || input.recoversOnStart) &&
+    input.isUnknownOutcome;
+}

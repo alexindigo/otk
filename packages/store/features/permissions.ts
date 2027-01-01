@@ -277,7 +277,7 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
   ): Record<string, PermissionJournalState> {
     if (!requests.length) return {};
     const rows = this.db.connection.prepare(
-      "SELECT a.session,a.request_id,MAX(a.outcome='confirmed') AS confirmed,MAX(a.outcome='started' AND (a.source<>'auto' OR a.id>?)) AS blocking_started,MAX(a.outcome='started' AND a.source='auto' AND a.id<=?) AS orphaned_auto FROM permission_activity a JOIN json_each(?) wanted ON a.session=json_extract(wanted.value,'$.session') AND a.request_id=json_extract(wanted.value,'$.requestID') WHERE a.outcome IN ('started','confirmed') GROUP BY a.session,a.request_id",
+      "SELECT a.session,a.request_id,MAX(a.outcome='confirmed') AS confirmed,MAX((a.outcome='started' AND (a.source<>'auto' OR a.id>?)) OR (a.outcome='failed' AND a.source='manual')) AS blocking_started,MAX(a.outcome='started' AND a.source='auto' AND a.id<=?) AS orphaned_auto FROM permission_activity a JOIN json_each(?) wanted ON a.session=json_extract(wanted.value,'$.session') AND a.request_id=json_extract(wanted.value,'$.requestID') WHERE a.outcome IN ('started','confirmed','failed') GROUP BY a.session,a.request_id",
     ).all(bootWatermark, bootWatermark, JSON.stringify(requests));
     return Object.fromEntries(
       rows.map((
@@ -322,6 +322,48 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       for (const row of rows) {
         const id = Number(row.id);
         const changed = update.run(result.error, result.failure ?? null, id);
+        if (!changed.changes) continue;
+        retired++;
+        for (const member of familyStmt.all(id)) {
+          sessions.add(String(member.session));
+        }
+      }
+      if (retired) {
+        this.changed({
+          kind: "activity",
+          sessions: [...sessions].sort(),
+          requests: [{ session: s, requestID: r, outcome: "failed" }],
+        }, scope);
+      }
+      return retired;
+    }, tx);
+  }
+  /** Retire the exact interrupted manual start for one request owner so a fresh
+   * manual intent can take over after exact native proof that the ask remains pending. */
+  retireManualStart(
+    session: string,
+    requestID: string,
+    owner: string,
+    result: { error: string; failure?: string },
+    tx?: StoreWrite,
+  ): number {
+    return this.db.write((scope) => {
+      const s = key(session), r = key(requestID), o = key(owner);
+      const rows = this.db.connection.prepare(
+        "SELECT id FROM permission_activity WHERE session=? AND request_id=? AND outcome='started' AND source='manual' AND owner=? ORDER BY id",
+      ).all(s, r, o);
+      if (!rows.length) return 0;
+      const update = this.db.connection.prepare(
+        "UPDATE permission_activity SET outcome='failed',error=?,failure=? WHERE id=? AND source='manual' AND outcome='started' AND owner=?",
+      );
+      const familyStmt = this.db.connection.prepare(
+        "SELECT session FROM permission_activity_family WHERE activity=? ORDER BY session",
+      );
+      const sessions = new Set<string>();
+      let retired = 0;
+      for (const row of rows) {
+        const id = Number(row.id);
+        const changed = update.run(result.error, result.failure ?? null, id, o);
         if (!changed.changes) continue;
         retired++;
         for (const member of familyStmt.all(id)) {

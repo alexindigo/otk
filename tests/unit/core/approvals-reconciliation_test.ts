@@ -15,6 +15,8 @@ import { OperationFailure } from "@otk/protocol";
 import {
   beginApprovalActivity,
   decideAutoScanAction,
+  manualReplyOwner,
+  manualUnsettledFailure,
   PermissionFeature,
 } from "../../../core/features/approvals.ts";
 import { IndexStore, RpcRegistry } from "../../../core/mod.ts";
@@ -846,6 +848,178 @@ test("server rejects helper policy and removes deleted session policy durably wi
   try {
     assertEquals(new PermissionStore(reopened).enabled(), []);
   } finally {
+    await reopened.close();
+  }
+});
+
+test("manualReplyOwner and manualUnsettledFailure produce exact owner key and public failure", () => {
+  assertEquals(
+    manualReplyOwner({
+      clientID: "c1",
+      key: "k1",
+      window: "w1",
+    }),
+    JSON.stringify(["permission-reply", "c1", "k1", "w1", null]),
+  );
+  assertEquals(
+    manualReplyOwner({
+      clientID: "c1",
+      key: "k1",
+      window: "w1",
+      origin: "composer",
+    }),
+    JSON.stringify(["permission-reply", "c1", "k1", "w1", "composer"]),
+  );
+  const unsettled = manualUnsettledFailure("Target Session");
+  const parsed = JSON.parse(unsettled.failure);
+  assertEquals(parsed.code, "permission.still-pending");
+  assertEquals(parsed.retry, "new-intent");
+  assertEquals(parsed.facts.action, "permission.reply");
+  assertEquals(parsed.facts.actionLabel, "Permission reply");
+  assertEquals(parsed.facts.target.label, "Target Session");
+  assertEquals(unsettled.error, parsed.facts.reason);
+  assertEquals(typeof parsed.diagnosticID, "string");
+});
+
+test("unsettleManualStart retires only the exact owner, preserves manual fallback across scans and restarts, and allows fresh manual takeover", async () => {
+  const path = await fixture();
+  const db = new OtkDb(path, [permissionMigrations], { busyms: 5000 });
+  const store = new PermissionStore(db), index = new IndexStore();
+  const request = recoveryRequest("manual-takeover");
+  const ownerA = {
+    clientID: "client-a",
+    key: "key-a",
+    window: "win-a",
+  };
+  const ownerB = {
+    clientID: "client-b",
+    key: "key-b",
+    window: "win-b",
+  };
+  const op = (key: typeof ownerA) => ({
+    key,
+    signal: new AbortController().signal,
+    progress() {},
+    beforeEffect: () => Promise.resolve(),
+    checkpoint: () => Promise.resolve(),
+  });
+  let autoAttempts = 0;
+  const manualReplies: { optionId: string; message?: string }[] = [];
+  const feature = new PermissionFeature(store, index, {
+    listPermissions: () => Promise.resolve([request]),
+    replyPermission: (input, _context, automatic) => {
+      if (automatic) {
+        autoAttempts++;
+        return Promise.resolve();
+      }
+      manualReplies.push({ optionId: input.optionId, message: input.message });
+      return Promise.resolve();
+    },
+  });
+  try {
+    store.setAuto(request.sessionID, true);
+    store.start({
+      ...recoveryActivity(request, "manual"),
+      owner: manualReplyOwner(ownerA),
+    });
+    index.reset([entry(request.sessionID)]);
+    await waitFor(
+      () => feature.manualPermissionKeys(request.sessionID, [request.id]),
+      (keys) => keys.length === 1,
+    );
+    assertEquals(autoAttempts, 0);
+
+    // Different owner cannot unsettle ownerA's active manual start.
+    assertEquals(
+      feature.unsettleManualStart(request.sessionID, request.id, op(ownerB)),
+      false,
+    );
+    assertEquals(store.unconfirmedManual(request.sessionID, request.id), true);
+
+    // Exact owner retires its manual start and preserves manual fallback.
+    assertEquals(
+      feature.unsettleManualStart(request.sessionID, request.id, op(ownerA)),
+      true,
+    );
+    assertEquals(store.unconfirmedManual(request.sessionID, request.id), false);
+    assertEquals(
+      feature.unsettleManualStart(request.sessionID, request.id, op(ownerA)),
+      false,
+      "Second unsettle call is an idempotent no-op",
+    );
+
+    // Auto-approve scans must still keep the ask in manual fallback, never stealing it.
+    feature.connection("reconnecting");
+    index.reset([entry(request.sessionID)]);
+    feature.connection("connected");
+    index.upsert(entry(request.sessionID));
+    await tick();
+    assertEquals(autoAttempts, 0);
+    assertEquals(
+      feature.manualPermissionKeys(request.sessionID, [request.id]),
+      [request.id],
+    );
+  } finally {
+    feature.close();
+    await db.close();
+  }
+
+  // Fresh PermissionFeature restart also keeps the retired manual ask in manual fallback
+  // and allows a new manual reply choosing a different option (reject) to succeed.
+  const reopened = new OtkDb(path, [permissionMigrations], { busyms: 5000 });
+  const reopenedStore = new PermissionStore(reopened);
+  const reopenedIndex = new IndexStore();
+  let restartedAutoAttempts = 0;
+  const restarted = new PermissionFeature(reopenedStore, reopenedIndex, {
+    listPermissions: () => Promise.resolve([request]),
+    replyPermission: (input, _context, automatic) => {
+      if (automatic) {
+        restartedAutoAttempts++;
+        return Promise.resolve();
+      }
+      manualReplies.push({ optionId: input.optionId, message: input.message });
+      return Promise.resolve();
+    },
+  });
+  try {
+    reopenedIndex.reset([entry(request.sessionID)]);
+    await waitFor(
+      () => restarted.manualPermissionKeys(request.sessionID, [request.id]),
+      (keys) => keys.length === 1,
+    );
+    await tick();
+    assertEquals(restartedAutoAttempts, 0);
+
+    await restarted.reply(
+      {
+        sessionID: request.sessionID,
+        requestID: request.id,
+        optionId: "reject",
+        message: "Do not run this",
+      },
+      op(ownerB),
+      request,
+      { resending: false },
+    );
+    assertEquals(manualReplies, [{
+      optionId: "reject",
+      message: "Do not run this",
+    }]);
+    const rows = reopenedStore.list([request.sessionID], undefined, 100);
+    assertEquals(rows.map((r) => [r.source, r.reply, r.outcome]), [
+      ["manual", "reject", "confirmed"],
+      ["manual", "once", "failed"],
+    ]);
+    assertEquals(
+      JSON.parse(rows[1].failure!).code,
+      "permission.still-pending",
+    );
+    assertEquals(
+      restarted.manualPermissionKeys(request.sessionID, [request.id]),
+      [],
+    );
+  } finally {
+    restarted.close();
     await reopened.close();
   }
 });
