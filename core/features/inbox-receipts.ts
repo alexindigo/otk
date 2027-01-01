@@ -53,6 +53,13 @@ function project(value: unknown): ProjectRecord {
   if (typeof row.added !== "boolean" || typeof row.inactive !== "boolean") {
     throw new TypeError("Invalid project metadata");
   }
+  if (
+    row.policy !== undefined &&
+    row.policy !== "active" &&
+    row.policy !== "inactive"
+  ) {
+    throw new TypeError("Invalid project policy");
+  }
   return {
     directory: text(row, "directory")!,
     added: row.added,
@@ -61,6 +68,7 @@ function project(value: unknown): ProjectRecord {
     ...(row.inactiveAt === undefined
       ? {}
       : { inactiveAt: number(row.inactiveAt) }),
+    ...(row.policy === undefined ? {} : { policy: row.policy }),
   };
 }
 export const taskReceipt = metadataReceipt("task", task);

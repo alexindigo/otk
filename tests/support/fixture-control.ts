@@ -303,6 +303,7 @@ export interface Commands {
       | "trail-decisions"
       | "trail-delivery"
       | "trail-overflow"
+      | "inactive-family"
       | RenderEnding;
   };
   stop: Record<string, never>;
@@ -622,6 +623,7 @@ export function request(value: unknown): ControlRequest {
           "reply-restart-parked",
           "reply-restart-committed",
           "reply-restart-abort",
+          "inactive-family",
         ]
           .includes(
             String(p.target),

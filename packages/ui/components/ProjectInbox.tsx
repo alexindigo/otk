@@ -1099,7 +1099,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                 root={node()}
                 path={section.group ? paths().get(node().key) : undefined}
                 section={scope()}
-                archive={section.name === "Active" &&
+                archive={(section.name === "Active" ||
+                    section.name === "Inactive") &&
                     projectLists().archiveParents.get(
                         repositoryKey(node().project),
                       )?.key ===
@@ -1558,7 +1559,8 @@ export default function ProjectInbox<T extends ProjectRow>(props: {
                     ...(marking()
                       ? [{ text: marking()!, title: marking() }]
                       : []),
-                    ...(project().inactive && project().parentLabel
+                    ...(!row.item.depth && project().inactive &&
+                        project().parentLabel
                       ? [{
                         text: project().parentLabel!,
                         title: project().topology?.canonicalRoot,

@@ -4,7 +4,10 @@ import { projectTree } from "@otk/client";
 import type { ProjectSeed } from "@otk/harness";
 import { projectTopologyGroup } from "@otk/protocol";
 import { Checkouts, checkoutsMigrations, OtkDb } from "@otk/store";
-import { ProjectIdentity } from "../../../core/index/project-identity.ts";
+import {
+  dotPrefixRosterCandidates,
+  ProjectIdentity,
+} from "../../../core/index/project-identity.ts";
 import { tempDir, test } from "../../support/resources.ts";
 
 type Evidence = NonNullable<
@@ -1042,4 +1045,57 @@ Deno.test("prepareEvidence slices Git evidence reconciliation across serving tur
     },
   );
   assertEquals(cancelled, undefined);
+});
+
+Deno.test("dotPrefixRosterCandidates matches dot-separated prefixes in O(dots) and evidenceRequest keeps Set parity", () => {
+  const roster = [
+    "/work/niriqml",
+    "/work/a",
+    "/work/a.b",
+    "/work/.hidden",
+    "/work/other",
+    "/elsewhere/niriqml",
+    "/repo",
+  ];
+  const rosterSet = new Set(roster);
+
+  assertEquals(
+    dotPrefixRosterCandidates("/work/niriqml.pr10", rosterSet),
+    ["/work/niriqml"],
+  );
+  assertEquals(
+    dotPrefixRosterCandidates("/work/a.b.c", rosterSet),
+    ["/work/a", "/work/a.b"],
+  );
+  assertEquals(
+    dotPrefixRosterCandidates("/work/.hidden.work", rosterSet),
+    ["/work/.hidden"],
+  );
+  assertEquals(
+    dotPrefixRosterCandidates("/work/.hidden", rosterSet),
+    [],
+  );
+  assertEquals(
+    dotPrefixRosterCandidates("/repo.work", rosterSet),
+    ["/repo"],
+  );
+  assertEquals(
+    dotPrefixRosterCandidates("/work/unrelated", rosterSet),
+    [],
+  );
+
+  const owner = new ProjectIdentity();
+  for (
+    const dir of [
+      "/work/niriqml.pr10",
+      "/work/a.b.c",
+      "/work/.hidden.work",
+      "/repo.work",
+    ]
+  ) {
+    assertEquals(
+      owner.evidenceRequest(dir, rosterSet),
+      owner.evidenceRequest(dir, roster),
+    );
+  }
 });

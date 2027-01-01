@@ -519,12 +519,16 @@ export function inboxProjects(
       const summary = inbox.summaries?.[row.directory];
       const archived = summary?.archived === true;
       const entity = stateFor(row.directory);
+      const parent = summary?.topology?.parentDirectory;
+      const parentRecord = parent ? records.get(parent) : undefined;
       const placement = placeProjectRow({
         lifecycle: summary,
         status: row.status,
         dependencies: entity?.dependencies,
         liveWork: entity?.liveWork,
         inactive: row.inactive,
+        policy: row.policy,
+        parentInactive: !!parentRecord?.inactive,
         added: row.added,
         hasSessions: indexed.has(row.directory) || hasSessions(
           row.directory,

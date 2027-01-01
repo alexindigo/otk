@@ -232,3 +232,95 @@ test("Seen.latestRunTerminals aggregates highest per-run acknowledgements", asyn
     await db.close();
   }
 });
+
+test("projects migration 005 backfills policy only for inactive rows and keeps inactive=0 rows neutral", async () => {
+  const path = await fixture();
+  const v4Migrations = {
+    feature: projectsMigrations.feature,
+    migrations: projectsMigrations.migrations.slice(0, 4),
+  };
+  const v4 = new OtkDb(path, [v4Migrations], { busyms: 5000 });
+  v4.connection.prepare(
+    "INSERT INTO projects(user,directory,added,inactive,last_visit,inactive_at) VALUES (?,?,?,?,?,?)",
+  ).run("alice", "/inactive-repo", 1, 1, 100, 200);
+  v4.connection.prepare(
+    "INSERT INTO projects(user,directory,added,inactive,last_visit,inactive_at) VALUES (?,?,?,?,?,?)",
+  ).run("alice", "/neutral-wt", 1, 0, 100, null);
+  await v4.close();
+
+  const upgraded = new OtkDb(path, [projectsMigrations], { busyms: 5000 });
+  try {
+    const projects = new Projects(upgraded, () => 300);
+    assertEquals(projects.get("alice", "/inactive-repo").policy, "inactive");
+    assertEquals(projects.get("alice", "/inactive-repo").inactive, true);
+    assertEquals(projects.get("alice", "/neutral-wt").policy, undefined);
+    assertEquals(projects.get("alice", "/neutral-wt").inactive, false);
+  } finally {
+    await upgraded.close();
+  }
+});
+
+test("Projects.inactive, explicitActive, clearActiveOverride, activate, and reactivate stay user-scoped and atomic", async () => {
+  const db = new OtkDb(await fixture(), [projectsMigrations], { busyms: 5000 });
+  let now = 100;
+  const projects = new Projects(db, () => now);
+  try {
+    // User-scoped inactive creates a row ONLY for alice, never leaking to bob.
+    const untracked = projects.inactive("alice", "/untracked", true);
+    assertEquals(untracked.inactive, true);
+    assertEquals(untracked.policy, "inactive");
+    assertEquals(projects.find("bob", "/untracked"), undefined);
+
+    // explicitActive creates/sets policy="active" ONLY for alice.
+    now = 200;
+    const child = projects.inactive("alice", "/child", false, undefined, {
+      explicitActive: true,
+    });
+    assertEquals(child.inactive, false);
+    assertEquals(child.policy, "active");
+    assertEquals(projects.find("bob", "/child"), undefined);
+
+    // clearActiveOverride clears policy="active" back to undefined without touching inactive rows.
+    const cleared = projects.clearActiveOverride("alice", "/child");
+    assertEquals(cleared?.policy, undefined);
+    assertEquals(cleared?.inactive, false);
+    assertEquals(projects.clearActiveOverride("alice", "/child"), undefined);
+    assertEquals(
+      projects.clearActiveOverride("alice", "/untracked"),
+      undefined,
+    );
+    assertEquals(projects.get("alice", "/untracked").inactive, true);
+    assertEquals(projects.get("alice", "/untracked").policy, "inactive");
+
+    // reactivate clears policy back to undefined.
+    now = 500;
+    projects.reactivate("alice", "/untracked");
+    assertEquals(projects.get("alice", "/untracked").inactive, false);
+    assertEquals(projects.get("alice", "/untracked").policy, undefined);
+    assertEquals(projects.get("alice", "/untracked").inactiveAt, undefined);
+
+    // activate with explicitActive on a new row commits atomically and emits one MetadataChanges event.
+    const changes: { directory: string; policy?: string }[][] = [];
+    const stop = projects.listen((change) => {
+      changes.push(
+        change.upsert.map((p) => ({
+          directory: p.directory,
+          policy: p.policy,
+        })),
+      );
+    });
+    try {
+      projects.activate("alice", "/new-child", undefined, {
+        explicitActive: true,
+      });
+    } finally {
+      stop();
+    }
+    assertEquals(changes, [[{ directory: "/new-child", policy: "active" }]]);
+    assertEquals(projects.get("alice", "/new-child").added, true);
+    assertEquals(projects.get("alice", "/new-child").policy, "active");
+    assertEquals(projects.find("bob", "/new-child"), undefined);
+  } finally {
+    await db.close();
+  }
+});

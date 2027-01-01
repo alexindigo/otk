@@ -1,7 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type ProjectPlacement, projectPlacement } from "@otk/protocol";
+import {
+  effectiveProjectInactive,
+  type ProjectPlacement,
+  projectPlacement,
+  type ProjectStatus,
+} from "@otk/protocol";
 import type { InboxProject } from "./inbox.ts";
-export { type ProjectPlacement, projectPlacement };
+export { effectiveProjectInactive, type ProjectPlacement, projectPlacement };
 
 /** Source provenance never decides presentation groups. */
 export function projectGroup(
@@ -39,26 +44,44 @@ export function placeProjectRow(
   facts: Parameters<typeof projectPlacement>[0],
 ): RowPlacement {
   const placement = projectPlacement(facts);
+  const effectivePolicy = effectiveProjectInactive({
+    topology: facts.lifecycle?.topology,
+    inactive: facts.inactive,
+    policy: facts.policy,
+    parentInactive: facts.parentInactive,
+  });
+  const policy = placement.section === "discovered"
+    ? facts.inactive
+    : effectivePolicy || facts.inactive;
   return rowPlacement(
     placement,
-    facts.inactive,
+    policy,
     placement.section === "inactive" ||
-      (placement.section === "archived" && facts.inactive &&
+      (placement.section === "archived" && effectivePolicy &&
         facts.status === "none"),
   );
 }
 
-/** Live children need their parent for context. Archived or inactive children
- * cannot lift a quiet inactive parent back into Active. */
+/** True when a child checkout legitimately needs its inactive parent in Active:
+ * either the child has live/unseen attention (Axiom 1) or it is explicitly
+ * active (Axiom 3). Quiet archived or inactive children never lift the parent. */
+export function childLiftsInactiveParent(
+  child: Partial<RowPlacement> & { status?: ProjectStatus },
+): boolean {
+  if (child.section !== "live") return false;
+  if (child.status !== undefined && child.status !== "none") return true;
+  return !(child.inactivePolicy ?? child.inactive);
+}
+
+/** Live children need their parent for context. Archived or quiet inactive
+ * children cannot lift a quiet inactive parent back into Active. */
 export function projectBranchPlacement(
   parent: Partial<RowPlacement>,
-  children: readonly Partial<RowPlacement>[],
+  children: readonly (Partial<RowPlacement> & { status?: ProjectStatus })[],
 ): RowPlacement | undefined {
   if (
     parent.section !== "inactive" ||
-    !children.some((child) =>
-      child.section === "live" && !(child.inactivePolicy ?? child.inactive)
-    )
+    !children.some(childLiftsInactiveParent)
   ) return;
   return rowPlacement(
     { section: "live", annotation: parent.annotation },

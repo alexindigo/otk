@@ -61,6 +61,7 @@ export function projectWatchEvent(
 /** One demand owner. A bounded scheduler job reads one queued directory at a time. */
 export class ProjectEvidenceReconciler {
   #entries = new Map<string, Entry>();
+  #roster = new Set<string>();
   #pending = new Set<Entry>();
   #watchTasks = new Set<Promise<void>>();
   #job?: Promise<void>;
@@ -88,10 +89,8 @@ export class ProjectEvidenceReconciler {
   roster(directories: readonly string[], retryDegradedWatch = true): void {
     if (this.#closed) return;
     const keep = new Set(directories);
-    const setChanged = rosterDirectoriesChanged(
-      new Set(this.#entries.keys()),
-      keep,
-    );
+    const setChanged = rosterDirectoriesChanged(this.#roster, keep);
+    this.#roster = keep;
     for (const [directory, entry] of this.#entries) {
       if (keep.has(directory)) continue;
       this.#entries.delete(directory);
@@ -100,7 +99,7 @@ export class ProjectEvidenceReconciler {
       entry.watch.close();
     }
     for (const directory of keep) {
-      const request = this.identity.evidenceRequest(directory, directories);
+      const request = this.identity.evidenceRequest(directory, this.#roster);
       const current = this.#entries.get(directory);
       if (current) {
         const changed =
@@ -134,6 +133,21 @@ export class ProjectEvidenceReconciler {
         };
         this.#entries.set(directory, entry);
         this.#queue(entry);
+      }
+    }
+  }
+
+  /** Re-evaluate requests only for already-admitted directories whose
+   * identity hints changed, avoiding a full-roster scan on every commit. */
+  recheck(directories: ReadonlySet<string>): void {
+    if (this.#closed) return;
+    for (const directory of directories) {
+      const current = this.#entries.get(directory);
+      if (!current) continue;
+      const request = this.identity.evidenceRequest(directory, this.#roster);
+      if (JSON.stringify(current.request) !== JSON.stringify(request)) {
+        current.request = request;
+        this.#queue(current);
       }
     }
   }
@@ -190,6 +204,11 @@ export class ProjectEvidenceReconciler {
           entry.watch.prune(paths);
           for (const path of paths) entry.watch.add(path);
           if (!entry.watch.degraded) {
+            await this.identity.reconcileEvidence(
+              facts,
+              () =>
+                !signal.aborted && !this.#pending.has(entry) && !this.#closed,
+            );
             this.#queue(entry);
             continue;
           }
