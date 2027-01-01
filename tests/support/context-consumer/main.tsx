@@ -52,10 +52,10 @@ if (server) {
 }
 const [contextCount, setContextCount] = createSignal(0);
 class ProbeHub extends CommandHub {
-  override register<A = void, R = unknown>(
-    command: CommandDefinition<A, R>,
+  override register<A = void, R = unknown, T = A>(
+    command: CommandDefinition<A, R, T>,
   ): () => void {
-    const release = super.register<A, R>(command);
+    const release = super.register<A, R, T>(command);
     if (command.context) setContextCount((value) => value + 1);
     return () => {
       release();

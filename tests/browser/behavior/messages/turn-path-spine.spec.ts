@@ -9,6 +9,7 @@ import type {
   Message,
   MessagePage,
   Part,
+  QuestionTurnBoundary,
   ToolCall,
   UsageSummary,
 } from "@otk/protocol";
@@ -454,7 +455,9 @@ for (
     );
     const fold = interval.getByRole("button", { name: /^\d+ steps$/ });
     const rows = interval.locator("[data-turn-path-kind]");
-    await expect(above.locator(".otk-turn-path-pin").last()).toHaveClass(
+    const aboveEnd = above.locator('[data-turn-path-kind="end"]');
+    await expect(aboveEnd.locator(".otk-turn-path-mark.is-end")).toBeVisible();
+    await expect(aboveEnd.locator(".otk-turn-path-pin")).not.toHaveClass(
       /\bis-passthrough\b/,
     );
     const aboveAnchor = await spineAnchor(above, ".otk-reply-end", true);
@@ -2990,3 +2993,720 @@ test("messages.turn-path-single-silent-turn-compacts-without-double-folding", {
   await expect(skillRows).toHaveText(["Load skills a, b, c", "Load skill d"]);
   await expect(toolRows).toHaveCount(3);
 });
+
+test(
+  "messages.turn-path-uniform-reply-end-bounds-plain-and-tool-replies",
+  {
+    tag: ["@messages"],
+  },
+  async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Uniform reply end anchor",
+    });
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+
+    const plainText = "Plain single-call assistant reply.";
+    await state.queue([plainText]);
+    await prompt(page, "Send a plain reply.");
+    await settledNativeReply(state, session.id, plainText);
+
+    const toolText = "Reply after reading a file.";
+    await toolScript(state, "read", {
+      filePath: `${state.directory}/uniform-end-proof.txt`,
+    }, toolText);
+    await prompt(page, "Read a file before replying.");
+    await settledNativeReply(state, session.id, toolText);
+
+    const plainReply = page.locator("[data-role=assistant]").filter({
+      hasText: plainText,
+    }).first();
+    const toolReply = page.locator("[data-role=assistant]").filter({
+      hasText: toolText,
+    }).first();
+    await expect(plainReply).toBeVisible();
+    await expect(toolReply).toBeVisible();
+
+    const plainReplyRow = plainReply.locator('[data-turn-path-kind="reply"]');
+    const plainEnd = plainReply.locator('[data-turn-path-kind="end"]');
+    const toolEnd = toolReply.locator('[data-turn-path-kind="end"]');
+    await expect(plainEnd).toHaveCount(1);
+    await expect(toolEnd).toHaveCount(1);
+
+    const plainReplyAnchor = await spineAnchor(
+      plainReplyRow,
+      ".otk-message-content p",
+    );
+    const plainEndAnchor = await spineAnchor(plainEnd, ".otk-message-footer");
+    expectSpineJoin(
+      "plain reply -> passive end",
+      plainReplyAnchor,
+      plainEndAnchor,
+      0,
+    );
+    expect(plainReplyAnchor.railAfter).toBe("1px");
+    expect(plainEndAnchor.railBefore).toBe("1px");
+    expect(plainEndAnchor.railAfter).toBe("hidden");
+
+    const plainBeadSpan = plainEnd.locator(
+      "span.otk-turn-path-bead.is-passive",
+    );
+    await expect(plainBeadSpan).toHaveCount(1);
+    await expect(plainEnd.locator("button.otk-turn-path-bead")).toHaveCount(0);
+    await expect(plainBeadSpan).toHaveAttribute(
+      "aria-description",
+      /End of reply/,
+    );
+    await expect(plainBeadSpan).not.toHaveAttribute(
+      "aria-description",
+      /Work log/,
+    );
+
+    const toolBeadButton = toolEnd.locator("button.otk-turn-path-bead");
+    await expect(toolBeadButton).toHaveCount(1);
+    await expect(toolBeadButton).not.toHaveClass(/\bis-passive\b/);
+    await expect(toolBeadButton).toHaveAttribute(
+      "aria-label",
+      /Turn path -/,
+    );
+
+    const markFacts = await page.evaluate(() => {
+      const ends = Array.from(
+        document.querySelectorAll('[data-turn-path-kind="end"]'),
+      );
+      const read = (row: Element) => {
+        const bead = row.querySelector(".otk-turn-path-bead")!;
+        const mark = row.querySelector(".otk-turn-path-mark.is-end")!;
+        const rect = mark.getBoundingClientRect();
+        const markStyle = getComputedStyle(mark);
+        return {
+          width: Math.round(rect.width),
+          height: Math.round(rect.height),
+          centerX: rect.left + rect.width / 2,
+          bg: markStyle.backgroundColor,
+          radius: markStyle.borderRadius,
+          cursor: getComputedStyle(bead).cursor,
+        };
+      };
+      return { plain: read(ends[0]!), tool: read(ends[1]!) };
+    });
+    expect(markFacts.plain.width).toBe(markFacts.tool.width);
+    expect(markFacts.plain.height).toBe(markFacts.tool.height);
+    expect(markFacts.plain.bg).toBe(markFacts.tool.bg);
+    expect(markFacts.plain.radius).toBe(markFacts.tool.radius);
+    expect(markFacts.plain.cursor).toBe("default");
+    expect(Math.abs(markFacts.plain.centerX - markFacts.tool.centerX))
+      .toBeLessThanOrEqual(1);
+
+    await plainBeadSpan.click();
+    await expect(workPanel(page)).toHaveCount(0);
+
+    await toolBeadButton.click();
+    await expect(workPanel(page)).toBeVisible();
+  },
+);
+
+test(
+  "messages.turn-path-failed-and-retrying-replies-align-end-mark-with-footer",
+  {
+    tag: ["@messages"],
+  },
+  async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 960 });
+    const socket = await wire(page);
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Failed and retrying reply end alignment",
+    });
+    await openSession(state, page, session.id, {
+      leftCollapsed: false,
+      rightCollapsed: true,
+    });
+
+    const seedText = "Seed reply for run-status alignment.";
+    await state.queue([seedText]);
+    await prompt(page, "Seed session clock.");
+    await settledNativeReply(state, session.id, seedText);
+    await expect(page.locator(".otk-response-progress")).toHaveCount(0);
+
+    let injectedSeq = 0;
+    const emitUpsert = (message: Message) => {
+      let clock: ContentClock | undefined;
+      for (const frame of socket.received) {
+        if (
+          frame.t === "content" && frame.sessionID === session.id &&
+          frame.clock
+        ) {
+          const next = frame.clock as ContentClock;
+          if (!clock || clock.epoch !== next.epoch || next.seq > clock.seq) {
+            clock = { ...next };
+          }
+        }
+      }
+      if (!clock) throw new Error("Missing content clock");
+      injectedSeq = Math.max(clock.seq, injectedSeq) + 1;
+      socket.fault({
+        t: "content",
+        sessionID: session.id,
+        clock: { epoch: clock.epoch, seq: injectedSeq },
+        event: { op: "message.upsert", message },
+      });
+    };
+
+    const baseTime = Date.now() + 10_000;
+
+    // 1. Zero-prose failed 1-call reply.
+    emitUpsert({
+      id: "u-zero-fail",
+      sessionID: session.id,
+      role: "user",
+      time: { created: baseTime },
+      parts: [{
+        kind: "text",
+        id: "u-zero-fail:text",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{ i: "text", text: "Trigger a zero-prose failure." }],
+        }],
+      }],
+    });
+    emitUpsert({
+      id: "a-zero-fail",
+      sessionID: session.id,
+      role: "assistant",
+      replyTo: "u-zero-fail",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: baseTime + 100, completed: baseTime + 200 },
+      tokens: {
+        input: 1,
+        output: 0,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      runStatus: {
+        turnID: "u-zero-fail",
+        at: baseTime + 200,
+        state: "failed",
+        cause: "Provider returned 503 during initial request",
+      },
+      parts: [],
+    });
+
+    // 2. Prose + retrying 1-call reply.
+    const retryProse = "Partial prose before transient retry.";
+    emitUpsert({
+      id: "u-prose-retry",
+      sessionID: session.id,
+      role: "user",
+      time: { created: baseTime + 1000 },
+      parts: [{
+        kind: "text",
+        id: "u-prose-retry:text",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{ i: "text", text: "Trigger a retrying reply with prose." }],
+        }],
+      }],
+    });
+    emitUpsert({
+      id: "a-prose-retry",
+      sessionID: session.id,
+      role: "assistant",
+      replyTo: "u-prose-retry",
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created: baseTime + 1100 },
+      tokens: {
+        input: 1,
+        output: 5,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      runStatus: {
+        turnID: "u-prose-retry",
+        at: baseTime + 1200,
+        state: "retrying",
+        attempt: 2,
+        cause: "Rate limited by upstream",
+      },
+      parts: [{
+        kind: "text",
+        id: "a-prose-retry:text",
+        synthetic: false,
+        blocks: [{
+          b: "paragraph",
+          inline: [{ i: "text", text: retryProse }],
+        }],
+      }],
+    });
+
+    const zeroFail = page.locator('[data-message="a-zero-fail"]');
+    await expect(zeroFail.locator('.otk-reply-end [aria-label^="Failed:"]'))
+      .toBeVisible();
+    await expect(zeroFail.locator('[data-turn-path-kind="reply"]')).toHaveCount(
+      0,
+    );
+
+    const zeroFailFacts = await zeroFail.evaluate((article) => {
+      const endWrapper = article.querySelector(".otk-reply-end")!;
+      const statusEl = endWrapper.querySelector('[aria-label^="Failed:"]')!;
+      const statusRow = statusEl.closest(".otk-turn-path-row")!;
+      const endRow = endWrapper.querySelector('[data-turn-path-kind="end"]')!;
+      const endPin = endRow.querySelector(".otk-turn-path-pin")!;
+      const endMark = endRow.querySelector(".otk-turn-path-mark.is-end")!;
+      const footer = endRow.querySelector(".otk-message-footer")!;
+      const markRect = endMark.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
+      const statusRect = statusEl.getBoundingClientRect();
+      return {
+        statusRowAligned: statusRow.classList.contains("is-aligned"),
+        statusHasPassthroughPin: !!statusRow.querySelector(
+          ".otk-turn-path-pin.is-passthrough",
+        ),
+        statusDistinctFromEnd: statusRow !== endRow,
+        endHasFirst: endRow.classList.contains("is-first"),
+        endHasLast: endRow.classList.contains("is-last"),
+        endBeforeDisplay: getComputedStyle(endPin, "::before").display,
+        endAfterDisplay: getComputedStyle(endPin, "::after").display,
+        markCenterY: markRect.top + markRect.height / 2,
+        footerCenterY: footerRect.top + footerRect.height / 2,
+        statusCenterY: statusRect.top + statusRect.height / 2,
+      };
+    });
+    expect(zeroFailFacts.statusRowAligned).toBe(true);
+    expect(zeroFailFacts.statusHasPassthroughPin).toBe(false);
+    expect(zeroFailFacts.statusDistinctFromEnd).toBe(true);
+    expect(zeroFailFacts.endHasFirst).toBe(true);
+    expect(zeroFailFacts.endHasLast).toBe(true);
+    expect(zeroFailFacts.endBeforeDisplay).toBe("none");
+    expect(zeroFailFacts.endAfterDisplay).toBe("none");
+    expect(
+      Math.abs(zeroFailFacts.markCenterY - zeroFailFacts.footerCenterY),
+    ).toBeLessThanOrEqual(1);
+    expect(
+      Math.abs(zeroFailFacts.markCenterY - zeroFailFacts.statusCenterY),
+    ).toBeGreaterThan(8);
+
+    const proseRetry = page.locator('[data-message="a-prose-retry"]');
+    await expect(proseRetry.getByText(retryProse)).toBeVisible();
+    await expect(
+      proseRetry.locator('.otk-reply-end [aria-label="Retrying (attempt 2)"]'),
+    ).toBeVisible();
+
+    const proseRetryFacts = await proseRetry.evaluate((article) => {
+      const replyRow = article.querySelector('[data-turn-path-kind="reply"]')!;
+      const replyPin = replyRow.querySelector(".otk-turn-path-pin")!;
+      const endWrapper = article.querySelector(".otk-reply-end")!;
+      const statusEl = endWrapper.querySelector(
+        '[aria-label="Retrying (attempt 2)"]',
+      )!;
+      const statusRow = statusEl.closest(".otk-turn-path-row")!;
+      const statusPin = statusRow.querySelector(
+        ".otk-turn-path-pin.is-passthrough",
+      );
+      const endRow = endWrapper.querySelector('[data-turn-path-kind="end"]')!;
+      const endPin = endRow.querySelector(".otk-turn-path-pin")!;
+      const endMark = endRow.querySelector(".otk-turn-path-mark.is-end")!;
+      const footer = endRow.querySelector(".otk-message-footer")!;
+      const replyPinRect = replyPin.getBoundingClientRect();
+      const statusPinRect = statusPin?.getBoundingClientRect();
+      const endPinRect = endPin.getBoundingClientRect();
+      const markRect = endMark.getBoundingClientRect();
+      const footerRect = footer.getBoundingClientRect();
+      return {
+        hasPassthroughPin: !!statusPin,
+        endHasFirst: endRow.classList.contains("is-first"),
+        replyAfterWidth: getComputedStyle(replyPin, "::after").borderLeftWidth,
+        endBeforeWidth: getComputedStyle(endPin, "::before").borderLeftWidth,
+        gapReplyToStatus: statusPinRect
+          ? statusPinRect.top - replyPinRect.bottom
+          : NaN,
+        gapStatusToEnd: statusPinRect
+          ? endPinRect.top - statusPinRect.bottom
+          : NaN,
+        markCenterY: markRect.top + markRect.height / 2,
+        footerCenterY: footerRect.top + footerRect.height / 2,
+      };
+    });
+    expect(proseRetryFacts.hasPassthroughPin).toBe(true);
+    expect(proseRetryFacts.endHasFirst).toBe(false);
+    expect(proseRetryFacts.replyAfterWidth).toBe("1px");
+    expect(proseRetryFacts.endBeforeWidth).toBe("1px");
+    expect(Math.abs(proseRetryFacts.gapReplyToStatus)).toBeLessThanOrEqual(1);
+    expect(Math.abs(proseRetryFacts.gapStatusToEnd)).toBeLessThanOrEqual(1);
+    expect(
+      Math.abs(proseRetryFacts.markCenterY - proseRetryFacts.footerCenterY),
+    ).toBeLessThanOrEqual(1);
+  },
+);
+
+test(
+  "messages.turn-path-question-slices-and-non-tail-splits-keep-unified-spine",
+  {
+    tag: ["@messages"],
+  },
+  async ({ state, page }) => {
+    await page.setViewportSize({ width: 1440, height: 1200 });
+    const socket = await wire(page);
+    const session = await state.native<{ id: string }>("/session", "POST", {
+      title: "Question slices and non-tail splits",
+    });
+
+    const isSessionPageChunk = (frame: {
+      t: string;
+      data?: unknown;
+    }): boolean => {
+      if (frame.t !== "load.chunk") return false;
+      const data = frame.data as {
+        kind?: string;
+        page?: { sessionID?: string };
+      } | undefined;
+      return data?.kind === "message-page" &&
+        data.page?.sessionID === session.id;
+    };
+    socket.hold((frame, request) =>
+      isSessionPageChunk(frame) ||
+      (frame.t === "request.result" &&
+        request?.method === "session.messages" &&
+        request.params?.sessionID === session.id)
+    );
+    await page.goto(`${state.url}/#/local/${session.id}`);
+    await expect.poll(() =>
+      socket.held.some(({ frame }) => isSessionPageChunk(frame))
+    ).toBe(true);
+
+    const t0 = Date.now() - 20_000;
+    const textBlock = (text: string) => [{
+      b: "paragraph" as const,
+      inline: [{ i: "text" as const, text }],
+    }];
+    const makeUser = (id: string, created: number, text: string): Message => ({
+      id,
+      sessionID: session.id,
+      role: "user",
+      time: { created },
+      parts: [{
+        kind: "text",
+        id: `${id}:text`,
+        synthetic: false,
+        blocks: textBlock(text),
+      }],
+    });
+    const makeAssistant = (
+      id: string,
+      replyTo: string,
+      created: number,
+      parts: Part[],
+    ): AssistantMessage => ({
+      id,
+      sessionID: session.id,
+      role: "assistant",
+      replyTo,
+      agent: "build",
+      model: { provider: "fixture", model: "scripted" },
+      time: { created, completed: created + 100 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts,
+    });
+    const settledQuestionPart = (
+      id: string,
+      callID: string,
+      question: string,
+      answer: string,
+      at: number,
+    ): Part => ({
+      kind: "tool",
+      id,
+      call: {
+        tool: "question",
+        callID,
+        status: "completed",
+        time: { start: at, end: at + 50 },
+        questions: [{
+          text: question,
+          options: [{ label: answer, description: "Choose option" }],
+          answer: [answer],
+        }],
+      },
+    });
+
+    const items: Message[] = [
+      // (a) Multi-slice question turn: slice 0 zero-prose settled question, slice 1 prose continuation.
+      makeUser("u-q-multi", t0, "Run multi-slice question turn."),
+      makeAssistant("a-q-s0", "u-q-multi", t0 + 100, [
+        settledQuestionPart(
+          "p-q-multi",
+          "call-q-multi",
+          "Proceed with unified spine?",
+          "Yes, unify it",
+          t0 + 120,
+        ),
+      ]),
+      makeAssistant("a-q-s1", "u-q-multi", t0 + 300, [{
+        kind: "text",
+        id: "p-q-s1:text",
+        synthetic: false,
+        blocks: textBlock("Continued after multi-slice question."),
+      }]),
+
+      // (b) Single-slice prose + settled question turn.
+      makeUser("u-q-single", t0 + 1000, "Run single-slice prose + question."),
+      makeAssistant("a-q-single", "u-q-single", t0 + 1100, [
+        {
+          kind: "text",
+          id: "p-q-single:text",
+          synthetic: false,
+          blocks: textBlock("Checking preference before finishing."),
+        },
+        settledQuestionPart(
+          "p-q-single-tool",
+          "call-q-single",
+          "Keep passive end square?",
+          "Always",
+          t0 + 1150,
+        ),
+      ]),
+
+      // (c) Non-tail split assistant slice without WorkStrip (separated by compaction boundary).
+      makeUser("u-split", t0 + 2000, "Run split assistant turn."),
+      makeAssistant("a-split-0", "u-split", t0 + 2100, [{
+        kind: "text",
+        id: "p-split-0:text",
+        synthetic: false,
+        blocks: textBlock("First non-tail split slice without work strip."),
+      }]),
+      {
+        id: "cmp-split",
+        sessionID: session.id,
+        role: "context",
+        time: { created: t0 + 2200 },
+        parts: [{
+          kind: "external",
+          id: "cmp-split:record",
+          name: "fixture/compaction",
+          activity: {
+            kindLabel: "Compaction",
+            title: "Context compacted",
+            layout: "boundary",
+            category: "compaction",
+            tone: "normal",
+          },
+        }],
+      },
+      makeAssistant("a-split-1", "u-split", t0 + 2300, [{
+        kind: "text",
+        id: "p-split-1:text",
+        synthetic: false,
+        blocks: textBlock("Final tail split slice."),
+      }]),
+    ];
+
+    const questionTurns: QuestionTurnBoundary[] = [
+      {
+        turnID: "u-q-multi",
+        firstID: "a-q-s0",
+        lastID: "a-q-s0",
+        calls: ["call-q-multi"],
+      },
+      {
+        turnID: "u-q-multi",
+        firstID: "a-q-s1",
+        lastID: "a-q-s1",
+        calls: [],
+      },
+      {
+        turnID: "u-q-single",
+        firstID: "a-q-single",
+        lastID: "a-q-single",
+        calls: ["call-q-single"],
+      },
+    ];
+
+    const heldIndex = socket.held.findIndex(({ frame }) =>
+      isSessionPageChunk(frame)
+    );
+    const held = socket.held.splice(heldIndex, 1)[0]!;
+    const initChunk = held.frame as {
+      t: "load.chunk";
+      data: {
+        kind: "message-page";
+        page: {
+          sessionID: string;
+          items: Message[];
+          questionTurns?: readonly QuestionTurnBoundary[];
+          [key: string]: unknown;
+        };
+      };
+      [key: string]: unknown;
+    };
+    socket.fault({
+      ...initChunk,
+      data: {
+        ...initChunk.data,
+        page: {
+          ...initChunk.data.page,
+          items,
+          questionTurns,
+          bodies: undefined,
+        },
+      },
+    });
+    for (const item of socket.held.splice(0)) {
+      if (
+        item.frame.t === "request.result" &&
+        item.request?.method === "session.messages" &&
+        item.request.params?.sessionID === session.id
+      ) {
+        const result = item.frame.result as {
+          items?: Message[];
+          [key: string]: unknown;
+        } | undefined;
+        if (result && Array.isArray(result.items)) {
+          socket.fault({
+            ...item.frame,
+            result: {
+              ...result,
+              items,
+              questionTurns,
+              bodies: undefined,
+            },
+          });
+          continue;
+        }
+      }
+      item.deliver();
+    }
+    socket.release();
+
+    const slice0 = page.locator('[data-message="a-q-s0"]');
+    const slice1 = page.locator('[data-message="a-q-s1"]');
+    const singleSlice = page.locator('[data-message="a-q-single"]');
+    const splitNonTail = page.locator('[data-message="a-split-0"]');
+    const splitTail = page.locator('[data-message="a-split-1"]');
+
+    await expect(slice0.getByText("Proceed with unified spine?")).toBeVisible();
+    await expect(
+      slice1.getByText("Continued after multi-slice question."),
+    ).toBeVisible();
+    await expect(
+      singleSlice.getByText("Keep passive end square?"),
+    ).toBeVisible();
+    await expect(
+      splitNonTail.getByText("First non-tail split slice without work strip."),
+    ).toBeVisible();
+    await expect(splitTail.getByText("Final tail split slice.")).toBeVisible();
+
+    // (a) Multi-slice question turn checks.
+    await expect(slice0.locator(".otk-message-footer")).toHaveCount(0);
+    await expect(slice0.locator('[data-turn-path-kind="end"]')).toHaveCount(0);
+    await expect(slice0.locator('[data-turn-path-kind="reply"]')).toHaveCount(
+      0,
+    );
+    await expect(slice0.locator(".otk-question-record")).toHaveCount(0);
+
+    const multiFacts = await page.evaluate(() => {
+      const s0 = document.querySelector('[data-message="a-q-s0"]')!;
+      const s1 = document.querySelector('[data-message="a-q-s1"]')!;
+      const qRow = s0.querySelector(".otk-question-call-record")!;
+      const qPin = qRow.querySelector(".otk-turn-path-pin")!;
+      const qGlyph = qRow.querySelector(".otk-question-spine-glyph")!;
+      const qBody = qRow.querySelector(".otk-turn-path-body")!;
+      const s1Reply = s1.querySelector('[data-turn-path-kind="reply"]')!;
+      const s1ReplyPin = s1Reply.querySelector(".otk-turn-path-pin")!;
+      const s1End = s1.querySelector('[data-turn-path-kind="end"]')!;
+      const s1EndMark = s1End.querySelector(".otk-turn-path-mark.is-end")!;
+      const s1Footer = s1End.querySelector(".otk-message-footer")!;
+      const qPinRect = qPin.getBoundingClientRect();
+      const s1PinRect = s1ReplyPin.getBoundingClientRect();
+      const markRect = s1EndMark.getBoundingClientRect();
+      const footerRect = s1Footer.getBoundingClientRect();
+      const bodyStyle = getComputedStyle(qBody);
+      return {
+        qHasFirst: qRow.classList.contains("is-first"),
+        qHasLast: qRow.classList.contains("is-last"),
+        qHasTailMessage: qRow.classList.contains("is-tail-message"),
+        qBeforeDisplay: getComputedStyle(qPin, "::before").display,
+        qAfterDisplay: getComputedStyle(qPin, "::after").display,
+        glyphZIndex: getComputedStyle(qGlyph).zIndex,
+        padTop: parseFloat(bodyStyle.paddingTop),
+        padBottom: parseFloat(bodyStyle.paddingBottom),
+        sliceRailGap: s1PinRect.top - qPinRect.bottom,
+        sliceRailXDiff: Math.abs(
+          (qPinRect.left + qPinRect.width / 2) -
+            (s1PinRect.left + s1PinRect.width / 2),
+        ),
+        s1ReplyHasFirst: s1Reply.classList.contains("is-first"),
+        s1EndAlignDiff: Math.abs(
+          (markRect.top + markRect.height / 2) -
+            (footerRect.top + footerRect.height / 2),
+        ),
+      };
+    });
+    expect(multiFacts.qHasFirst).toBe(true);
+    expect(multiFacts.qHasLast).toBe(false);
+    expect(multiFacts.qHasTailMessage).toBe(true);
+    expect(multiFacts.qBeforeDisplay).toBe("none");
+    expect(multiFacts.qAfterDisplay).not.toBe("none");
+    expect(multiFacts.glyphZIndex).toBe("1");
+    expect(multiFacts.padTop).toBeGreaterThan(0);
+    expect(multiFacts.padBottom).toBeGreaterThan(0);
+    expect(Math.abs(multiFacts.sliceRailGap)).toBeLessThanOrEqual(1);
+    expect(multiFacts.sliceRailXDiff).toBeLessThanOrEqual(1);
+    expect(multiFacts.s1ReplyHasFirst).toBe(false);
+    expect(multiFacts.s1EndAlignDiff).toBeLessThanOrEqual(1);
+
+    // (b) Single-slice prose + settled question turn checks.
+    const singleFacts = await singleSlice.evaluate((article) => {
+      const qRow = article.querySelector(".otk-question-call-record")!;
+      const qGlyph = qRow.querySelector(".otk-question-spine-glyph")!;
+      const qBody = qRow.querySelector(".otk-turn-path-body")!;
+      const bodyStyle = getComputedStyle(qBody);
+      const pins = Array.from(article.querySelectorAll(".otk-turn-path-pin"))
+        .map((pin) => pin.getBoundingClientRect());
+      const adjacentGaps = pins.slice(1).map((rect, index) =>
+        Math.abs(rect.top - pins[index]!.bottom)
+      );
+      return {
+        qHasFirst: qRow.classList.contains("is-first"),
+        qHasLast: qRow.classList.contains("is-last"),
+        glyphZIndex: getComputedStyle(qGlyph).zIndex,
+        padTop: parseFloat(bodyStyle.paddingTop),
+        padBottom: parseFloat(bodyStyle.paddingBottom),
+        pinCount: pins.length,
+        maxAdjacentGap: Math.max(...adjacentGaps),
+      };
+    });
+    expect(singleFacts.qHasFirst).toBe(false);
+    expect(singleFacts.qHasLast).toBe(false);
+    expect(singleFacts.glyphZIndex).toBe("1");
+    expect(singleFacts.padTop).toBeGreaterThan(0);
+    expect(singleFacts.padTop).toBe(singleFacts.padBottom);
+    expect(singleFacts.pinCount).toBeGreaterThanOrEqual(3);
+    expect(singleFacts.maxAdjacentGap).toBeLessThanOrEqual(1);
+
+    // (c) Non-tail split slice without WorkStrip leaks zero stray end squares or footers.
+    await expect(splitNonTail.locator('[data-turn-path-kind="end"]'))
+      .toHaveCount(0);
+    await expect(splitNonTail.locator(".otk-message-footer")).toHaveCount(0);
+    await expect(splitTail.locator('[data-turn-path-kind="end"]')).toHaveCount(
+      1,
+    );
+    await expect(splitTail.locator(".otk-message-footer")).toHaveCount(1);
+  },
+);

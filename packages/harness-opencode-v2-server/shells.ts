@@ -20,6 +20,26 @@ type ShellOwner =
   | { state: "running"; location: Location }
   | { state: "terminal" | "absent" | "ambiguous" | "foreign" };
 
+/** Inert `synthetic` inbox rows (`!shell`, fork notices, restart notices)
+ * are admitted with `resume: false` and never start a continuation. Only
+ * model background jobs (`jobID`) and subagent reports wake the runner. */
+export function isInertSyntheticInboxItem(item: unknown): boolean {
+  if (
+    !item || typeof item !== "object" ||
+    Reflect.get(item, "type") !== "synthetic"
+  ) return false;
+  const payload: unknown = Reflect.get(item, "payload");
+  const meta: unknown = payload && typeof payload === "object"
+    ? Reflect.get(payload, "metadata")
+    : undefined;
+  if (
+    meta && typeof meta === "object" &&
+    (typeof Reflect.get(meta, "jobID") === "string" ||
+      Reflect.get(meta, "source") === "subagent")
+  ) return false;
+  return true;
+}
+
 /** V2 parks user-shell results (including launch failures) with resume:false.
  * A model shell's background result has a job ID and wakes the runner. */
 export function parkedShellResult(item: unknown): boolean {
@@ -92,7 +112,15 @@ export class V2Shells {
   keys(sessionID: string): string[] {
     return [...(this.#bySession.get(sessionID)?.keys() ?? [])];
   }
-  items(sessionID: string) {
+  items(
+    sessionID: string,
+  ): {
+    id: string;
+    kind: "shell";
+    label: string;
+    title: string;
+    startedAt: number;
+  }[] {
     return [...(this.#bySession.get(sessionID)?.values() ?? [])]
       .map((shell) => ({
         id: shell.id,

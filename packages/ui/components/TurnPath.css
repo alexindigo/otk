@@ -117,7 +117,10 @@
   background: transparent;
   color: var(--otk-fg-3);
 }
-.otk-turn-path-bead:hover {
+.otk-turn-path-bead.is-passive {
+  cursor: default;
+}
+.otk-turn-path-bead:not(.is-passive):hover {
   background: var(--otk-hover);
 }
 .otk-turn-path-mark {
@@ -177,7 +180,7 @@
   border-radius: 2px;
   background: var(--otk-agent-1);
 }
-.otk-turn-path-bead:hover .otk-turn-path-mark,
+.otk-turn-path-bead:not(.is-passive):hover .otk-turn-path-mark,
 .otk-turn-path-row.is-open .otk-turn-path-mark,
 .otk-turn-path-row:has(.otk-turn-path-chip:hover) .otk-turn-path-mark,
 .otk-turn-path-row:has(.otk-turn-path-skill-link:hover) .otk-turn-path-mark {

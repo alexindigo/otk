@@ -52,6 +52,7 @@ import type {
   Message as OtkMessage,
   Part,
   PermissionRequest,
+  QuestionCall,
 } from "@otk/protocol";
 import { useUiRegistries } from "../registries/context.tsx";
 import type { Preferences } from "@otk/protocol";
@@ -83,7 +84,10 @@ import {
 import { QuestionCallRecord } from "./QuestionAnswers.tsx";
 import { settledQuestionCalls } from "./question-answers.ts";
 import {
+  hasVisibleRunStatus,
   projectReplyTurnPath,
+  replyEndBeadClick,
+  replySpineTopology,
   turnPathErrorStop,
   type TurnPathSkill,
   type TurnPathStop,
@@ -163,7 +167,7 @@ export default function Message(
     message: OtkMessage;
     articleLabel?: string;
     answerLabel?: string;
-    endContent?: Element;
+    questionCalls?: readonly QuestionCall[];
     turnTiming?: import("@otk/protocol").TurnTiming;
     sourceTime?(messageID: string): number | undefined;
     sourceOutcomeTime?(
@@ -199,6 +203,7 @@ export default function Message(
     paneWidth?: number;
     onOpenChild(id: string): void;
     queued: boolean;
+    sessionIdle?: boolean;
     /** Saved presentation has no live-history mutation or usage actions. */
     readOnly?: boolean;
     /** Render captured work with the existing part renderers, not a live panel. */
@@ -275,13 +280,13 @@ export default function Message(
           }
           : {}),
       }];
-  const unprojectedQuestions = createMemo(() =>
-    props.message.role === "assistant" && !props.inlineWork
-      ? settledQuestionCalls(segments())
-      : []
+  const questionCalls = createMemo(() =>
+    props.questionCalls ??
+      (props.message.role === "assistant" && !props.inlineWork
+        ? settledQuestionCalls(segments())
+        : [])
   );
-  const hasEndContent = () =>
-    !!props.endContent || unprojectedQuestions().length > 0;
+  const hasEndContent = () => questionCalls().length > 0;
   const framing = createMemo(() =>
     layout.update(
       props.ownerID ?? props.message.id,
@@ -386,6 +391,10 @@ export default function Message(
       origin: props.message.role === "user" ? props.message.origin : undefined,
       nativePending: props.message.role === "user" &&
         (!!props.message.inbox || props.queued),
+      sessionIdle: props.sessionIdle,
+      nativeInbox: props.message.role === "user"
+        ? props.message.inbox
+        : undefined,
     });
   };
   const runPrompt = (key: import("@otk/client").PromptActionKey) =>
@@ -461,6 +470,7 @@ export default function Message(
     const timing = presentation().time?.timing;
     return timing?.state === "known" ? timing.workingMs : undefined;
   };
+  const isTailRun = () => props.isTailRun !== false;
   const turnPath = createMemo(() =>
     assistant()
       ? projectReplyTurnPath({
@@ -469,6 +479,7 @@ export default function Message(
         replySegments: props.fullSegments,
         runs: stepRuns()?.runs,
         runStatus: props.runStatus,
+        isTailRun: isTailRun(),
         showWorkStrip: !!props.work?.runs.showStrip,
         workSummary: props.work?.runs.summary,
         workActionText: props.work?.runs.actionText,
@@ -478,7 +489,6 @@ export default function Message(
       })
       : undefined
   );
-  const isTailRun = () => props.isTailRun !== false;
   const beforeStops = createMemo(() =>
     preReplyTurnPathStops(props.leadingStops, turnPath()?.before)
   );
@@ -490,8 +500,10 @@ export default function Message(
   });
   const hasFailedRuns = () =>
     !!(props.work?.runs.showStrip && endFailedRuns().length);
-  const hasSliceEndRow = () =>
-    isTailRun() || !!(props.work?.runs.showStrip && props.work);
+  const hasRunLine = () => isTailRun() && hasVisibleRunStatus(props.runStatus);
+  const hasVisibleEndRow = () =>
+    !!turnPath()?.end &&
+    (isTailRun() || !!(props.work?.runs.showStrip && props.work));
   const readToolDetail = useToolDetail();
   const openSkill = (skill: TurnPathSkill) => {
     void commands.run("dialog.open", {
@@ -521,6 +533,7 @@ export default function Message(
     stops: readonly TurnPathStop[];
     connectAbove: boolean;
     connectBelow: boolean;
+    tailGap?: "message";
   }): Element {
     const owner = () => `${props.ownerID ?? props.message.id}:${run.position}`;
     const segments = createMemo(() => {
@@ -542,6 +555,7 @@ export default function Message(
       connectAbove: () => boolean,
       connectBelow: () => boolean,
       renderLeading: () => boolean,
+      tailGap: () => "message" | undefined,
     ): Element {
       const leadingIDs = () =>
         new Set(props.leadingStops?.map((stop) => stop.id));
@@ -560,6 +574,10 @@ export default function Message(
                 !connectAbove() && !hasLeadingRows() && index() === 0;
               const last = () =>
                 !connectBelow() && index() === ownStops().length - 1;
+              const rowTailGap = () =>
+                tailGap() && index() === ownStops().length - 1
+                  ? tailGap()
+                  : undefined;
               return (
                 <Show
                   when={stop().kind === "skill"}
@@ -568,6 +586,7 @@ export default function Message(
                       stop={stop()}
                       first={first()}
                       last={last()}
+                      tailGap={rowTailGap()}
                       onOpenChild={props.onOpenChild}
                       renderRecords={stop().records?.length
                         ? () => (
@@ -586,6 +605,7 @@ export default function Message(
                     stop={stop()}
                     first={first()}
                     last={last()}
+                    tailGap={rowTailGap()}
                     onOpenSkill={openSkill}
                   />
                 </Show>
@@ -607,6 +627,8 @@ export default function Message(
           const above = () => run.connectAbove || index() > 0;
           const below = () =>
             run.connectBelow || index() < segments().length - 1;
+          const segmentTailGap = () =>
+            index() === segments().length - 1 ? run.tailGap : undefined;
           const renderLeading = () => index() === leadingSegment();
           const foldSegment = () => {
             const current = segment();
@@ -620,6 +642,7 @@ export default function Message(
                 above,
                 below,
                 renderLeading,
+                segmentTailGap,
               )}
             >
               {(fold) => (
@@ -635,6 +658,7 @@ export default function Message(
                       () => true,
                       below,
                       renderLeading,
+                      segmentTailGap,
                     )}
                 </TurnPathStepFold>
               )}
@@ -674,10 +698,21 @@ export default function Message(
       showEmptyProsePlaceholder: showEmptyProsePlaceholder(),
       hasFoldedSteps: !!path &&
         (canCompactSteps(beforeStops()) || canCompactSteps(path.after)),
-      hasAnySteps: !!path &&
-        (beforeStops().length > 0 || path.after.length > 0),
     });
   }
+  const spine = createMemo(() =>
+    replySpineTopology({
+      connectAbove: !!props.connectAbove,
+      connectBelow: !!props.connectBelow,
+      beforeCount: beforeStops().length,
+      hasReplyRow: showReplyRow(),
+      afterCount: turnPath()?.after.length ?? 0,
+      questionCount: questionCalls().length,
+      endFailedCount: hasFailedRuns() ? endFailedRuns().length : 0,
+      hasRunLine: hasRunLine(),
+      hasEndRow: hasVisibleEndRow(),
+    })
+  );
   function MessageBody(): Element {
     return (
       <>
@@ -822,18 +857,17 @@ export default function Message(
               <StepRun
                 position="before"
                 stops={beforeStops()}
-                connectAbove={!!props.connectAbove}
-                connectBelow={showReplyRow() || path().after.length > 0 ||
-                  !!props.connectBelow || hasFailedRuns() ||
-                  (hasSliceEndRow() && !!path().end)}
+                connectAbove={spine().before.connectAbove}
+                connectBelow={spine().before.connectBelow}
+                tailGap={spine().before.tailMessageGap ? "message" : undefined}
               />
               <Show when={showReplyRow()}>
                 <TurnPathRow
                   kind="reply"
                   stop={path().reply}
-                  first={!props.connectAbove && beforeStops().length === 0}
-                  last={!props.connectBelow && path().after.length === 0 &&
-                    !hasFailedRuns() && !(hasSliceEndRow() && !!path().end)}
+                  first={spine().reply.first}
+                  last={spine().reply.last}
+                  tailGap={spine().reply.tailMessageGap ? "message" : undefined}
                 >
                   <MessageBody />
                   <Show when={showEmptyProsePlaceholder()}>
@@ -844,18 +878,25 @@ export default function Message(
               <StepRun
                 position="after"
                 stops={path().after}
-                connectAbove={showReplyRow() || beforeStops().length > 0 ||
-                  !!props.connectAbove}
-                connectBelow={!!props.connectBelow || hasFailedRuns() ||
-                  (hasSliceEndRow() && !!path().end)}
+                connectAbove={spine().after.connectAbove}
+                connectBelow={spine().after.connectBelow}
+                tailGap={spine().after.tailMessageGap ? "message" : undefined}
               />
+              <For each={questionCalls()} keyed={(call) => call.callID}>
+                {(call, index) => (
+                  <QuestionCallRecord
+                    call={call()}
+                    first={spine().questions[index()]?.first}
+                    last={spine().questions[index()]?.last}
+                    tailGap={spine().questions[index()]?.tailMessageGap
+                      ? "message"
+                      : undefined}
+                  />
+                )}
+              </For>
             </TurnPath>
           )}
         </Show>
-        {props.endContent}
-        <For each={unprojectedQuestions()} keyed={(call) => call.callID}>
-          {(call) => <QuestionCallRecord call={call()} />}
-        </For>
         <Show when={promptBubble()}>
           {(view) => (
             <PromptBubble
@@ -873,7 +914,8 @@ export default function Message(
           )}
         </Show>
         <Show
-          when={assistant() && (hasSliceEndRow() || hasFailedRuns())
+          when={assistant() &&
+              (hasVisibleEndRow() || hasFailedRuns() || hasRunLine())
             ? assistant()
             : undefined}
           fallback={
@@ -918,9 +960,12 @@ export default function Message(
                                   props.ownerID ?? props.message.id,
                                   run(),
                                 )}
-                                last={!props.connectBelow &&
-                                  !(hasSliceEndRow() && turnPath()?.end) &&
-                                  index() === endFailedRuns().length - 1}
+                                first={spine().endFailedRuns[index()]?.first}
+                                last={spine().endFailedRuns[index()]?.last}
+                                tailGap={spine().endFailedRuns[index()]
+                                    ?.tailMessageGap
+                                  ? "message"
+                                  : undefined}
                                 onBeadClick={show}
                               >
                                 <Show
@@ -961,6 +1006,19 @@ export default function Message(
                         </For>
                       )}
                     </Show>
+                    <Show when={hasRunLine()}>
+                      <TurnPathRow
+                        kind="event"
+                        rail={spine().runLine.rail}
+                        first={spine().runLine.first}
+                        last={spine().runLine.last}
+                        tailGap={spine().runLine.tailMessageGap
+                          ? "message"
+                          : undefined}
+                      >
+                        {runLine()}
+                      </TurnPathRow>
+                    </Show>
                     <Show
                       when={isTailRun()}
                       fallback={
@@ -969,12 +1027,15 @@ export default function Message(
                             <TurnPathRow
                               kind="end"
                               stop={turnPath()?.end}
-                              last={!props.connectBelow}
-                              rail={props.connectBelow}
-                              tailGap={props.connectBelow
+                              first={spine().end.first}
+                              last={spine().end.last}
+                              tailGap={spine().end.tailMessageGap
                                 ? "message"
                                 : undefined}
-                              onBeadClick={props.openRunWork}
+                              onBeadClick={replyEndBeadClick(
+                                props.work?.runs.showStrip,
+                                props.openRunWork,
+                              )}
                             >
                               <span
                                 ref={sourceRegion(() =>
@@ -998,12 +1059,16 @@ export default function Message(
                       <TurnPathRow
                         kind="end"
                         stop={turnPath()?.end}
-                        last={!props.connectBelow}
-                        rail={props.connectBelow}
-                        tailGap={props.connectBelow ? "message" : undefined}
-                        onBeadClick={props.openRunWork}
+                        first={spine().end.first}
+                        last={spine().end.last}
+                        tailGap={spine().end.tailMessageGap
+                          ? "message"
+                          : undefined}
+                        onBeadClick={replyEndBeadClick(
+                          props.work?.runs.showStrip,
+                          props.openRunWork,
+                        )}
                       >
-                        {runLine()}
                         <MessageFooter
                           whole
                           completion={props.completion}

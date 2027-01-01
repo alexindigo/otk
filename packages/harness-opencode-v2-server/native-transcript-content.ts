@@ -126,6 +126,7 @@ export type Message =
       role: "context";
       outcomeTime?: OutcomeTimeFact;
       replyTo?: string;
+      inbox?: { delivery: "queue" | "steer" };
       runStatus?: RunStatus;
       revert?: { messageID: string };
     }

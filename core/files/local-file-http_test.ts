@@ -72,6 +72,7 @@ async function fixture(
     deny: [],
     roots: {
       roots: () => [work, join(root, "Documents"), join(root, "Projects")],
+      enabled: () => true,
     },
   });
   let removed = false;

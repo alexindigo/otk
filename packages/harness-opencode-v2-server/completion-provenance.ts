@@ -41,3 +41,76 @@ export function sessionShellTerminal(event: V2Event): number | undefined {
   if (!message || typeof message !== "object") return;
   return completedShellTerminal(message);
 }
+
+export interface SettledCompletionInput {
+  active: boolean;
+  busyAfterTerminal: boolean;
+  terminal?: number;
+  nativeTerminal?: number;
+  outcome?: string;
+  canConfirmTerminal: boolean;
+  inboxAvailable: boolean;
+  hasActionableInbox: boolean;
+  jobPending: readonly string[];
+}
+
+export interface CompletionState {
+  pending: readonly string[];
+  continuation?: readonly string[];
+  confirmed?: number;
+}
+
+/** Derive completion state AFTER `client.settled(sid)` returned.
+ * Once the native coordinator is settled and `!active`, stranded or parked
+ * inbox items are NOT executing continuations: keep `continuation` empty
+ * (so OTK truthfully sees the session as idle) while withholding `confirmed`
+ * until actionable inbox items drain. `busyAfterTerminal` applies only when
+ * confirming a succeeded terminal candidate; interrupted/shutdown turns can
+ * retain stale `time.busy > terminal` indefinitely. */
+export function settledCompletionState(
+  input: SettledCompletionInput,
+): CompletionState | undefined {
+  const continuation = input.active ? ["native-start"] : [];
+  const pending = [
+    ...continuation,
+    ...input.jobPending,
+    ...(input.canConfirmTerminal && input.busyAfterTerminal
+      ? ["native-start"]
+      : []),
+  ];
+  const confirmed = input.canConfirmTerminal &&
+      input.outcome === "succeeded" &&
+      input.inboxAvailable &&
+      !input.hasActionableInbox &&
+      !pending.length &&
+      input.terminal !== undefined &&
+      input.nativeTerminal === input.terminal
+    ? input.terminal
+    : undefined;
+  if (!pending.length && !continuation.length && confirmed === undefined) {
+    return undefined;
+  }
+  return {
+    pending,
+    continuation,
+    ...(confirmed !== undefined ? { confirmed } : {}),
+  };
+}
+
+/** Strip stale `native-admission` and `native-start` markers from both
+ * `continuation` and `pending` when `#reviewActivity` proves the run is
+ * idle and no fresher admission replaced the pre-read completion entry.
+ * Returns `undefined` when nothing remains so the caller deletes the entry. */
+export function clearStaleContinuationCompletion(
+  completion: CompletionState | undefined,
+): CompletionState | undefined {
+  if (!completion) return undefined;
+  const pending = completion.pending.filter((key) =>
+    key !== "native-admission" && key !== "native-start"
+  );
+  const continuation: string[] = [];
+  if (!pending.length && completion.confirmed === undefined) {
+    return undefined;
+  }
+  return { ...completion, pending, continuation };
+}

@@ -34,6 +34,7 @@ import type {
   RestoreCapability,
   RevertCapability,
   RevertCodeCapability,
+  SessionQueueCapability,
   SessionsActionsCapability,
   SessionTransferCapability,
   ShellCapability,
@@ -463,6 +464,7 @@ export interface AdapterCapabilities {
   readonly usage?: UsageCapability;
   readonly providers?: ProvidersCapability;
   readonly "sessions.actions"?: SessionsActionsCapability;
+  readonly "sessions.queue"?: SessionQueueCapability;
   readonly "sessions.transfer"?: SessionTransferCapability;
   readonly revert?: RevertCapability;
   readonly "revert.code"?: RevertCodeCapability;

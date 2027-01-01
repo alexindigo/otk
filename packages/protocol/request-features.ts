@@ -3,6 +3,7 @@ import { RequestMetadataRegistry } from "./request-metadata.ts";
 import { coreRequestMetadata } from "./rpc.ts";
 import { inboxRequestMetadata } from "./inbox.ts";
 import { sessionActionsRequestMetadata } from "./capabilities/session-actions.ts";
+import { sessionQueueRequestMetadata } from "./capabilities/session-queue.ts";
 import { restoreRequestMetadata } from "./capabilities/restore.ts";
 import { modelsRequestMetadata } from "./models.ts";
 import { usageRequestMetadata } from "./usage.ts";
@@ -27,6 +28,7 @@ export function createRequestMetadata(): RequestMetadataRegistry {
       coreRequestMetadata,
       inboxRequestMetadata,
       sessionActionsRequestMetadata,
+      sessionQueueRequestMetadata,
       restoreRequestMetadata,
       modelsRequestMetadata,
       usageRequestMetadata,

@@ -360,3 +360,53 @@ Deno.test("context item factories admit source targets separately from generated
   assertEquals(projections, 1);
   assertEquals(action.args, { sidecarId: "native", taskID: "selected" });
 });
+
+Deno.test("contextActions forwards optional tooltip and supports distinct target and invocation argument types", async () => {
+  const commands = new CommandHub();
+  type SourceTarget = { sidecarId: string; path: string };
+  type GrantArgs = { sidecarId: string; path: string; scope: string };
+  let invoked: GrantArgs | undefined;
+  commands.register<GrantArgs, void, SourceTarget>({
+    id: "folder.allow",
+    title: "Allow folder",
+    category: "File",
+    arguments: { type: "object" },
+    context: {
+      kind: "file",
+      arguments: { type: "object" },
+      items: (target) => [
+        {
+          key: "session",
+          title: "Allow folder: This session",
+          tooltip: `Allow files from ${target.path} in this session.`,
+          args: { ...target, scope: "session" },
+        },
+        {
+          key: "all",
+          title: "Allow folder: All sessions",
+          args: { ...target, scope: "all" },
+        },
+      ],
+    },
+    run: (_ctx, args) => {
+      invoked = args;
+    },
+  });
+
+  const actions = commands.contextActions({
+    kind: "file",
+    data: { sidecarId: "local", path: "~/Downloads" },
+  });
+  assertEquals(actions.length, 2);
+  assertEquals(
+    actions[0].tooltip,
+    "Allow files from ~/Downloads in this session.",
+  );
+  assertEquals("tooltip" in actions[1], false);
+  await commands.runContext(actions[0]);
+  assertEquals(invoked, {
+    sidecarId: "local",
+    path: "~/Downloads",
+    scope: "session",
+  });
+});

@@ -268,6 +268,7 @@ export default function RevertGroup(props: {
                         message={reply().message}
                         ownerID={reply().key}
                         segments={reply().segments}
+                        isTailRun={reply().isTailRun}
                         prefs={props.prefs}
                         directory={props.target?.directory}
                         permissions={[]}

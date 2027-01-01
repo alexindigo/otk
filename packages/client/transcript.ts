@@ -549,6 +549,7 @@ export interface TranscriptState {
   replyIDs: string[];
   repliesByID: Record<string, TranscriptReply>;
   queuedIDs: Set<string>;
+  queuedInboxIDs: Set<string>;
   records: import("./activity-spans.ts").RecordProjection;
   turnPathCollapse: import("./turn-path-collapse.ts").TurnPathCollapseState;
   gaps: readonly TranscriptGapState[];
@@ -1460,6 +1461,7 @@ export function createTranscript(
     replyIDs: [],
     repliesByID: {},
     queuedIDs: new Set(),
+    queuedInboxIDs: new Set(),
     records: projection.state.records,
     turnPathCollapse: projection.state.turnPathCollapse,
     gaps: [],
@@ -1560,6 +1562,7 @@ export function createTranscript(
     state.replyIDs = projection.state.replyIDs;
     state.repliesByID = projection.state.repliesByID;
     state.queuedIDs = projection.state.queuedIDs;
+    state.queuedInboxIDs = projection.state.queuedInboxIDs;
     state.records = projection.state.records;
     state.turnPathCollapse = projection.state.turnPathCollapse;
     state.appendRevision = projection.state.appendRevision;

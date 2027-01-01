@@ -84,6 +84,8 @@ export interface PromptLedgerView {
   readonly revision: number;
   /** Counts this tab's new Sends: the transcript follows the user's own. */
   readonly follow: number;
+  /** Rebind to the current transcript owner outside Solid reads/renders. */
+  syncTranscript(): void;
   subscribe(listener: () => void): () => void;
   stop(): void;
 }
@@ -180,6 +182,8 @@ export function createPromptLedgerView(input: {
   localRecord(messageID: string): LocalPromptRecord | undefined;
   /** The adapter can cancel an exact native pending input. */
   nativeRecall(): boolean;
+  /** True when the session is currently idle. */
+  sessionIdle?(): boolean;
   ports: PromptLedgerPorts;
   /** Model selection bookkeeping for a prompt of ours that native recorded. */
   committed?(message: UserMessage): void;
@@ -187,6 +191,7 @@ export function createPromptLedgerView(input: {
 }): PromptLedgerView {
   const rows = new Map<string, OutboxItem>();
   const rowHead = new Map<string, number>();
+  const observedInboxDelivery = new Map<string, string | undefined>();
   const retiredAwaitingNative = new Map<
     string,
     { final?: LedgerState; sinceHeadRevision: number }
@@ -353,12 +358,25 @@ export function createPromptLedgerView(input: {
   function observe(): void {
     retireOrphanedSends();
     confirmSelection();
+    const currentTranscript = transcript ?? input.transcript();
+    const deliveryChanged: string[] = [];
+    for (const id of rows.keys()) {
+      const msg = currentTranscript?.projection.state.messagesByID[id];
+      const nextDelivery = msg?.role === "user"
+        ? msg.inbox?.delivery
+        : undefined;
+      if (observedInboxDelivery.get(id) !== nextDelivery) {
+        observedInboxDelivery.set(id, nextDelivery);
+        deliveryChanged.push(id);
+      }
+    }
+    if (deliveryChanged.length) changed(deliveryChanged);
     for (const id of awaitingModel) {
-      const message = transcript?.projection.state.messagesByID[id];
+      const message = currentTranscript?.projection.state.messagesByID[id];
       if (
         message?.role === "user" && !message.inbox && message.model &&
         message.sessionID === input.target.sessionID &&
-        transcript?.projection.committed(id)
+        currentTranscript?.projection.committed(id)
       ) {
         awaitingModel.delete(id);
         try {
@@ -428,6 +446,18 @@ export function createPromptLedgerView(input: {
       if (record) local(record);
     }
     release = next?.subscribe(observe);
+    const deliveryChanged: string[] = [];
+    for (const id of rows.keys()) {
+      const msg = next?.projection.state.messagesByID[id];
+      const nextDelivery = msg?.role === "user"
+        ? msg.inbox?.delivery
+        : undefined;
+      if (observedInboxDelivery.get(id) !== nextDelivery) {
+        observedInboxDelivery.set(id, nextDelivery);
+        deliveryChanged.push(id);
+      }
+    }
+    if (deliveryChanged.length) changed(deliveryChanged);
   }
   const intents = new Map<string, ClientIntent>();
   function trackSubmitted(record: LocalPromptRecord, intent?: ClientIntent) {
@@ -543,6 +573,7 @@ export function createPromptLedgerView(input: {
         rememberRetirement(id, final ?? rows.get(id)?.state);
         rows.delete(id);
         rowHead.delete(id);
+        observedInboxDelivery.delete(id);
         touched.push(id);
         if (
           final?.phase === "withdrawn" ||
@@ -600,20 +631,31 @@ export function createPromptLedgerView(input: {
       }
       const actingNow = acting.has(messageID);
       const nativeRecall = input.nativeRecall();
+      const currentTranscript = input.transcript();
+      const liveMessage = currentTranscript?.projection.state
+        .messagesByID[messageID];
+      const nativeInbox = liveMessage?.role === "user"
+        ? liveMessage.inbox
+        : undefined;
+      const sessionIdle = input.sessionIdle?.();
       const previous = views.get(messageID);
       if (
         previous && previous.source.ledger === ledger &&
         previous.source.local?.phase === local?.phase &&
         previous.source.local?.reason === local?.reason &&
         previous.source.text === text && previous.source.acting === actingNow &&
-        previous.source.nativeRecall === nativeRecall
+        previous.source.nativeRecall === nativeRecall &&
+        previous.source.sessionIdle === sessionIdle &&
+        previous.source.nativeInbox?.delivery === nativeInbox?.delivery
       ) return previous.value;
-      const source = {
+      const source: PromptViewSource = {
         ledger,
         local: local && { phase: local.phase, reason: local.reason },
         text,
         acting: actingNow,
         nativeRecall,
+        sessionIdle,
+        nativeInbox,
       };
       const value = promptView(source);
       views.set(messageID, { source, value });
@@ -662,11 +704,15 @@ export function createPromptLedgerView(input: {
     unstarted() {
       return binding.state.unstarted;
     },
+    syncTranscript() {
+      bind();
+    },
     stop() {
       stopped = true;
       release?.();
       release = undefined;
       rowHead.clear();
+      observedInboxDelivery.clear();
       retiredAwaitingNative.clear();
       void stopped;
     },

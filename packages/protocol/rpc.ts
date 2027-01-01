@@ -17,6 +17,7 @@ import type { StorageUsageRpcMethods } from "./storage-usage.ts";
 import type { SourceRpcMethods } from "./native-source.ts";
 import type { ApprovalRpcMethods } from "./approvals.ts";
 import type { SessionActionsRpcMethods } from "./capabilities/session-actions.ts";
+import type { SessionQueueRpcMethods } from "./capabilities/session-queue.ts";
 import type { RestoreRpcMethods } from "./capabilities/restore.ts";
 import type { DigestsRpcMethods } from "./capabilities/digests.ts";
 import type { RequestMetadata } from "./request-metadata.ts";
@@ -394,6 +395,7 @@ export interface RpcMethods
     StorageUsageRpcMethods,
     SourceRpcMethods,
     SessionActionsRpcMethods,
+    SessionQueueRpcMethods,
     ProjectEditRpcMethods,
     ProviderRpcMethods,
     RestoreRpcMethods,

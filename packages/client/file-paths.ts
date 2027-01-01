@@ -312,6 +312,24 @@ export function pathTooltip(fact: FileFactFound): string {
   return `${fact.resolved} - ${type}, ${formatBytes(fact.size)}`;
 }
 
+/** Tooltip text for an inline PathLink, matching server-owned outside/grant facts. */
+export function pathLinkTooltip(fact: FileFactFound): string {
+  if (fact.outside) {
+    return fact.grantFolder
+      ? `File - outside allowed folders; show actions to allow its folder for ${
+        pathTooltip(fact)
+      }.`
+      : `File - outside allowed folders; show actions for ${
+        pathTooltip(fact)
+      }.`;
+  }
+  return fact.preview === "none"
+    ? `File - show actions for ${pathTooltip(fact)}.`
+    : `File - open its preview at the referenced line when available. ${
+      pathTooltip(fact)
+    }`;
+}
+
 export function folderCommand(fact: FileFactFound): string {
   const folder = fact.status === "directory"
     ? fact.resolved

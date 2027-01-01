@@ -507,6 +507,8 @@ export interface ContextMessage {
   outcomeTime?: import("./outcome-time.ts").OutcomeTime;
   /** Native turn association, without making a context record a prompt anchor. */
   replyTo?: string;
+  /** Pending native inbox control item (`compaction` or `move`), not yet executed. */
+  inbox?: { delivery: import("./rpc.ts").PromptDelivery };
   sourceOrder?: number;
   runStatus?: RunStatus;
   source?: NativeSource;
@@ -515,6 +517,16 @@ export interface ContextMessage {
   revert?: RevertBoundary;
 }
 export type Message = UserMessage | AssistantMessage | ContextMessage;
+/** True when a transcript message is a pending native inbox entry (`user` or queued control `context`). */
+export function isPendingInboxMessage(
+  message: Message | undefined,
+): message is (UserMessage | ContextMessage) & {
+  inbox: { delivery: import("./rpc.ts").PromptDelivery };
+} {
+  return !!message &&
+    (message.role === "user" || message.role === "context") &&
+    message.inbox !== undefined;
+}
 /** Settlement is independent of whether its exact native clock survived. */
 export function isAssistantTerminal(message: Message): boolean {
   return message.role === "assistant" &&

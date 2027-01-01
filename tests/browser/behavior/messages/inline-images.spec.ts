@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { mkdir } from "node:fs/promises";
+import { mkdir, symlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import type { Page } from "@playwright/test";
 import type { ProjectOrderFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
-import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { openSession, wire } from "../../fixtures/wire.ts";
@@ -38,39 +37,187 @@ async function showGallery(state: TestState, page: Page) {
 test(
   "messages.file-path-preview-allowed-folders",
   { tag: "@messages" },
-  async ({ isolatedState: state, page }) => {
+  async ({ isolatedState: state, page, context }) => {
     await openImages(state, page);
     const allowed = `Documents/${basename(state.directory)}/allowed.png`;
     const png = samplePng(40, 20, 0).toString("base64");
-    await state.controller.call("writeHomeFiles", {
-      lease: state.lease.lease,
-      files: {
-        [allowed]: png,
-        "Downloads/blocked.png": png,
+    const notesText = "Outside note line 1\nOutside note line 2\n";
+    const { home } = await state.controller.call<{ home: string }>(
+      "writeHomeFiles",
+      {
+        lease: state.lease.lease,
+        files: {
+          [allowed]: png,
+          "Downloads/blocked.png": png,
+          "Downloads/notes.md": Buffer.from(notesText, "utf8").toString(
+            "base64",
+          ),
+        },
       },
-    });
+    );
+    await symlink(
+      join(home, "Downloads/blocked.png"),
+      join(state.directory, "outbound-link.png"),
+    );
     await showReply(
       state,
       page,
-      `[Allowed image](~/${allowed}) and [Outside image](~/Downloads/blocked.png)`,
+      [
+        `[Allowed image](~/${allowed})`,
+        `[Outside image](~/Downloads/blocked.png)`,
+        `[Outside notes](~/Downloads/notes.md)`,
+        `[Outbound link](outbound-link.png)`,
+        `![Outbound pic](outbound-link.png)`,
+      ].join("\n\n"),
     );
+
+    // 1. Allowed image opens preview dialog directly.
     await page.getByRole("button", { name: "Allowed image", exact: true })
       .click();
-    const dialog = page.getByRole("dialog", { name: "allowed.png" });
-    await expect(dialog.getByRole("img")).toHaveJSProperty("naturalWidth", 40);
-    await page.keyboard.press("Escape");
-    await expect(dialog).toBeHidden();
-    await page.getByRole("button", { name: "Outside image", exact: true })
-      .click();
-    await expectOtkNotice(page, {
-      title: "Open preview failed",
-      kind: "error",
-      lifetime: "sticky",
-      reason: "Outside allowed folders",
-    });
-    await expect(page.getByRole("dialog", { name: "blocked.png" })).toHaveCount(
-      0,
+    const allowedDialog = page.getByRole("dialog", { name: "allowed.png" });
+    await expect(allowedDialog.getByRole("img")).toHaveJSProperty(
+      "naturalWidth",
+      40,
     );
+    await page.keyboard.press("Escape");
+    await expect(allowedDialog).toBeHidden();
+
+    // 2. Grantable outside PathLinks expose honest grantable tooltip.
+    const outsideImage = page.getByRole("button", {
+      name: "Outside image",
+      exact: true,
+    });
+    const outsideNotes = page.getByRole("button", {
+      name: "Outside notes",
+      exact: true,
+    });
+    await expect(outsideImage).toHaveAccessibleDescription(
+      /^File - outside allowed folders; show actions to allow its folder for /,
+    );
+    await expect(outsideNotes).toHaveAccessibleDescription(
+      /^File - outside allowed folders; show actions to allow its folder for /,
+    );
+
+    // 3. Ungrantable outbound symlink PathLink and InlineImage show honest outside UI with zero Allow folder actions.
+    const outboundLink = page.getByRole("button", {
+      name: "Outbound link",
+      exact: true,
+    });
+    await expect(outboundLink).toHaveAccessibleDescription(
+      /^File - outside allowed folders; show actions for /,
+    );
+    await outboundLink.click();
+    const menu = page.getByRole("menu", { name: "Context menu" });
+    await expect(menu).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: "Open preview", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", { name: "Open in new tab", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", { name: /^Allow folder:/ }),
+    ).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(menu).toBeHidden();
+
+    await expect(
+      page.getByRole("img", { name: "Outbound pic: Outside allowed folders" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("button", { name: "Allow folder for Outbound pic" }),
+    ).toHaveCount(0);
+
+    // 4. Grantable outside PathLink opens Context menu with 4 Allow folder scopes and no broken preview/tab items.
+    await outsideNotes.click();
+    await expect(menu).toBeVisible();
+    await expect(page.getByText("Open preview failed")).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", { name: "Open preview", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", { name: "Open in new tab", exact: true }),
+    ).toHaveCount(0);
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: This session",
+        exact: true,
+      }),
+    ).toBeEnabled();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: This project",
+        exact: true,
+      }),
+    ).toBeEnabled();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: This program",
+        exact: true,
+      }),
+    ).toBeDisabled();
+    await expect(
+      menu.getByRole("menuitem", {
+        name: "Allow folder: All sessions",
+        exact: true,
+      }),
+    ).toBeEnabled();
+
+    // 5. Granting "This session" closes menu and unlocks preview + Open in new tab live without reload.
+    await menu.getByRole("menuitem", {
+      name: "Allow folder: This session",
+      exact: true,
+    }).click();
+    await expect(menu).toBeHidden();
+
+    await expect(outsideNotes).toHaveAccessibleDescription(
+      /^File - open its preview at the referenced line when available\./,
+    );
+    await expect(outsideImage).toHaveAccessibleDescription(
+      /^File - open its preview at the referenced line when available\./,
+    );
+
+    await outsideNotes.click();
+    const notesDialog = page.getByRole("dialog", { name: "notes.md" });
+    await expect(notesDialog).toBeVisible();
+    await expect(notesDialog.locator("code")).toContainText(
+      "Outside note line 1",
+    );
+    await page.keyboard.press("Escape");
+    await expect(notesDialog).toBeHidden();
+
+    await outsideNotes.click({ button: "right" });
+    await expect(menu).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: /^Allow folder:/ }),
+    ).toHaveCount(0);
+    const openedTab = context.waitForEvent("page");
+    const tabResponse = context.waitForEvent("response", {
+      predicate: (response) => {
+        const url = new URL(response.url());
+        return url.pathname.endsWith("/api/local-file") &&
+          url.searchParams.get("path") === "~/Downloads/notes.md";
+      },
+    });
+    await menu.getByRole("menuitem", { name: "Open in new tab", exact: true })
+      .click();
+    const tab = await openedTab;
+    try {
+      const served = await tabResponse;
+      expect(served.status()).toBe(200);
+      await expect(tab.locator("body")).toContainText("Outside note line 1");
+    } finally {
+      await tab.close();
+    }
+
+    await outsideImage.click();
+    const outsideImgDialog = page.getByRole("dialog", { name: "blocked.png" });
+    await expect(outsideImgDialog.getByRole("img")).toHaveJSProperty(
+      "naturalWidth",
+      40,
+    );
+    await page.keyboard.press("Escape");
+    await expect(outsideImgDialog).toBeHidden();
   },
 );
 

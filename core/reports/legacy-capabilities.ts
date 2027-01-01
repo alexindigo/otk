@@ -71,6 +71,7 @@ const capabilityMembers: {
     "signIn",
   ],
   "sessions.actions": ["rename", "remove", "fork", "compact", "archive"],
+  "sessions.queue": ["resume"],
   "sessions.transfer": [
     "listNativeSessions",
     "quiescence",
@@ -168,6 +169,19 @@ function importOutcome(
   }
 }
 
+export function sessionQueueResumeOutcome(
+  value: string,
+): "resumed" | "already-running" | "empty" | "unknown" {
+  switch (value) {
+    case "resumed":
+    case "already-running":
+    case "empty":
+      return value;
+    default:
+      return "unknown";
+  }
+}
+
 export function additionalCapabilities(
   capabilities: Contract.AdapterCapabilities,
   declared: Declare,
@@ -180,6 +194,7 @@ export function additionalCapabilities(
     history,
     questions,
     "sessions.actions": actions,
+    "sessions.queue": sessionQueue,
     "sessions.transfer": transfer,
     revert,
     "revert.code": code,
@@ -343,6 +358,19 @@ export function additionalCapabilities(
             ),
           );
           return session(value.session);
+        },
+      },
+    }),
+    ...(sessionQueue?.resume && declared("sessions.queue.resume") && {
+      sessionQueue: {
+        async resumeQueue(id, operation) {
+          const value = await result(
+            sessionQueue.resume!(
+              { id: id as Contract.SessionID },
+              call(undefined, operation),
+            ),
+          );
+          return { outcome: sessionQueueResumeOutcome(value.outcome) };
         },
       },
     }),

@@ -13,6 +13,26 @@ import type { ContentTarget } from "../../features/transcript-context.tsx";
 // Locally owned typed spellings take precedence over catalog rows.
 const sessionSlashGuardPriority = 30;
 
+export function isResumeQueueAvailable(input: {
+  live: boolean;
+  connected: boolean;
+  advertised: boolean;
+  catalogReady: boolean;
+  working: boolean;
+  resuming: boolean;
+  reverted: boolean;
+  child: boolean;
+  showingLive: boolean;
+  deleted: boolean;
+  matchesCurrent: boolean;
+  queuedInboxCount: number;
+}): boolean {
+  return input.live && input.connected && input.advertised &&
+    input.catalogReady && !input.working && !input.resuming &&
+    !input.reverted && !input.child && input.showingLive &&
+    !input.deleted && input.matchesCurrent && input.queuedInboxCount > 0;
+}
+
 /** Feature command contributions; target state and operations are injected. */
 export function registerSessionActionCommands(commands: CommandHub, ports: {
   available(target: Selection): boolean;
@@ -37,6 +57,8 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
     interrupt?: boolean,
   ): boolean;
   rolledBack?(): boolean;
+  resumeQueueAvailable?(target: Selection): boolean;
+  resumeQueue?(target: Selection): Promise<unknown>;
 }): () => void {
   const recall = commands.register({
     id: "prompt.recall",
@@ -314,12 +336,29 @@ export function registerSessionActionCommands(commands: CommandHub, ports: {
       !!target && ports.available(target),
     run: (_ctx, target: SessionContextTarget) => ports.remove(target),
   });
+  const resumeQueue = commands.register({
+    id: "session.resumeQueue",
+    title: "Resume queue",
+    description: "Wake this idle session so waiting queued items can run",
+    category: "Session",
+    arguments: { type: "object", optional: true },
+    enabled: (_ctx, input?: SessionContextTarget) => {
+      const target = input ?? ports.current();
+      return !!target && !!ports.resumeQueue &&
+        !!ports.resumeQueueAvailable?.(target);
+    },
+    run: (_ctx, input?: SessionContextTarget) => {
+      const target = input ?? ports.current();
+      if (target) return ports.resumeQueue?.(target);
+    },
+  });
   return () => {
     recall();
     clearAttention();
     rename();
     saved();
     remove();
+    resumeQueue();
     fork();
     exportGuard();
     reply();

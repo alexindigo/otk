@@ -105,6 +105,8 @@ export interface OutboxItem {
   resentAs?: string;
   /** Native's own message is this record's bubble (D119). */
   nativeBubble?: true;
+  /** True when this record is accepted in native's inbox while the session is idle. */
+  sessionIdle?: true;
   /** The selection fields this Send edited, while the ledger holds its input:
    * a reload or another tab shows them until native confirms them. */
   selection?: LedgerSelection;
