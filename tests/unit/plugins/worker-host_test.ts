@@ -427,6 +427,17 @@ test("queued and in-flight abort advance immediately and fence late and already-
     operation: "data.get",
     args: [{ kind: "global" }, "k"],
   });
+  assertEquals(
+    worker.messages.find((message) =>
+      message.type === "reply" && message.id === 102
+    ),
+    {
+      type: "reply",
+      id: 102,
+      ok: false,
+      value: "Plugin request cancelled or timed out",
+    },
+  );
   assertEquals(effects, []);
   worker.send({
     type: "response",
@@ -655,6 +666,95 @@ test("real Worker routes all request kinds, preserves bounded errors and duplica
       { kind: "panel", input: "alive" },
     );
     assertEquals(host.statuses()[0].status, "ready");
+  } finally {
+    await host.close();
+  }
+});
+
+Deno.test("data RPC rejects unpaired surrogates in every identifier path", () => {
+  const manifest = validateManifest(fixtureManifest(), "example");
+  function check(scope: unknown, key: string, accepted: boolean): void {
+    const calls = [
+      ["data.get", [scope, key]],
+      ["data.set", [scope, key, 1, undefined]],
+      ["data.delete", [scope, key, undefined]],
+      ["data.list", [scope, key, undefined]],
+      ["data.batch", [scope, [{ op: "set", key, value: 1 }]]],
+      ["data.batch", [scope, [{ op: "delete", key }]]],
+    ] as const;
+    for (const [operation, args] of calls) {
+      if (accepted) validateRpc(operation, [...args], manifest);
+      else {assertThrows(() =>
+          validateRpc(operation, [...args], manifest), TypeError);}
+    }
+  }
+  for (const malformed of ["\uD800", "\uDC00", "x\uD800x", "\uDC00\uD800"]) {
+    check({ kind: "global" }, malformed, false);
+    check({ kind: "project", projectKey: "/valid" }, malformed, false);
+    check({ kind: "project", projectKey: malformed }, "valid", false);
+  }
+  for (const valid of ["\uFFFD", "\uD83D\uDE80"]) {
+    check({ kind: "global" }, valid, true);
+    check({ kind: "project", projectKey: valid }, valid, true);
+  }
+});
+
+test("request error formatting safely handles unprintable thrown values without retiring the Worker", async () => {
+  const state = await tempDir("plugin-unprintable-errors-"),
+    builtins = join(state, "builtins");
+  await writePlugin(
+    builtins,
+    "example",
+    `
+    export function activate(ctx) {
+      ctx.panel.handle("null-prototype", () => { throw Object.create(null); });
+      ctx.panel.handle("throwing-getter", () => {
+        throw Object.defineProperty({}, "message", { get() { throw new Error("unreadable"); } });
+      });
+      ctx.panel.handle("throwing-string", () => {
+        throw { message: { toString() { throw new Error("unprintable"); } } };
+      });
+      ctx.panel.handle("echo", input => input);
+    }
+  `,
+  );
+  const catalog = new PluginCatalog(state, builtins),
+    observer = statusObserver();
+  const responses: { ok: boolean; error?: string }[] = [];
+  const host = new PluginHost({
+    catalog,
+    ...observer,
+    rpc() {},
+    workerFactory(url, options) {
+      const worker = new Worker(url, options);
+      worker.addEventListener("message", ({ data }) => {
+        if (data.type === "response") responses.push(data);
+      });
+      return worker;
+    },
+  });
+  try {
+    await host.start((await catalog.discover())[0]);
+    await observer.next("ready");
+    for (
+      const name of ["null-prototype", "throwing-getter", "throwing-string"]
+    ) {
+      await assertRejects(
+        () =>
+          host.request("builtin", "example", "panel", name, null, {
+            timeoutMs: 1000,
+          }),
+        Error,
+        "Plugin request failed",
+      );
+      assertEquals(responses.at(-1)?.ok, false);
+      assertEquals(responses.at(-1)?.error, "Plugin request failed");
+      assertEquals(host.statuses()[0].status, "ready");
+    }
+    assertEquals(
+      await host.request("builtin", "example", "panel", "echo", "still alive"),
+      "still alive",
+    );
   } finally {
     await host.close();
   }

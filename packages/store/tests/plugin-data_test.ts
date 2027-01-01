@@ -269,3 +269,60 @@ test("plugin data batches validate every payload and CAS before any mutation", a
     );
   });
 });
+
+test("plugin data rejects unpaired surrogates before SQLite or scope encoding can normalize identifiers", async () => {
+  await using f = await fixture();
+  f.db.write((tx) => {
+    function check(scope: PluginDataScope, key: string): void {
+      const operations = [
+        () => f.store.getDataInTx("n", scope, key, tx),
+        () => f.store.setDataInTx("n", scope, key, "1", undefined, tx),
+        () => f.store.deleteDataInTx("n", scope, key, undefined, tx),
+        () => f.store.listDataInTx("n", scope, key, undefined, tx),
+        () =>
+          f.store.batchDataInTx("n", scope, [
+            { op: "set", key: "unwritten", value: 1 },
+            { op: "set", key, value: 2 },
+          ], tx),
+        () => f.store.batchDataInTx("n", scope, [{ op: "delete", key }], tx),
+      ];
+      for (const operation of operations) assertThrows(operation, TypeError);
+    }
+    for (const scope of [global, project]) {
+      f.store.setDataInTx("n", scope, "\uFFFD", '"sentinel"', 0, tx);
+      for (
+        const malformed of ["\uD800", "\uDC00", "x\uD800x", "\uDC00\uD800"]
+      ) {
+        check(scope, malformed);
+        check({ kind: "project", projectKey: malformed }, "valid");
+      }
+      assertEquals(f.store.getDataInTx("n", scope, "\uFFFD", tx), {
+        value: "sentinel",
+        revision: 1,
+      });
+      assertEquals(f.store.getDataInTx("n", scope, "unwritten", tx), null);
+    }
+    const wellFormed: PluginDataScope = {
+      kind: "project",
+      projectKey: "\uD83D\uDE80",
+    };
+    assertEquals(
+      f.store.setDataInTx(
+        "n",
+        wellFormed,
+        "\uD83D\uDE80",
+        JSON.stringify("\uD800"),
+        0,
+        tx,
+      ),
+      { ok: true, revision: 1 },
+    );
+    assertEquals(f.store.getDataInTx("n", wellFormed, "\uD83D\uDE80", tx), {
+      value: "\uD800",
+      revision: 1,
+    });
+    assertEquals(f.store.listDataInTx("n", wellFormed, "\uD83D\uDE80", 1, tx), [
+      { key: "\uD83D\uDE80", value: "\uD800", revision: 1 },
+    ]);
+  });
+});

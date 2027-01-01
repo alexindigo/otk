@@ -29,7 +29,7 @@ function dataText(
 ): asserts value is string {
   if (
     typeof value !== "string" || (!empty && !value.length) ||
-    value.length > max || value.includes("\0")
+    value.length > max || value.includes("\0") || !value.isWellFormed()
   ) throw new TypeError("Invalid plugin data key");
 }
 function dataPrefix(scope: PluginDataScope): string {

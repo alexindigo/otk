@@ -313,20 +313,27 @@ function validateDataRpc(method: WorkerOperation, args: unknown[]): void {
     !(scope.kind === "global" && Object.keys(scope).length === 1 ||
       scope.kind === "project" && Object.keys(scope).length === 2 &&
         typeof scope.projectKey === "string" && !!scope.projectKey.length &&
-        scope.projectKey.length <= 512 && !scope.projectKey.includes("\0"))
+        scope.projectKey.length <= 512 && !scope.projectKey.includes("\0") &&
+        scope.projectKey.isWellFormed())
   ) throw new TypeError("Invalid plugin data scope");
   if (method === "data.batch") {
-    if (args.length === 2 && Array.isArray(key)) return;
+    if (
+      args.length === 2 && Array.isArray(key) &&
+      key.every((op) =>
+        object(op) && typeof op.key === "string" && op.key.isWellFormed()
+      )
+    ) return;
   } else if (method === "data.list") {
     if (
-      args.length === 3 && (key === undefined || typeof key === "string") &&
+      args.length === 3 &&
+      (key === undefined || typeof key === "string" && key.isWellFormed()) &&
       (value === undefined ||
         Number.isSafeInteger(value) && Number(value) >= 1 &&
           Number(value) <= 500)
     ) return;
   } else if (
     typeof key === "string" && key.length > 0 && key.length <= 200 &&
-    !key.includes("\0")
+    !key.includes("\0") && key.isWellFormed()
   ) {
     if (method === "data.get" && args.length === 2) return;
     const revisionOptions = method === "data.set" ? options : value;

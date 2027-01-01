@@ -277,6 +277,14 @@ async function dispatch(
     send({ type: "done", id: message.id, ok: false });
   }
 }
+function formatRequestError(error: unknown): string {
+  try {
+    return String((error as { message?: unknown } | null)?.message ?? error)
+      .slice(0, 1000);
+  } catch {
+    return "Plugin request failed";
+  }
+}
 async function request(
   message: Extract<HostMessage, { type: "request" }>,
 ): Promise<void> {
@@ -294,14 +302,13 @@ async function request(
     );
     if (active) send({ type: "response", id: message.id, ok: true, value });
   } catch (error) {
-    const text = String(
-      (error as { message?: unknown } | null)?.message ?? error,
-    ).slice(
-      0,
-      1000,
-    );
     if (active) {
-      send({ type: "response", id: message.id, ok: false, error: text });
+      send({
+        type: "response",
+        id: message.id,
+        ok: false,
+        error: formatRequestError(error),
+      });
     }
   }
 }
