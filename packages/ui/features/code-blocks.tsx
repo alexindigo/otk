@@ -4,9 +4,9 @@ import {
   codeRunAvailability,
   codeRunText,
   type CommandHub,
+  deliverTerminalText,
   runLabel,
   type SidecarConnection,
-  TERMINAL_RUN_LABEL,
   TERMINAL_SEND_LABEL,
   terminalBoxFor,
   terminalMenuIntent,
@@ -59,11 +59,18 @@ export function registerCodeBlockCommands(
       : undefined;
   const run = commands.register({
     id: "code.run",
-    title: TERMINAL_RUN_LABEL,
-    description: "Shell block - run the commands in its session terminal.",
+    title: TERMINAL_SEND_LABEL,
+    description:
+      "Shell block - send the commands to the terminal for review, or hold Option/Alt to run them.",
     category: "Transcript",
     arguments: { type: "object" },
-    context: { kind: CODE_CONTROLS, order: 1 },
+    context: {
+      kind: CODE_CONTROLS,
+      order: 1,
+      optionActivation: true,
+      title: (_target: ContentTarget, context) =>
+        terminalMenuIntent(context.optionHeld).label,
+    },
     availability: (_context, target?: ContentTarget) => {
       if (!target?.code || codeRunText(target.code) === undefined) {
         return {
@@ -78,8 +85,12 @@ export function registerCodeBlockCommands(
         unavailable: box(target)?.unavailable,
       });
     },
-    run: (_context, target: ContentTarget) =>
-      box(target)!.run(codeRunText(target.code!)!),
+    run: (context, target: ContentTarget) =>
+      deliverTerminalText(
+        box(target)!,
+        codeRunText(target.code!)!,
+        context.optionHeld,
+      ),
   });
   const runText = commands.register({
     id: "transcript.run-text",
@@ -115,13 +126,12 @@ export function registerCodeBlockCommands(
         ? codeRunAvailability({ ...availability, source: target.code })
         : terminalRunAvailability(availability);
     },
-    run: (context, target: ContentTarget) => {
-      const terminal = box(target)!;
-      const text = snippetText(target)!;
-      return terminalMenuIntent(context.optionHeld).mode === "submit"
-        ? terminal.run(text, true)
-        : terminal.paste(text, true);
-    },
+    run: (context, target: ContentTarget) =>
+      deliverTerminalText(
+        box(target)!,
+        snippetText(target)!,
+        context.optionHeld,
+      ),
   });
   return () => {
     runText();

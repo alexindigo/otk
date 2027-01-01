@@ -15,6 +15,22 @@ export function terminalMenuIntent(optionHeld: boolean | undefined): {
     ? { mode: "submit", label: TERMINAL_RUN_LABEL }
     : { mode: "confirm", label: TERMINAL_SEND_LABEL };
 }
+
+/** Deliver transcript text to a terminal box: confirm by default, submit only with Option/Alt. */
+export function deliverTerminalText(
+  terminal: {
+    run(text: string, preserveWhitespace?: boolean): Promise<void>;
+    paste(text: string, preserveWhitespace?: boolean): Promise<void>;
+  },
+  text: string,
+  optionHeld: boolean | undefined,
+  preserveWhitespace = true,
+): Promise<void> {
+  return terminalMenuIntent(optionHeld).mode === "submit"
+    ? terminal.run(text, preserveWhitespace)
+    : terminal.paste(text, preserveWhitespace);
+}
+
 export type TerminalRunPhase =
   | "queued"
   | "pending"
@@ -57,11 +73,12 @@ export function normalizeRunText(text: string): string {
   return terminalPasteText(text).trim();
 }
 
-/** Keep the code's whitespace, without sending terminal control characters. */
+/** Keep the code's whitespace, without sending terminal control characters or trailing line breaks. */
 export function terminalPasteText(text: string): string {
   return text.replace(/\r\n?/g, "\n")
     // deno-lint-ignore no-control-regex
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "");
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
+    .replace(/(?:\n[ \t]*)+$/, "");
 }
 
 export function runnableText(

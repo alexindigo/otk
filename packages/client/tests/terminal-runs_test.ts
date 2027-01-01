@@ -93,7 +93,7 @@ Deno.test("terminal menu intent couples the visible label to the delivery mode",
 Deno.test("terminal menu preserves the pasted whitespace and strips input control bytes", async () => {
   const { box, runs, calls } = harness();
   const source = "  one\r\n\t\x1b two  \n";
-  const expected = "  one\n\t two  \n";
+  const expected = "  one\n\t two  ";
   assertEquals(client.terminalPasteText(source), expected);
   const request = box.paste(source, true);
   runs.deliver("a");
@@ -105,6 +105,56 @@ Deno.test("terminal menu preserves the pasted whitespace and strips input contro
     "a",
     expected.length,
   ]]);
+});
+
+Deno.test("terminalPasteText strips trailing line breaks and blank lines without losing indentation", async () => {
+  assertEquals(client.terminalPasteText("echo a\n"), "echo a");
+  assertEquals(client.terminalPasteText("echo a\r\n\r\n"), "echo a");
+  assertEquals(client.terminalPasteText("echo a\n\x1b\n"), "echo a");
+  assertEquals(client.terminalPasteText("echo a\n  \t \n"), "echo a");
+  assertEquals(client.terminalPasteText("  x\n  y  "), "  x\n  y  ");
+  assertEquals(client.terminalPasteText("a\n\nb\n"), "a\n\nb");
+  assertEquals(client.terminalPasteText("\n\r\n"), "");
+
+  const { box, runs, calls, unbracket } = harness();
+  unbracket();
+  const request = box.paste("echo a\n", true);
+  runs.deliver("a");
+  await request;
+  assertEquals(calls, [["paste", "a", "echo a"]]);
+  assertEquals(runs.pending?.text, "echo a");
+});
+
+Deno.test("deliverTerminalText pastes for review by default and submits only with optionHeld", async () => {
+  const { box, runs, calls } = harness();
+  const first = client.deliverTerminalText(box, "  echo hi\n", undefined);
+  runs.deliver("a");
+  await first;
+  assertEquals(calls, [["paste", "a", "  echo hi"]]);
+  assertEquals(runs.pending?.text, "  echo hi");
+
+  const second = client.deliverTerminalText(box, "  echo hi\n", false);
+  runs.deliver("a");
+  await second;
+  assertEquals(calls, [
+    ["paste", "a", "  echo hi"],
+    ["erase", "a", "  echo hi".length],
+    ["paste", "a", "  echo hi"],
+  ]);
+  assertEquals(runs.pending?.text, "  echo hi");
+
+  const third = client.deliverTerminalText(box, "  echo hi\n", true);
+  runs.deliver("a");
+  await third;
+  assertEquals(calls, [
+    ["paste", "a", "  echo hi"],
+    ["erase", "a", "  echo hi".length],
+    ["paste", "a", "  echo hi"],
+    ["erase", "a", "  echo hi".length],
+    ["paste", "a", "  echo hi"],
+    ["submit", "a"],
+  ]);
+  assertEquals(runs.pending, undefined);
 });
 
 Deno.test("terminal runs: input in another terminal is ignored; input here releases without bytes", async () => {
