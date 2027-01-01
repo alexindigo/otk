@@ -54,3 +54,36 @@ export function sessionMapEmptyMessage(
     ? "No sessions shown"
     : "No sessions yet";
 }
+
+export function sessionMapCreateOffer(hasTask: boolean): {
+  label: string;
+  tooltip: string;
+  unshown: string;
+  recovery: string;
+} {
+  return hasTask
+    ? {
+      label: "New session in this task",
+      tooltip: "New session - start a conversation in this task.",
+      unshown: "The new session did not open.",
+      recovery: "Try creating a session again.",
+    }
+    : {
+      label: "New task",
+      tooltip: "New task - create a task and start a session in it.",
+      unshown: "New task dialog did not open.",
+      recovery: "Try creating a task again.",
+    };
+}
+
+/** Hide the session breadcrumb row on project/task home and project-loading
+ * views where no conversation or draft is open. */
+export function isProjectHomeChrome(input: {
+  hasConversation: boolean;
+  hasProjectPane: boolean;
+  loadingProject: boolean;
+  hasTask: boolean;
+}): boolean {
+  return !input.hasConversation &&
+    (input.hasProjectPane || input.loadingProject || input.hasTask);
+}

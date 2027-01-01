@@ -177,8 +177,19 @@ test.describe("inbox ownership", () => {
       const empty = root + "/empty-project";
       await page.locator("input[name=directory]").fill(empty);
       await page.locator("dialog .otk-form button[type=submit]").click();
-      await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
-      await expect(page.locator(".otk-session-view")).toBeVisible();
+      await expect(page).toHaveURL(/#project\//);
+      await expect(page).not.toHaveURL(/\/new\//);
+      await expect(page.locator(".otk-session-view")).toHaveCount(0);
+      await expect(page.locator(".otk-breadcrumb-row")).toHaveCount(0);
+      const hero = page.locator('.otk-pane-hero[data-signal="rest"]');
+      await expect(hero.getByRole("status")).toHaveText(
+        "No tasks yet. Create a task to start a session.",
+      );
+      const newTask = hero.getByRole("button", {
+        name: "New task",
+        exact: true,
+      });
+      await expect(newTask).toBeVisible();
       await expect(page.locator(`[data-project=${JSON.stringify(empty)}]`))
         .toBeVisible();
       expect(
@@ -194,6 +205,15 @@ test.describe("inbox ownership", () => {
       ).toHaveLength(0);
       expect(await state.product("tasks.list", { directory: empty }))
         .toEqual([]);
+      // Start a task from the landing CTA, then send the first message inside it.
+      await newTask.click();
+      await page.locator("input[name=taskName]").fill("Bootstrap");
+      await page.locator('dialog[open] button[type="submit"]').click();
+      await expect(page).toHaveURL(/#project\/.+\/new\/.+/);
+      await expect(page.locator(".otk-session-view")).toBeVisible();
+      await expect(page.getByRole("tab", { name: "Bootstrap" }))
+        .toHaveAttribute("aria-selected", "true");
+      await expect(page.locator(".otk-new-session")).toHaveCount(0);
       // Sending the first message in the draft materializes the session and task.
       await prompt(page, "Start work in added project");
       await expect(page).toHaveURL(/#\/local\/(?!.*\/new\/)/);

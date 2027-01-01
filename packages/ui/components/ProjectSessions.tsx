@@ -118,6 +118,9 @@ export interface ProjectSessionsProps {
     title: string;
     description: string;
     newLabel?: string;
+    newTooltip?: string;
+    newUnshown?: string;
+    newRecovery?: string;
     filters: SessionMapFilters;
     counts: SessionMapFilterCounts;
     back?: import("@otk/client").ActionControl;
@@ -724,12 +727,15 @@ export default function ProjectSessions(
               class="otk-button otk-map-new"
               appearance="primary"
               label={props.map!.newLabel}
-              tooltip="New session - start a conversation here."
+              tooltip={props.map!.newTooltip ??
+                "New session - start a conversation here."}
               action={commands.control(create.commandId, props.project!, {
                 target: props.project!,
                 shown: () => true,
-                unshown: "The new session did not open.",
-                recovery: "Try creating a session again.",
+                unshown: props.map!.newUnshown ??
+                  "The new session did not open.",
+                recovery: props.map!.newRecovery ??
+                  "Try creating a session again.",
               })}
             >
               <PlusIcon /> {props.map!.newLabel}

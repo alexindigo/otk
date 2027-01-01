@@ -54,10 +54,16 @@ Deno.test("project landing distinguishes an unselected project from a held defau
 });
 
 Deno.test("project landing presentation offers Discovered only without active tasks", () => {
-  const rest = { show: true, signal: "rest", showDiscoveredAction: false };
+  const rest = {
+    show: true,
+    signal: "rest",
+    showCreateTaskAction: false,
+    showDiscoveredAction: false,
+  };
   const empty = {
     ...rest,
-    readout: "No sessions yet. Start a new session.",
+    readout: "No tasks yet. Create a task to start a session.",
+    showCreateTaskAction: true,
   };
   const input = { progress: "", taskCount: 0, discoveredCount: 0 };
   const present = (
@@ -89,13 +95,14 @@ Deno.test("project landing presentation offers Discovered only without active ta
   for (const discoveredCount of [0, 3]) {
     assertEquals(present("unselected", { taskCount: 1, discoveredCount }), {
       ...rest,
-      readout: "Choose a task or start a new session.",
+      readout: "Choose a task or create a new task.",
+      showCreateTaskAction: true,
     });
   }
   assertEquals(present("unselected", { discoveredCount: 3 }), {
     ...rest,
-    readout:
-      "No active tasks yet. Start a new session or open Discovered sessions.",
+    readout: "No active tasks yet. Create a task or open Discovered sessions.",
+    showCreateTaskAction: true,
     showDiscoveredAction: true,
   });
 });
@@ -2234,6 +2241,46 @@ for (const sameSession of [true, false]) {
     }
   });
 }
+
+Deno.test("2.457 createOffer only offers session creation inside an active task", async () => {
+  const f = fixture("");
+  const project = { sidecarId: "local", directory: "/p" };
+  const row = shellEntry("tstv1-task-session");
+  const shown = { sidecarId: "local", sessionID: row.id };
+  const task = shellTask("active-task", [row.id]);
+  try {
+    f.navigation.openProject(project);
+    assertEquals(f.navigation.taskNavigation.creation(), {
+      kind: "project",
+      ...project,
+    });
+    assertEquals(f.navigation.createOffer(), undefined);
+
+    f.navigation.openDraft({
+      kind: "new-task",
+      ...project,
+      draftID: "draft-new-task",
+      name: "Initial setup",
+    });
+    assertEquals(f.navigation.createOffer(), undefined);
+
+    f.resources.receive("local", {
+      t: "inbox.snapshot",
+      generation: "create-offer-task-only",
+      revision: 0,
+      inbox: { ...f.resources.inbox("local").state.inbox, tasks: [task] },
+    });
+    f.entries("local", [row]);
+    assert(await f.navigation.viewSession(shown));
+    f.navigation.observePane(f.navigation.pane().session);
+    assertEquals(f.navigation.createOffer(), {
+      intent: { kind: "task", ...project, taskID: task.id },
+      label: "New session in this task",
+    });
+  } finally {
+    f.stop();
+  }
+});
 
 Deno.test("2.332 assigned task lookup follows destination and cache precedence", () => {
   const answer = shellTask("crumb-task", ["tstv1-selected"]);

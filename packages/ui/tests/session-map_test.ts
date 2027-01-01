@@ -5,6 +5,8 @@ import { sessionMapOpenOutcome } from "../components/session-open.ts";
 import { openSessionMapSession } from "@otk/client";
 import { toggle } from "../components/selection.ts";
 import {
+  isProjectHomeChrome,
+  sessionMapCreateOffer,
   sessionMapEmptyMessage,
   sessionMapSummary,
   sessionMapToggles,
@@ -113,7 +115,13 @@ Deno.test("Map glyph and rollup lamp live outside the scrollable task tabs and b
     compact,
     /resources\.projectSessionMapCollection\(owner,query,mapFilters\(\),?\)/,
   );
-  assertStringIncludes(shell, "New session in this task");
+  assertStringIncludes(shell, "sessionMapCreateOffer(");
+  assertStringIncludes(shell, "openNewTask(owner)");
+  assertEquals(shell.includes("openProjectDraft"), false);
+  const projects = await Deno.readTextFile(
+    new URL("../features/projects.tsx", import.meta.url),
+  );
+  assertEquals(projects.includes("openProjectDraft"), false);
   const lists = await Deno.readTextFile(
     new URL("../features/sessions.tsx", import.meta.url),
   );
@@ -260,4 +268,67 @@ Deno.test("map sections and task bands have no lamps; toolbar and page title sha
   assertEquals(tabs.includes("discoveredPageLocation"), false);
   assertStringIncludes(tabs, "<Show when={!props.mapOpen && !props.mapHome}>");
   assertStringIncludes(tabs, "showSessionMapCrumb(");
+});
+
+Deno.test("2.457 sessionMapCreateOffer offers New task on project map and New session in this task on task map", () => {
+  assertEquals(sessionMapCreateOffer(false), {
+    label: "New task",
+    tooltip: "New task - create a task and start a session in it.",
+    unshown: "New task dialog did not open.",
+    recovery: "Try creating a task again.",
+  });
+  assertEquals(sessionMapCreateOffer(true), {
+    label: "New session in this task",
+    tooltip: "New session - start a conversation in this task.",
+    unshown: "The new session did not open.",
+    recovery: "Try creating a session again.",
+  });
+});
+
+Deno.test("2.457 isProjectHomeChrome hides breadcrumb row on project landing, loading, and empty task home", () => {
+  assertEquals(
+    isProjectHomeChrome({
+      hasConversation: false,
+      hasProjectPane: true,
+      loadingProject: false,
+      hasTask: false,
+    }),
+    true,
+  );
+  assertEquals(
+    isProjectHomeChrome({
+      hasConversation: false,
+      hasProjectPane: false,
+      loadingProject: true,
+      hasTask: false,
+    }),
+    true,
+  );
+  assertEquals(
+    isProjectHomeChrome({
+      hasConversation: false,
+      hasProjectPane: false,
+      loadingProject: false,
+      hasTask: true,
+    }),
+    true,
+  );
+  assertEquals(
+    isProjectHomeChrome({
+      hasConversation: true,
+      hasProjectPane: true,
+      loadingProject: true,
+      hasTask: true,
+    }),
+    false,
+  );
+  assertEquals(
+    isProjectHomeChrome({
+      hasConversation: false,
+      hasProjectPane: false,
+      loadingProject: false,
+      hasTask: false,
+    }),
+    false,
+  );
 });

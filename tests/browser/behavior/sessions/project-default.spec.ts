@@ -72,6 +72,7 @@ test("sessions.project-memory-precedes-attention-and-defaults-are-visible", {
     const hero = page.locator(".otk-pane-hero");
     await expect(hero).toHaveAttribute("data-signal", "loading");
     await expect(hero.getByRole("status")).toBeVisible();
+    await expect(hero.getByRole("status")).not.toContainText("No tasks yet");
     await expect(hero.getByRole("status")).not.toContainText("No sessions yet");
   } finally {
     stream.release();

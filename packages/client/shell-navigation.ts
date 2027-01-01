@@ -306,11 +306,13 @@ export function projectLandingPresentation(input: {
   show: boolean;
   signal: "loading" | "rest";
   readout: string;
+  showCreateTaskAction: boolean;
   showDiscoveredAction: boolean;
 } {
   const rest = {
     show: true,
     signal: "rest",
+    showCreateTaskAction: false,
     showDiscoveredAction: false,
   } as const;
   if (input.state === "items") return { ...rest, show: false, readout: "" };
@@ -329,18 +331,27 @@ export function projectLandingPresentation(input: {
   }
   if (input.state === "unselected") {
     if (input.taskCount > 0) {
-      return { ...rest, readout: "Choose a task or start a new session." };
+      return {
+        ...rest,
+        readout: "Choose a task or create a new task.",
+        showCreateTaskAction: true,
+      };
     }
     if (input.discoveredCount > 0) {
       return {
         ...rest,
         readout:
-          "No active tasks yet. Start a new session or open Discovered sessions.",
+          "No active tasks yet. Create a task or open Discovered sessions.",
+        showCreateTaskAction: true,
         showDiscoveredAction: true,
       };
     }
   }
-  return { ...rest, readout: "No sessions yet. Start a new session." };
+  return {
+    ...rest,
+    readout: "No tasks yet. Create a task to start a session.",
+    showCreateTaskAction: true,
+  };
 }
 
 export interface ShellNavigation {
@@ -3148,7 +3159,9 @@ export function createShellNavigation(o: {
         return;
       }
       const intent = taskNavigation.creation();
-      if (!intent || !resources.connected(intent.sidecarId)) return;
+      if (intent?.kind !== "task" || !resources.connected(intent.sidecarId)) {
+        return;
+      }
       if (
         resources.adapterSettings(intent.sidecarId)?.every(function off(item) {
           return !item.applied;
