@@ -10,6 +10,7 @@ import {
   buildDraftCreateParams,
   chooseSlot,
   createDrafts,
+  createInbox,
   createInputGuard,
   createNavigation,
   createSessionActions,
@@ -798,4 +799,111 @@ Deno.test("cachedSessionDirectory resolves created receipt or warm transcript di
     ),
     undefined,
   );
+});
+
+Deno.test("createInbox projectsConfirmed stays false for unconfirmed seed, survives welcome and inbox.lamps, and resets on clearSeed and stop", () => {
+  const dir = "/home/user/Projects/_distribution";
+  const record = {
+    directory: dir,
+    added: true,
+    inactive: false,
+    lastVisit: 100,
+  };
+  const inbox = createInbox({ call: () => Promise.resolve(null as never) });
+  const projection = createProjectProjection({
+    entry: () => undefined,
+    inbox: () => inbox.state.inbox,
+    inboxReady: () => inbox.projectsConfirmed ?? inbox.state.ready,
+    entities: () => inbox.entities,
+  });
+  const unobserve = inbox.observeChanges((changes) => {
+    projection.inbox(inbox.state.inbox, changes);
+    if (changes.baseline || changes.entities) {
+      projection.entities(changes.baseline ? "all" : changes.entities!);
+    }
+  });
+  try {
+    assertEquals(inbox.projectsConfirmed, false);
+    inbox.seed?.({ projects: [record] });
+    assertEquals(inbox.projectsConfirmed, false);
+    assertEquals(projection.directories(), []);
+
+    inbox.admitProject?.(record);
+    assertEquals(inbox.projectsConfirmed, true);
+    assertEquals(projection.directories(), [dir]);
+
+    inbox.receive({
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 1,
+      inbox: {
+        projects: [record],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+      },
+    });
+    assertEquals(inbox.projectsConfirmed, true);
+    assertEquals(inbox.state.ready, true);
+    assertEquals(projection.directories(), [dir]);
+
+    // Reconnect: welcome resets ready=false, then inbox.lamps arrives before inbox.snapshot.
+    inbox.receive({
+      t: "welcome",
+      protocol: 17,
+      messages: {
+        version: 1,
+        defaultPageLimit: 50,
+        maxPageLimit: 200,
+        maxContentBytes: 1_000_000,
+      },
+      requests: {
+        protocol: 1,
+        principal: "alice",
+        maxInFlight: 64,
+        leaseMs: 60_000,
+      },
+      sidecar: {
+        version: "test",
+        build: "test",
+        instance: "test",
+        harness: { kind: "test", version: "test", url: "" },
+      },
+    } as never);
+    assertEquals(inbox.state.ready, false);
+    assertEquals(inbox.projectsConfirmed, true);
+    inbox.receive({
+      t: "inbox.lamps",
+      generation: "g2",
+      epoch: 0,
+      entityRevision: 1,
+      entities: {
+        [`project:${dir}`]: {
+          kind: "project",
+          id: dir,
+          state: "none",
+          revision: 1,
+          counts: { unseen: 0 },
+        },
+      },
+    } as never);
+    assertEquals(inbox.state.ready, false);
+    assertEquals(inbox.projectsConfirmed, true);
+    assertEquals(projection.directories(), [dir]);
+
+    // Principal switch clears unconfirmed/retained seed and resets projectsConfirmed.
+    inbox.clearSeed?.();
+    assertEquals(inbox.projectsConfirmed, false);
+    assertEquals(projection.directories(), []);
+
+    // Confirm again via admitProject, then stop() resets projectsConfirmed.
+    inbox.admitProject?.(record);
+    assertEquals(inbox.projectsConfirmed, true);
+    inbox.stop();
+    assertEquals(inbox.projectsConfirmed, false);
+  } finally {
+    unobserve();
+    inbox.stop();
+  }
 });

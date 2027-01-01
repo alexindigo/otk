@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { RpcParams, RpcResult } from "@otk/protocol";
+import type { ProjectRecord, RpcParams, RpcResult } from "@otk/protocol";
 import {
   type FailureValue,
   failureValue,
@@ -38,6 +38,28 @@ export interface ProjectPickerOwner {
   dispose(): void;
 }
 
+/** Extract a complete ProjectRecord from a committed projects.add reply. */
+export function addedProjectRecord(
+  value:
+    & Pick<RpcResult<"projects.add">, "directory">
+    & Partial<
+      Pick<ProjectRecord, "added" | "inactive" | "lastVisit" | "inactiveAt">
+    >,
+): ProjectRecord | undefined {
+  if (
+    typeof value.added !== "boolean" ||
+    typeof value.inactive !== "boolean" ||
+    typeof value.lastVisit !== "number"
+  ) return undefined;
+  return {
+    directory: value.directory,
+    added: value.added,
+    inactive: value.inactive,
+    lastVisit: value.lastVisit,
+    ...(value.inactiveAt === undefined ? {} : { inactiveAt: value.inactiveAt }),
+  };
+}
+
 /** Directory discovery and captured add intent for one project-picker lifetime. */
 export function createProjectPicker(options: {
   connection(): ProjectPickerConnection;
@@ -46,15 +68,19 @@ export function createProjectPicker(options: {
     sidecarId: string,
     params: RpcParams<"projects.add">,
   ): Promise<
-    Pick<
+    & Pick<
       RpcResult<"projects.add">,
       "directory" | "otkProjectID" | "sessionID"
+    >
+    & Partial<
+      Pick<ProjectRecord, "added" | "inactive" | "lastVisit" | "inactiveAt">
     >
   >;
   assign(
     sidecarId: string,
     params: RpcParams<"programs.assign">,
   ): Promise<void>;
+  admit?(sidecarId: string, project: ProjectRecord): void;
   open(project: ProjectSelection): void;
   openSession?(selection: Selection): void;
   close(): void;
@@ -181,15 +207,23 @@ export function createProjectPicker(options: {
         );
       }).then(async (added) => {
         if (!added) return;
+        const record = addedProjectRecord(added);
         if (programID) {
           if (!added.otkProjectID) {
+            if (record) options.admit?.(sidecarId, record);
             throw new Error("The added project has no saved project ID.");
           }
-          await options.assign(sidecarId, {
-            project: added.otkProjectID,
-            program: programID,
-          });
+          try {
+            await options.assign(sidecarId, {
+              project: added.otkProjectID,
+              program: programID,
+            });
+          } catch (error) {
+            if (record) options.admit?.(sidecarId, record);
+            throw error;
+          }
         }
+        if (record) options.admit?.(sidecarId, record);
         if (!alive) return;
         if (added.sessionID && options.openSession) {
           options.openSession({
