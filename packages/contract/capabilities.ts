@@ -811,3 +811,27 @@ export interface SessionTransferCapability {
     call: Call,
   ): Promise<SessionRemoveUnownedCopyResult>;
 }
+
+/** Explicit wake/resume of an idle session's pending native inbox. @implementedBy otk */
+export interface SessionQueueResumeInput {
+  id: SessionID;
+}
+
+/** Typed outcome of an explicit queue resume attempt. */
+export type SessionQueueResumeOutcome = OpenValue<
+  "resumed" | "already-running" | "empty"
+>;
+
+/** Explicit queue resume result. @implementedBy adapter */
+export interface SessionQueueResumeResult {
+  outcome: SessionQueueResumeOutcome;
+}
+
+/** Explicit queue control for adapters with a durable native inbox. @implementedBy adapter */
+export interface SessionQueueCapability {
+  /** Wake an idle session so pending native inbox work can drain. Absent: no explicit queue resume. */
+  resume?(
+    input: SessionQueueResumeInput,
+    call: Call,
+  ): Promise<SessionQueueResumeResult>;
+}

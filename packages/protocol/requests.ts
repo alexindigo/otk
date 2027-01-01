@@ -6,6 +6,7 @@ import type { FrecencyRequestReceipts } from "./frecency.ts";
 import type { ApprovalRequestReceipts } from "./approvals.ts";
 import type { CoreRequestReceipts } from "./rpc.ts";
 import type { SessionActionsRequestReceipts } from "./capabilities/session-actions.ts";
+import type { SessionQueueRequestReceipts } from "./capabilities/session-queue.ts";
 import type { ProjectEditRequestReceipts } from "./project-edit.ts";
 import type { TerminalRequestReceipts } from "./terminals.ts";
 import type { TargetsRequestReceipts } from "./targets.ts";
@@ -234,6 +235,7 @@ export interface RequestReceipts
     ApprovalRequestReceipts,
     CoreRequestReceipts,
     SessionActionsRequestReceipts,
+    SessionQueueRequestReceipts,
     TerminalRequestReceipts,
     ProjectEditRequestReceipts,
     TargetsRequestReceipts,

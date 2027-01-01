@@ -25,6 +25,7 @@ import {
 } from "./capabilities/agents.ts";
 import type { ModelsCapabilities } from "./capabilities/models.ts";
 import type { SessionActionsCapabilities } from "./capabilities/session-actions.ts";
+import type { SessionQueueCapabilities } from "./capabilities/session-queue.ts";
 import type { UsageCapabilities } from "./capabilities/usage.ts";
 import type { SessionTransferCapabilities } from "./capabilities/session-transfer.ts";
 import type { SourceCapabilities } from "./capabilities/source.ts";
@@ -67,6 +68,7 @@ export interface CapabilityContracts
     AgentsCapabilities,
     ModelsCapabilities,
     SessionActionsCapabilities,
+    SessionQueueCapabilities,
     UsageCapabilities,
     SourceCapabilities,
     ResourcesCapabilities,
@@ -140,6 +142,11 @@ export type {
 } from "./capabilities/revert.ts";
 export type { RestoreCapability } from "./capabilities/restore.ts";
 export type { SessionActionsCapability } from "./capabilities/session-actions.ts";
+export type {
+  SessionQueueCapability,
+  SessionQueueResumeOutcome,
+  SessionQueueResumeResult,
+} from "./capabilities/session-queue.ts";
 export type {
   AvailableModelEntry,
   NativeSessionSummary,

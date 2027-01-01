@@ -72,6 +72,15 @@ export function ledgerResendable(
     facts.idle && !facts.checkable && !resentAs;
 }
 
+/** True when a record sits in native's inbox while the session is idle. */
+export function ledgerNativeInboxIdle(
+  state: LedgerState,
+  facts: Pick<ProjectionFacts, "idle">,
+): boolean {
+  return facts.idle && state.phase === "accepted" &&
+    state.evidence === "native-inbox";
+}
+
 /** D119: a command whose adapter cannot keep its message ID, or a shell
  * command native records as its own activity, has native's record as its
  * bubble once it is handed over. Before that, and after a failure or an
@@ -123,6 +132,9 @@ export function ledgerItem(
     ...(row.linkedTo ? { linkedTo: row.linkedTo } : {}),
     ...(resentAs ? { resentAs } : {}),
     ...(nativeBubble(row, facts.delivery) ? { nativeBubble: true } : {}),
+    ...(ledgerNativeInboxIdle(row.state, facts)
+      ? { sessionIdle: true as const }
+      : {}),
     ...(selection ? { selection } : {}),
   };
 }

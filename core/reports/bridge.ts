@@ -502,7 +502,6 @@ export function messageFactToMessage(
   }
   if (fact.role === "user") {
     const origin = fact.origin as Extract<Message, { role: "user" }>["origin"];
-    const { deliveryMode } = fact;
     return {
       ...base,
       role: "user",
@@ -510,11 +509,7 @@ export function messageFactToMessage(
       model,
       variant: fact.variant,
       origin,
-      ...(deliveryMode === "queue"
-        ? { inbox: { delivery: "queue" } }
-        : deliveryMode === "steer"
-        ? { inbox: { delivery: "steer" } }
-        : {}),
+      ...inboxDeliveryFor(fact.deliveryMode),
     };
   }
   const runStatus = runStatusFor(fact.runStatus, fact.runFailure);
@@ -523,9 +518,20 @@ export function messageFactToMessage(
     ...outcome,
     role: "context",
     ...(fact.replyTo === undefined ? {} : { replyTo: fact.replyTo }),
+    ...inboxDeliveryFor(fact.deliveryMode),
     ...(fact.revert === undefined ? {} : { revert: fact.revert }),
     ...(runStatus === undefined ? {} : { runStatus }),
   };
+}
+
+export function inboxDeliveryFor(
+  deliveryMode: MessageFact["deliveryMode"],
+): { inbox: { delivery: "queue" | "steer" } } | Record<never, never> {
+  return deliveryMode === "queue"
+    ? { inbox: { delivery: "queue" } }
+    : deliveryMode === "steer"
+    ? { inbox: { delivery: "steer" } }
+    : {};
 }
 
 /** The canonical outcome instant of a settled reported reply. It uses the

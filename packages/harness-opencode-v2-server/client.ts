@@ -280,8 +280,10 @@ export class V2Client {
     signal?: AbortSignal;
     dispatched: boolean;
     observation?: boolean;
+    observationStatus?: number;
     failure?: V2HttpFailure;
   }>();
+  #wakeUnsupported = false;
   /** The stream aborts this generation first, then joins its actual SDK I/O. */
   async idle(): Promise<void> {
     await this.join();
@@ -331,6 +333,9 @@ export class V2Client {
           ]),
         });
         const response = this.#reads.getStore()?.bound?.(raw) ?? raw;
+        if (!response.ok && effect?.observation) {
+          effect.observationStatus = response.status;
+        }
         if (!response.ok && (!effect || !effect.observation)) {
           let body: Record<string, unknown> = {};
           try {
@@ -531,14 +536,132 @@ export class V2Client {
     sessionID: string,
     operation?: NativeEffect,
   ): Promise<void> {
+    const context: {
+      operation?: NativeEffect;
+      dispatched: boolean;
+      observation: boolean;
+      observationStatus?: number;
+    } = { operation, dispatched: false, observation: true };
     const exchange = this.#own(this.#effects.run(
-      { operation, dispatched: false, observation: true },
+      context,
       () => this.#api.experimental.session.wait({ sessionID }),
     ));
     try {
       await (operation?.wait ? operation.wait(exchange) : exchange);
     } catch (cause) {
       // An admitted mutation whose terminal cannot be observed stays uncertain.
+      throw new OperationFailure(
+        "unknown",
+        "native.unknown",
+        cause,
+        context.observationStatus !== undefined
+          ? { status: context.observationStatus }
+          : undefined,
+      );
+    }
+  }
+  /** Optional upstream wake endpoint (`POST /api/session/:id/wake`), fenced
+   * within this endpoint generation and cached unsupported per generation. */
+  async postOptionalSessionWake(
+    sessionID: string,
+    operation?: NativeEffect,
+  ): Promise<"woken" | "unsupported"> {
+    if (this.#wakeUnsupported) return "unsupported";
+    this.#checkConnection();
+    operation?.signal.throwIfAborted();
+    let dispatched = false;
+    const url = `${this.service.endpoint.url.replace(/\/+$/, "")}/api/session/${
+      encodeURIComponent(sessionID)
+    }/wake`;
+    const run = async (): Promise<"woken" | "unsupported"> => {
+      await operation?.beforeEffect();
+      this.#checkConnection();
+      operation?.signal.throwIfAborted();
+      dispatched = true;
+      const response = await this.fetcher(url, {
+        method: "POST",
+        headers: serviceHeaders(this.service.endpoint),
+        signal: AbortSignal.any([
+          this.signal,
+          ...(operation
+            ? [operation.signal]
+            : [AbortSignal.timeout(this.requestms)]),
+        ]),
+      });
+      if (response.ok) {
+        await response.body?.cancel();
+        return "woken";
+      }
+      let body: Record<string, unknown> = {};
+      try {
+        const value = await response.json();
+        if (value && typeof value === "object" && !Array.isArray(value)) {
+          body = value;
+        }
+      } catch { /* Non-JSON rejection still retains its HTTP status. */ }
+      const tag = typeof body._tag === "string"
+        ? body._tag
+        : typeof body.name === "string"
+        ? body.name
+        : undefined;
+      const facts = this.failureFacts(body, response.status);
+      if (response.status === 401) {
+        throw new HarnessError(
+          "authentication",
+          "Opencode authentication failed (401).",
+          facts,
+        );
+      }
+      if (tag === "SessionNotFoundError") {
+        throw new V2MissingSession(facts);
+      }
+      if (isWakeRouteUnsupported(response.status, tag)) {
+        this.#wakeUnsupported = true;
+        return "unsupported";
+      }
+      const data = body.data && typeof body.data === "object"
+        ? body.data as Record<string, unknown>
+        : body;
+      const failure = new V2HttpFailure(
+        response.status,
+        {
+          message: facts.reason!,
+          ...(typeof body.name === "string" ? { kind: body.name } : {}),
+          ...(typeof data.ref === "string" ? { ref: data.ref } : {}),
+        },
+        typeof body._tag === "string" ? body._tag : undefined,
+        body,
+        facts,
+      );
+      if (response.status >= 400 && response.status < 500) {
+        throw new OperationFailure(
+          "rejected",
+          "native.rejected",
+          failure,
+          facts,
+        );
+      }
+      throw new OperationFailure("unknown", "native.unknown", failure, facts);
+    };
+    try {
+      const exchange = this.#own(run());
+      const value =
+        await (operation?.wait ? operation.wait(exchange) : exchange);
+      this.signal.throwIfAborted();
+      operation?.signal.throwIfAborted();
+      return value;
+    } catch (cause) {
+      if (this.#generationLost()) {
+        throw new OperationFailure(
+          dispatched ? "unknown" : "unavailable",
+          dispatched ? "native.unknown" : "native.unavailable",
+          cause,
+          dispatched ? undefined : disconnected,
+        );
+      }
+      const known = nativeFailure(cause);
+      if (known) throw known;
+      if (!dispatched) throw cause;
       throw new OperationFailure("unknown", "native.unknown", cause);
     }
   }
@@ -626,6 +749,39 @@ export function settledEffectTag(
 
 export function errorTag(cause: unknown): string | undefined {
   return taggedFailure(cause)?._tag;
+}
+
+export function isWakeRouteUnsupported(
+  status: number,
+  tag?: string,
+): boolean {
+  return (status === 404 || status === 405 || status === 501) &&
+    tag !== "SessionNotFoundError";
+}
+
+export function isUnsupportedWaitError(error: unknown): boolean {
+  let unsupportedStatus = false;
+  for (const cause of causes(error, 6)) {
+    const value = cause as {
+      status?: number;
+      _tag?: string;
+      name?: string;
+      detail?: { kind?: string };
+      data?: { name?: string };
+      facts?: FailureFacts;
+      response?: { status?: number };
+    };
+    const tags = [value._tag, value.detail?.kind, value.data?.name, value.name];
+    if (tags.includes("SessionNotFoundError") || value.facts?.sessionAbsent) {
+      return false;
+    }
+    const status = value.status ?? value.facts?.status ??
+      value.response?.status;
+    if (status === 404 || status === 405 || status === 501) {
+      unsupportedStatus = true;
+    }
+  }
+  return unsupportedStatus;
 }
 
 /** Missing locations may be reported directly or wrapped by the read boundary. */

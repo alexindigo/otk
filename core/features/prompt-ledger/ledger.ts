@@ -651,10 +651,24 @@ export class PromptLedger implements FrameSource {
       }
       if (delta || entry === previous) return;
       if (this.#sessions.has(entry.id)) this.#pulse(entry.id);
+      let publish = false;
       if (this.#started.has(entry.id) && nativeIdle(entry)) {
         this.#started.delete(entry.id);
-        this.#publish(entry.id);
+        publish = true;
       }
+      if (
+        !publish && this.#sessions.has(entry.id) &&
+        nativeIdle(entry) !== nativeIdle(previous) &&
+        this.#store.live(entry.id).some((row) =>
+          row.state.phase === "accepted" &&
+            row.state.evidence === "native-inbox" ||
+          row.state.phase === "unknown" &&
+            row.state.evidence === "not-in-history"
+        )
+      ) {
+        publish = true;
+      }
+      if (publish) this.#publish(entry.id);
     }));
     this.#unlisten.push(rpc.migrating.observeRelease((ids) => {
       for (const id of ids) {

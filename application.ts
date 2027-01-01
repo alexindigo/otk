@@ -65,6 +65,7 @@ import {
   registerResources,
   registerRevert,
   registerSessionActions,
+  registerSessionQueue,
   registerSessions,
   registerShell,
   registerSource,
@@ -641,6 +642,7 @@ export async function startApplication(
       },
       inbox.taskCreation.forkTaskProjection,
     );
+    registerSessionQueue(rpc);
     const savedBranches = new SavedBranches(store);
     const preservePromptBranch = registerSavedBranches(
       rpc,

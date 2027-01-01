@@ -204,6 +204,7 @@ function aheadText(ahead: readonly AheadKind[] | undefined): string {
 export function ledgerLabel(
   state: LedgerState,
   intent: "queue" | "steer" = "queue",
+  options?: { idle?: boolean },
 ): string | undefined {
   switch (state.phase) {
     case "admitted":
@@ -215,9 +216,13 @@ export function ledgerLabel(
         ? "Handing to opencode"
         : "Handed to opencode, waiting for it to record the prompt";
     case "accepted":
-      return state.evidence === "native-history"
-        ? "Recorded by opencode, waiting for its reply to start"
-        : intent === "steer"
+      if (state.evidence === "native-history") {
+        return "Recorded by opencode, waiting for its reply to start";
+      }
+      if (options?.idle) {
+        return `Queued while session is idle${aheadText(state.ahead)}`;
+      }
+      return intent === "steer"
         ? `Steering at the next step${aheadText(state.ahead)}`
         : `Waiting in opencode's queue${aheadText(state.ahead)}`;
     case "started":

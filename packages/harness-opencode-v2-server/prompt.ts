@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { RequestOrigin } from "./native-operation.ts";
-import type { PromptDeliveryFact, SessionFact } from "@otk/contract";
+import type {
+  PromptDeliveryFact,
+  SessionFact,
+  SessionQueueResumeResult,
+} from "@otk/contract";
 import { promptPost } from "./native-operation.ts";
 import { MAX_UPLOAD_BYTES, uploadSize } from "./native-upload.ts";
 import {
@@ -24,6 +28,7 @@ import type { ActionOperation, OpenCodeClient, V2Client } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
 import { Messages } from "./messages.ts";
+import { resumeSessionQueue } from "./queue-resume.ts";
 import { applySelection } from "./selection.ts";
 import type { NativeSession } from "./metadata.ts";
 type NativeInput = Parameters<OpenCodeClient["session"]["prompt"]>[0];
@@ -622,6 +627,16 @@ export class V2Prompt {
   abort(id: string, operation?: ActionOperation): Promise<void> {
     if (this.interruptSession) return this.interruptSession(id, operation);
     return interrupt(this.client(), id, operation);
+  }
+  resumeQueue(
+    id: string,
+    operation?: ActionOperation,
+  ): Promise<SessionQueueResumeResult> {
+    return resumeSessionQueue(
+      { client: this.client, reader: this.reader },
+      id,
+      operation,
+    );
   }
   withdraw(
     id: string,
