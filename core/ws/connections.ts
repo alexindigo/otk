@@ -61,14 +61,18 @@ import type { CollapsedPartCache } from "../features/message-bodies.ts";
 import { ConnectionOutbox } from "./outbox.ts";
 import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 import {
+  armedDeliveryLimits,
+  canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
+  collapseBridgedContentEvents,
   collapseLiveContentEvent,
   contentEventMessageID,
   invalidateStaleCollapsedParts,
   isPromptAdmissionMethod,
   isPromptContinuationMethod,
   PromptResponseRegistry,
+  resolveDeliveryTier,
   selectGapBridgeEvents,
   SessionContentJournal,
   shouldHoldArmedSubscription,
@@ -229,9 +233,10 @@ export class Connections {
     readonly collapsedParts?: CollapsedPartCache,
     readonly hasPendingPrompt?: (sessionID: string) => boolean,
   ) {
+    const deliveryLimits = armedDeliveryLimits(messages);
     this.#journal = new SessionContentJournal({
-      maxOps: messages.replayops,
-      maxBytes: messages.replaybytes,
+      maxOps: deliveryLimits.journalMaxOps,
+      maxBytes: deliveryLimits.journalMaxBytes,
     });
     this.promptResponses = new PromptResponseRegistry({
       hasPendingPrompt,
@@ -714,28 +719,40 @@ export class Connections {
     sessionID: string,
     cursor: ConnectionSessionCursor,
     currentClock: ContentClock,
+    liveEvent: ContentOp,
   ): readonly import("@otk/protocol").ClockedContent[] | undefined {
     if (!cursor.lastFullClock) return undefined;
-    const journalSlice = this.#journal.sliceContiguous(
+    let bridged = this.#journal.sliceContiguous(
       sessionID,
       cursor.lastFullClock,
       currentClock,
     );
-    if (journalSlice !== undefined) return journalSlice;
-    if (!cursor.version) return undefined;
-    const delta = this.#bound.get(sessionID)?.resumeTranscript?.(sessionID, {
-      clock: cursor.lastFullClock,
-      version: cursor.version,
-    });
-    if (!delta) return undefined;
-    const labeled = this.helperStartLabels && delta.events.length
-      ? this.helperStartLabels.events(this.#labelScope(sessionID), delta.events)
-      : delta.events;
-    return selectGapBridgeEvents({
-      lastFullClock: cursor.lastFullClock,
-      currentClock,
-      candidates: labeled,
-    });
+    if (bridged === undefined) {
+      if (!cursor.version) return undefined;
+      const delta = this.#bound.get(sessionID)?.resumeTranscript?.(sessionID, {
+        clock: cursor.lastFullClock,
+        version: cursor.version,
+      });
+      if (!delta) return undefined;
+      const labeled = this.helperStartLabels && delta.events.length
+        ? this.helperStartLabels.events(
+          this.#labelScope(sessionID),
+          delta.events,
+        )
+        : delta.events;
+      bridged = selectGapBridgeEvents({
+        lastFullClock: cursor.lastFullClock,
+        currentClock,
+        candidates: labeled,
+      });
+    }
+    if (bridged === undefined) return undefined;
+    return collapseBridgedContentEvents(
+      sessionID,
+      bridged,
+      liveEvent,
+      this.collapsedParts,
+    );
   }
   notePromptActivity(
     method: string,
@@ -768,6 +785,13 @@ export class Connections {
         event,
       ) ?? event;
     invalidateStaleCollapsedParts(sessionID, event, this.collapsedParts);
+    let collapsedEvent: ContentOp | undefined;
+    const resolveCollapsed = (): ContentOp =>
+      collapsedEvent ??= collapseLiveContentEvent(
+        sessionID,
+        resolveLabeled(),
+        this.collapsedParts,
+      );
     let fullFrame: Extract<ServerFrame, { t: "content" }> | undefined;
     let serializedFull: string | undefined;
     let collapsedFrame: Extract<ServerFrame, { t: "content" }> | undefined;
@@ -803,11 +827,7 @@ export class Connections {
         collapsedFrame = {
           t: "content",
           sessionID,
-          event: collapseLiveContentEvent(
-            sessionID,
-            resolveLabeled(),
-            this.collapsedParts,
-          ),
+          event: resolveCollapsed(),
           ...(clock ? { clock } : {}),
         };
       }
@@ -830,7 +850,8 @@ export class Connections {
       }
       c.outbox.coalesced(headKey, ensureHead(c));
     };
-    let delivered = 0;
+    let fullDelivered = 0;
+    let headDelivered = 0;
     for (const c of this.#connections) {
       if (
         !c.welcomed || !c.open() ||
@@ -855,7 +876,12 @@ export class Connections {
             ? c.sessionCursors.get(sessionID)
             : undefined;
           if (prev?.omitted && selected && clock) {
-            const bridge = this.#bridgeConnectionGap(sessionID, prev, clock);
+            const bridge = this.#bridgeConnectionGap(
+              sessionID,
+              prev,
+              clock,
+              resolveLabeled(),
+            );
             if (bridge !== undefined) {
               for (const missed of bridge) {
                 const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
@@ -900,15 +926,21 @@ export class Connections {
               });
             }
           }
+          fullDelivered++;
         } else {
           const cursor = c.sessionCursors.get(sessionID);
           if (cursor?.omitted) {
             const bridge = clock
-              ? this.#bridgeConnectionGap(sessionID, cursor, clock)
+              ? this.#bridgeConnectionGap(
+                sessionID,
+                cursor,
+                clock,
+                resolveLabeled(),
+              )
               : undefined;
             if (bridge === undefined) {
               markHead(c);
-              delivered++;
+              headDelivered++;
               continue;
             }
             const batch: string[] = [];
@@ -916,7 +948,7 @@ export class Connections {
               const bridgeFrame: Extract<ServerFrame, { t: "content" }> = {
                 t: "content",
                 sessionID,
-                event: collapseLiveContentEvent(sessionID, missed.event),
+                event: missed.event,
                 clock: missed.clock,
               };
               this.#beforeFrame(c, bridgeFrame);
@@ -925,7 +957,7 @@ export class Connections {
             batch.push(ensureCollapsed(c));
             if (!c.outbox.orderedBatch(orderedKey, batch)) {
               markHead(c);
-              delivered++;
+              headDelivered++;
               continue;
             }
             c.outbox.cancelCoalesced(headKey);
@@ -934,11 +966,15 @@ export class Connections {
               version: cursor.version,
               omitted: false,
             });
+            fullDelivered++;
           } else {
             const serialized = ensureCollapsed(c);
-            if (!c.outbox.ordered(orderedKey, serialized)) {
+            const compactKey = clock
+              ? undefined
+              : canCompactUnclockedOrdered(event);
+            if (!c.outbox.ordered(orderedKey, serialized, compactKey)) {
               markHead(c);
-              delivered++;
+              headDelivered++;
               continue;
             }
             if (clock) {
@@ -948,16 +984,16 @@ export class Connections {
                 omitted: false,
               });
             }
+            fullDelivered++;
           }
         }
-        delivered++;
       } else {
         markHead(c);
-        delivered++;
+        headDelivered++;
       }
     }
     if (clock && !attention) {
-      this.#journal.record(sessionID, clock, resolveLabeled());
+      this.#journal.record(sessionID, clock, resolveCollapsed());
     }
     this.promptResponses.observeContent(
       sessionID,
@@ -965,12 +1001,17 @@ export class Connections {
       this.index.getMetadata(sessionID)?.status,
       clock,
     );
+    const totalDelivered = fullDelivered + headDelivered;
+    const deliveredTier = resolveDeliveryTier(fullDelivered, headDelivered);
     this.contentDelivery.record({
       sessionID,
       operation: event.op,
       clock,
       state: "sent",
-      recipients: delivered,
+      recipients: totalDelivered,
+      ...(deliveredTier ? { tier: deliveredTier } : {}),
+      fullRecipients: fullDelivered,
+      headRecipients: headDelivered,
       ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
     });
   }
@@ -1087,6 +1128,7 @@ export class Connections {
         return () => clearTimeout(timer);
       },
     });
+    const deliveryLimits = armedDeliveryLimits(this.messages);
     const c: Connection = {
       open,
       inbox,
@@ -1095,8 +1137,8 @@ export class Connections {
         open,
         bufferedAmount: () => ws.bufferedAmount,
         bufferedBulkLimit: INBOX_PACKET_BYTES,
-        maxOrderedOps: this.messages.replayops,
-        maxOrderedBytes: this.messages.replaybytes,
+        maxOrderedOps: deliveryLimits.maxOrderedOps,
+        maxOrderedBytes: deliveryLimits.maxOrderedBytes,
         send: (packet) =>
           ws.send(encodeWirePacket(packet, c.compressGzip === true)),
         nextBulk: () => inbox.pull(),

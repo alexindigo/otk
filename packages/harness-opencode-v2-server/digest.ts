@@ -1752,6 +1752,13 @@ interface Scan {
   target_offset: number;
 }
 /** Selected by the application's one worker: no serving-isolate SQLite owner. */
+/** SQL predicate checking whether a digested turn is terminal: followed by
+ * an `idle` row OR any subsequent turn anchor (`user` or `synthetic`
+ * `shell`/`subagent`). */
+export function turnTerminalSQL(): string {
+  return "SELECT 1 FROM opcv2_transcript_header t WHERE t.session_id=? AND t.generation=? AND t.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?) AND (t.type='idle' OR t.type='user' OR (t.type='synthetic' AND json_extract(t.scalar,'$.syntheticSource') IN ('subagent','shell'))) LIMIT 1";
+}
+
 export class OpencodeV2TranscriptDigestSink {
   readonly #images: DigestImages;
   readonly identity = "opencode-v2-server";
@@ -2476,9 +2483,12 @@ export class OpencodeV2TranscriptDigestSink {
     generation = this.#scan(id)?.generation,
   ): boolean {
     if (generation === undefined) return false;
-    return !!this.storage.sql.prepare(
-      "SELECT 1 FROM opcv2_transcript_header t WHERE t.session_id=? AND t.generation=? AND t.type='idle' AND t.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?) AND NOT EXISTS(SELECT 1 FROM opcv2_transcript_header u WHERE u.session_id=t.session_id AND (u.type='user' OR (u.type='synthetic' AND json_extract(u.scalar,'$.syntheticSource') IN ('subagent','shell'))) AND u.seq<t.seq AND u.seq>(SELECT max(seq) FROM opcv2_transcript_header WHERE session_id=? AND turn_id=?)) LIMIT 1",
-    ).get(id, generation, id, turn, id, turn);
+    return !!this.storage.sql.prepare(turnTerminalSQL()).get(
+      id,
+      generation,
+      id,
+      turn,
+    );
   }
   /** One covered-turn projection: value, timing and terminal witness together. */
   #coveredTurn(

@@ -29,6 +29,20 @@ interface OrderedPacket {
   readonly key: string;
   readonly payload: string;
   readonly bytes: number;
+  readonly compactKey?: string;
+}
+
+/** Find an existing queued unclocked packet eligible for in-place latest-wins
+ * compaction under the same `(key, compactKey)`. */
+export function findCompactOrderedIndex(
+  queue: readonly Pick<OrderedPacket, "key" | "compactKey">[],
+  key: string,
+  compactKey: string,
+): number {
+  for (let i = queue.length - 1; i >= 0; i--) {
+    if (queue[i].key === key && queue[i].compactKey === compactKey) return i;
+  }
+  return -1;
 }
 
 /** One physical send owner. Inbox publication retains its immutable source and
@@ -71,14 +85,29 @@ export class ConnectionOutbox {
       this.#orderedBytes + extraBytes <= this.#maxOrderedBytes;
   }
 
-  /** Queue an ordered non-coalescing background packet (e.g. armed response
-   * frames) preserving exact FIFO clock order behind urgent frames. Returns
-   * `false` on bounded queue overflow so the caller can downgrade to head. */
-  ordered(key: string, payload: string): boolean {
+  /** Queue an ordered background packet (e.g. armed response frames) preserving
+   * exact FIFO clock order behind urgent frames. When `compactKey` is supplied
+   * (unclocked frames only), replaces an existing queued packet with the same
+   * `(key, compactKey)` in place. Returns `false` on bounded queue overflow so
+   * the caller can downgrade to head. */
+  ordered(key: string, payload: string, compactKey?: string): boolean {
     if (!this.#ready || !this.ports.open()) return false;
     const bytes = outboxEncoder.encode(payload).byteLength;
+    if (compactKey !== undefined) {
+      const existing = findCompactOrderedIndex(this.#ordered, key, compactKey);
+      if (existing !== -1) {
+        const deltaBytes = bytes - this.#ordered[existing].bytes;
+        if (this.#orderedBytes + deltaBytes > this.#maxOrderedBytes) {
+          return false;
+        }
+        this.#ordered[existing] = { key, payload, bytes, compactKey };
+        this.#orderedBytes += deltaBytes;
+        this.#scheduleCoalesced();
+        return true;
+      }
+    }
     if (!this.canQueueOrdered(1, bytes)) return false;
-    this.#ordered.push({ key, payload, bytes });
+    this.#ordered.push({ key, payload, bytes, compactKey });
     this.#orderedBytes += bytes;
     this.#scheduleCoalesced();
     return true;
