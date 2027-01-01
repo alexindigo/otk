@@ -144,3 +144,125 @@ test("attentionOf confirms native permissions, retypes only matching inputs, and
     await db.close();
   }
 });
+
+Deno.test("ReportedRequestAttention stage, project, and widened reproject handle direct and ancestor rows without intermediate upserts", () => {
+  const index = new IndexStore();
+  const parentID = "tstv1-parent";
+  const childID = "tstv1-child";
+  const baseRow = (id: string, parentID?: string): IndexEntry => ({
+    id,
+    ...(parentID ? { parentID } : {}),
+    title: id,
+    directory: "/work",
+    projectID: "p",
+    timeCreated: 1,
+    timeUpdated: 2,
+    status: "idle",
+    archived: false,
+    activityAuthority: "current",
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+    digest: { state: "digesting", revision: 0, turns: {} },
+  });
+  index.upsert(baseRow(parentID));
+  index.upsert(baseRow(childID, parentID));
+
+  const reported = new RequestAttention.Reported(index);
+  reported.recordAuthority(parentID, "current");
+  reported.recordAuthority(childID, "current");
+
+  // Track writes to verify stage() and project() emit zero index writes.
+  let writes = 0;
+  const stop = index.observe(() => {
+    writes++;
+  });
+  try {
+    const affected = reported.stage(childID, {
+      permissions: ["perm-1"],
+      inputs: ["q-1"],
+      permissionsFresh: true,
+      inputsFresh: true,
+    });
+    assertEquals(writes, 0, "stage() must not emit index writes");
+    assertEquals(affected, new Set([childID, parentID]));
+
+    const projectedChild = reported.project(index.getMetadata(childID)!);
+    const projectedParent = reported.project(index.getMetadata(parentID)!);
+    assertEquals(writes, 0, "project() must compute in memory without writes");
+    assertEquals(projectedChild.attention.permissions, 1);
+    assertEquals(projectedChild.attention.questions, 1);
+    assertEquals(projectedChild.activityAuthority, "current");
+    assertEquals(projectedParent.attention.childPermissions, 1);
+    assertEquals(projectedParent.attention.childQuestions, 1);
+    assertEquals(projectedParent.activityAuthority, "current");
+
+    // Stage unknown freshness on child + streamClosed on both, then project -> unknown directly.
+    reported.streamClosed(parentID);
+    reported.streamClosed(childID);
+    const retired = reported.stage(childID, {
+      permissions: ["perm-1"],
+      inputs: [],
+      permissionsFresh: false,
+      inputsFresh: false,
+    });
+    assertEquals(retired, new Set([childID, parentID]));
+    assertEquals(writes, 0);
+    const staleChildBase = {
+      ...index.getMetadata(childID)!,
+      activityAuthority: "stale" as const,
+    };
+    const staleParentBase = {
+      ...index.getMetadata(parentID)!,
+      activityAuthority: "stale" as const,
+    };
+    assertEquals(reported.project(staleChildBase).activityAuthority, "unknown");
+    assertEquals(
+      reported.project(staleParentBase).activityAuthority,
+      "unknown",
+    );
+
+    // Widened reproject(parent) restores ancestor child counts & unknown authority
+    // even though parent has no direct #requests entry.
+    index.upsertMetadata({
+      ...index.getMetadata(parentID)!,
+      activityAuthority: "current",
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    reported.reproject(parentID);
+    const restoredParent = index.getMetadata(parentID)!;
+    assertEquals(restoredParent.attention.childPermissions, 1);
+    assertEquals(restoredParent.activityAuthority, "unknown");
+
+    // Removing the last request-bearing child deletes the parent's #child entry
+    // while keeping parentID in affected; project(..., { affected: true }) must
+    // still reset stale childPermissions/childQuestions back to 0 in memory,
+    // while leaving unaffected rows untouched.
+    const cleared = reported.stage(childID, undefined);
+    assertEquals(cleared, new Set([childID, parentID]));
+    const staleParentRow = {
+      ...index.getMetadata(parentID)!,
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 1,
+        childQuestions: 2,
+      },
+    };
+    const withoutAffected = reported.project(staleParentRow);
+    assertEquals(withoutAffected, staleParentRow);
+    const withAffected = reported.project(staleParentRow, { affected: true });
+    assertEquals(withAffected.attention.childPermissions, 0);
+    assertEquals(withAffected.attention.childQuestions, 0);
+  } finally {
+    stop();
+  }
+});

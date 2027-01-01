@@ -25,6 +25,7 @@ import { fileImagePartID } from "./image-reads.ts";
 import { outcomeTime } from "./native-outcome-time.ts";
 import { opencodeV1SessionID as ids } from "./ids.ts";
 import { permissionOptions } from "./permissions.ts";
+import { hasFailureEvidence, sessionErrorMessage } from "./errors.ts";
 import type { PermissionRequest } from "./pending-facts.ts";
 import type {
   Info,
@@ -84,6 +85,75 @@ export function mergeSessionMetadataUpdate(
     ...(previous.activityAuthority === undefined
       ? {}
       : { activityAuthority: previous.activityAuthority }),
+  };
+}
+
+export interface V1LiveStatusSnapshot {
+  readonly authority: "current" | "stale";
+  readonly status?: SessionMetadata["status"];
+  readonly retry?: SessionMetadata["retry"];
+}
+
+/** Merge a control-lane V1 session read and live status snapshot with cached
+ * attention, real errorState, and coherent activity.work. */
+export function mergeV1HydratedMetadata(
+  mapped: SessionMetadata,
+  previous: SessionMetadata | undefined,
+  live: V1LiveStatusSnapshot,
+  errorState?: SessionMetadata["attention"]["errorState"],
+): SessionMetadata {
+  const base = mergeSessionMetadataUpdate(mapped, previous);
+  const resolvedErrorState = hasFailureEvidence(errorState)
+    ? errorState
+    : hasFailureEvidence(previous?.attention.errorState)
+    ? previous!.attention.errorState
+    : undefined;
+  const error = resolvedErrorState
+    ? sessionErrorMessage(resolvedErrorState)
+    : base.attention.error;
+  const attention = {
+    ...base.attention,
+    ...(resolvedErrorState === undefined
+      ? {}
+      : { errorState: resolvedErrorState }),
+  };
+  if (resolvedErrorState === undefined) delete attention.errorState;
+  if (error) attention.error = error;
+  else delete attention.error;
+  const status = live.authority === "current"
+    ? (live.status ?? "idle")
+    : (previous?.status ?? "idle");
+  const retry = live.authority === "current" ? live.retry : previous?.retry;
+  let activity: SessionMetadata["activity"];
+  if (live.authority === "current" && status === "idle") {
+    const { completion, delivered, ...rest } = previous?.activity ?? {};
+    activity = {
+      ...rest,
+      ...(completion !== undefined ? { completion } : {}),
+      ...(delivered !== undefined ? { delivered } : {}),
+      work: { keys: [], fresh: false, items: [] },
+    };
+  } else if (previous?.activity) {
+    const { completion, delivered, work, ...rest } = previous.activity;
+    activity = {
+      ...rest,
+      ...(completion !== undefined ? { completion } : {}),
+      ...(delivered !== undefined ? { delivered } : {}),
+      ...(work
+        ? {
+          work: live.authority === "stale" ? { ...work, fresh: false } : work,
+        }
+        : {}),
+    };
+  }
+  return {
+    ...base,
+    timeUpdated: Math.max(mapped.timeUpdated, previous?.timeUpdated ?? 0),
+    status,
+    retry,
+    activityAuthority: live.authority,
+    ...(activity ? { activity } : {}),
+    attention,
   };
 }
 import { reportedNumber, reportedTokens } from "./usage-values.ts";

@@ -8,6 +8,7 @@ import type {
   MessageFact,
   ReaderReadInput,
   ReportPort,
+  SessionFact,
   SessionID,
 } from "@otk/contract";
 import {
@@ -5279,6 +5280,219 @@ Deno.test("hosted metadata-only hydrations pass { turns: false } at startup and 
       retained: false,
       options: { turns: false },
     });
+  } finally {
+    await f.harness.core.stop();
+  }
+});
+
+Deno.test("core.hydrate routes default background through digest and interactive directly via ingestHydrated plus uncovered request pulls", async () => {
+  const digestCalls: string[][] = [];
+  const getCalls: { id: string; purpose?: string }[] = [];
+  const pulledPermissions: string[] = [];
+  const pulledQuestions: string[] = [];
+  const pulledForms: string[] = [];
+  const parentID = id;
+  const childID = child;
+  const index = new IndexStore();
+  let neverResolveDigest = false;
+
+  const adapterSessions = new Map<string, SessionFact>([
+    [
+      parentID,
+      {
+        id: parentID,
+        workspace: { kind: "directory", path: "/repo" },
+        nativeProject: "proj",
+        title: "Parent",
+        created: 1,
+        updated: 20,
+        activityAuthority: "current",
+        activity: { session: parentID, state: "idle" },
+      },
+    ],
+    [
+      childID,
+      {
+        id: childID,
+        parentID,
+        workspace: { kind: "directory", path: "/repo" },
+        nativeProject: "proj",
+        title: "Child",
+        created: 2,
+        updated: 25,
+        activityAuthority: "current",
+        activity: { session: childID, state: "idle" },
+      },
+    ],
+  ]);
+
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      permissions: {
+        list({ id: target }) {
+          pulledPermissions.push(target);
+          return Promise.resolve({ items: [] });
+        },
+        reply() {
+          return Promise.resolve({});
+        },
+      },
+      questions: {
+        list({ id: target }) {
+          pulledQuestions.push(target);
+          return Promise.resolve({ items: [] });
+        },
+        answer() {
+          return Promise.resolve({});
+        },
+      },
+      forms: {
+        list({ id: target }) {
+          if (target) pulledForms.push(target);
+          return Promise.resolve({ items: [] });
+        },
+        reply() {
+          return Promise.resolve({});
+        },
+        cancel() {
+          return Promise.resolve({});
+        },
+      },
+    },
+    undefined,
+    undefined,
+    {
+      session({ id: target, purpose }) {
+        getCalls.push({ id: target, purpose });
+        const session = adapterSessions.get(target);
+        if (!session) throw new Error(`missing ${target}`);
+        return Promise.resolve({ session });
+      },
+    },
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate(ids) {
+        digestCalls.push([...ids]);
+        return neverResolveDigest ? new Promise(() => {}) : Promise.resolve();
+      },
+    },
+    () => Promise.resolve(),
+  );
+
+  try {
+    await f.harness.core.start({
+      ...f.sink,
+      index,
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+      },
+      indexReset(rows) {
+        index.resetMetadata(rows);
+      },
+      indexRemove(key) {
+        index.remove(key);
+      },
+    });
+    // Declare permissions.list, questions.list, forms.list (non-feed).
+    f.reporter.status({
+      state: "connected",
+      capabilities: [
+        "permissions.list",
+        "questions.list",
+        "forms.list",
+      ],
+    });
+
+    // 1. Default ("background") still routes through options.digest.hydrate.
+    await f.harness.core.hydrate!([parentID]);
+    assertEquals(digestCalls, [[parentID]]);
+    assertEquals(getCalls, []);
+
+    // 2. Seed parent + child in index so parent has an uncovered descendant, then
+    // wedge options.digest.hydrate and run interactive hydrate on parentID.
+    neverResolveDigest = true;
+    index.upsertMetadata({
+      id: parentID,
+      title: "Parent",
+      directory: "/repo",
+      projectID: "proj",
+      timeCreated: 1,
+      timeUpdated: 10,
+      archived: false,
+      status: "idle",
+      activityAuthority: "stale",
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+    index.upsertMetadata({
+      id: childID,
+      parentID,
+      title: "Child",
+      directory: "/repo",
+      projectID: "proj",
+      timeCreated: 2,
+      timeUpdated: 10,
+      archived: false,
+      status: "idle",
+      activityAuthority: "stale",
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 0,
+        childQuestions: 0,
+      },
+    });
+
+    await f.harness.core.hydrate!([parentID], undefined, {
+      priority: "interactive",
+    });
+    assertEquals(
+      digestCalls.length,
+      1,
+      "interactive hydrate must bypass digest worker",
+    );
+    assertEquals(getCalls, [{ id: parentID, purpose: "hydrate" }]);
+    // Pulls cover BOTH parentID AND uncovered descendant childID for all 3 non-feed kinds!
+    assertEquals(pulledPermissions.sort(), [parentID, childID].sort());
+    assertEquals(pulledQuestions.sort(), [parentID, childID].sort());
+    assertEquals(pulledForms.sort(), [parentID, childID].sort());
+    assertEquals(index.getMetadata(parentID)?.activityAuthority, "current");
+
+    // 3. When a kind declares *.feed, interactive hydrate skips pulling that kind.
+    pulledPermissions.length = 0;
+    pulledQuestions.length = 0;
+    pulledForms.length = 0;
+    const feedSession = "tstv1-feed-session" as SessionID;
+    adapterSessions.set(feedSession, {
+      id: feedSession,
+      workspace: { kind: "directory", path: "/repo" },
+      nativeProject: "proj",
+      title: "Feed session",
+      created: 3,
+      updated: 30,
+      activityAuthority: "current",
+      activity: { session: feedSession, state: "idle" },
+    });
+    f.reporter.status({
+      state: "connected",
+      capabilities: ["permissions.list", "questions.list", "forms.list"],
+      requestFeeds: ["permissions.feed", "forms.feed"],
+    });
+    await f.harness.core.hydrate!([feedSession], undefined, {
+      priority: "interactive",
+    });
+    assertEquals(pulledPermissions, []);
+    assertEquals(pulledForms, []);
+    assertEquals(pulledQuestions, [feedSession]);
   } finally {
     await f.harness.core.stop();
   }

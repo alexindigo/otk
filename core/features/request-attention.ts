@@ -4,6 +4,7 @@ import type {
   AttentionKind,
   IndexEntry,
   ServerFrame,
+  SessionMetadata,
   ViewLease,
 } from "@otk/protocol";
 import type { SessionIndexView } from "@otk/harness";
@@ -81,18 +82,13 @@ class ReportedRequestAttention {
 
   /** Restore request evidence after a row write, without recording authority. */
   reproject(id: string): void {
-    if (this.#requests.has(id)) this.#row(id, false);
+    if (this.#requests.has(id) || this.#child.has(id)) this.#row(id, false);
   }
 
-  clear(): void {
-    this.#requests.clear();
-    this.#child.clear();
-    this.#authority.clear();
-  }
-
-  #replace(id: string, facts: DirectRequests | undefined): void {
+  /** Update staged request coverage and ancestor totals without emitting index writes. */
+  stage(id: string, facts: DirectRequests | undefined): Set<string> {
     const index = this.index;
-    if (!index) return;
+    if (!index) return new Set();
     const before = this.#requests.get(id);
     if (before) this.#apply(before.path, before.facts, -1);
     const path = facts && index.getMetadata(id) ? index.ancestors(id) : [];
@@ -102,9 +98,32 @@ class ReportedRequestAttention {
     } else {
       this.#requests.delete(id);
     }
-    for (const affected of new Set([id, ...before?.path ?? [], ...path])) {
-      this.#row(affected);
-    }
+    return new Set([id, ...before?.path ?? [], ...path]);
+  }
+
+  /** Project staged request attention and authority onto an in-memory row
+   * before writing to the index, avoiding intermediate upserts. */
+  project(
+    row: SessionMetadata,
+    options?: { affected?: boolean },
+  ): SessionMetadata {
+    const index = this.index;
+    if (!index || index.snapshotEntry(row.id)?.deleted) return row;
+    if (
+      !this.#requests.has(row.id) && !this.#child.has(row.id) &&
+      !options?.affected
+    ) return row;
+    return this.#computeRow(row.id, row, false);
+  }
+
+  clear(): void {
+    this.#requests.clear();
+    this.#child.clear();
+    this.#authority.clear();
+  }
+
+  #replace(id: string, facts: DirectRequests | undefined): void {
+    for (const affected of this.stage(id, facts)) this.#row(affected);
   }
 
   #apply(path: string[], facts: DirectRequests, delta: number): void {
@@ -122,11 +141,12 @@ class ReportedRequestAttention {
     }
   }
 
-  #row(id: string, recordAuthority = true): void {
-    const index = this.index!;
+  #computeRow(
+    id: string,
+    row: SessionMetadata,
+    recordAuthority: boolean,
+  ): SessionMetadata {
     const child = this.#child.get(id);
-    const row = index.getMetadata(id);
-    if (!row || index.snapshotEntry(id)?.deleted) return;
     const direct = this.#requests.get(id)?.facts;
     const unknown = child?.unknown ||
       direct && (!direct.permissionsFresh || !direct.inputsFresh);
@@ -168,8 +188,17 @@ class ReportedRequestAttention {
       JSON.stringify(attention) !== JSON.stringify(row.attention) ||
       JSON.stringify(activity) !== JSON.stringify(row.activity)
     ) {
-      index.upsertMetadata({ ...row, activityAuthority, activity, attention });
+      return { ...row, activityAuthority, activity, attention };
     }
+    return row;
+  }
+
+  #row(id: string, recordAuthority = true): void {
+    const index = this.index!;
+    const row = index.getMetadata(id);
+    if (!row || index.snapshotEntry(id)?.deleted) return;
+    const next = this.#computeRow(id, row, recordAuthority);
+    if (next !== row) index.upsertMetadata(next);
   }
 }
 

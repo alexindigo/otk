@@ -5,15 +5,24 @@ import {
   assertObjectMatch,
   assertRejects,
 } from "@std/assert";
-import type { SessionID } from "@otk/contract";
+import type {
+  Admission,
+  ReportPort,
+  SessionFact,
+  SessionID,
+  StreamID,
+} from "@otk/contract";
 import { IndexStore } from "../../../core/index/store.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { hostedFixture } from "../../../tests/support/hosted-registration.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
+import { waitFor } from "../../../tests/support/opencode.ts";
 import { testPublication } from "../../../tests/support/transcript-publication.ts";
 import { v2TerminalReader } from "../../../tests/support/v2-terminal-reader.ts";
 import { V2Client, V2MissingSession } from "../client.ts";
+import { metadata, projectV2Metadata, reportedSession } from "../metadata.ts";
 import { registration } from "../registration.ts";
+import { hasFailureEvidence, sessionErrorMessage } from "../session-errors.ts";
 
 const parent = "opcv2-ses_root" as SessionID;
 const child = "opcv2-ses_child" as SessionID;
@@ -485,5 +494,377 @@ Deno.test("V2 session children uses native parent scope and opaque continuations
     );
   } finally {
     await close();
+  }
+});
+
+Deno.test("V2 hasFailureEvidence and projectV2Metadata preserve failures, completion withdrawal, work omission, and stale status", () => {
+  assertEquals(hasFailureEvidence(undefined), false);
+  assertEquals(hasFailureEvidence({ revision: 0, observations: [] }), false);
+  assertEquals(hasFailureEvidence({ revision: 2, observations: [] }), true);
+  assertEquals(
+    hasFailureEvidence({
+      revision: 0,
+      observations: [{ id: "o", source: "event", message: "bad" }],
+    }),
+    true,
+  );
+  assertEquals(
+    hasFailureEvidence({
+      revision: 0,
+      currentRequestID: "r1",
+      observations: [],
+    }),
+    true,
+  );
+
+  const entry = {
+    ...metadata({
+      ...raw("ses_root"),
+      outcome: "failed",
+      time: { created: 1, busy: 2, idle: 5, updated: 50 },
+    }),
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+      error: "Execution failed.",
+    },
+  };
+  const previous = {
+    ...metadata({
+      ...raw("ses_root"),
+      time: { created: 1, busy: 2, idle: 200, updated: 200 },
+    }),
+    status: "retry" as const,
+    retry: { attempt: 3, message: "backoff", next: 500 },
+    activityAuthority: "current" as const,
+  };
+
+  // Cold SessionErrors snapshot: no errorState, no cleared: ["failure"], preserves raw.outcome === "failed" error,
+  // omits completion when includeEmptyCompletion is false, omits work when work is undefined.
+  const cold = projectV2Metadata(entry, previous, {
+    authority: "current",
+    includeEmptyCompletion: false,
+    errors: { revision: 0, observations: [] },
+    errorMessage: sessionErrorMessage({ revision: 0, observations: [] }),
+  });
+  assertEquals(cold.timeUpdated, 200);
+  assertEquals(cold.attention.errorState, undefined);
+  assertEquals(cold.attention.error, "Execution failed.");
+  assertEquals("completion" in (cold.activity ?? {}), false);
+  assertEquals("work" in (cold.activity ?? {}), false);
+  const coldFact = reportedSession(cold);
+  assertEquals(coldFact.cleared, undefined);
+  assertEquals(coldFact.activity?.withdrawn, undefined);
+
+  // includeEmptyCompletion: true with undefined completion emits withdrawn: ["completion"].
+  const withdrawn = projectV2Metadata(entry, previous, {
+    authority: "stale",
+    preserveStaleStatus: true,
+    includeEmptyCompletion: true,
+  });
+  assertEquals(withdrawn.status, "retry");
+  assertEquals(withdrawn.retry, previous.retry);
+  assertEquals(reportedSession(withdrawn).activity?.withdrawn, ["completion"]);
+
+  // Real cleared failure (revision > 0, observations: []) emits cleared: ["failure"] and removes error text.
+  const clearedState = { revision: 4, observations: [] };
+  const cleared = projectV2Metadata(entry, previous, {
+    authority: "current",
+    errors: clearedState,
+    errorMessage: sessionErrorMessage(clearedState),
+  });
+  assertEquals(cleared.attention.error, undefined);
+  assertEquals(reportedSession(cleared).cleared, ["failure"]);
+});
+
+test("V2 sessions.get hydrate uses control lane with zero message.list calls, enforces disconnect completion withdrawal, and handles active/error/race modes", async () => {
+  const root = await tempDir("v2-hydrate-modes-");
+  const lanes: string[] = [];
+  let messageListCalls = 0;
+  let activeResponse: "idle" | "busy" | "fail" = "idle";
+  let holdActive = false;
+  let activeStarted = Promise.withResolvers<void>();
+  let releaseActive = Promise.withResolvers<void>();
+  let holdLocation = false;
+  let locationStarted = Promise.withResolvers<void>();
+  let releaseLocation = Promise.withResolvers<void>();
+  let sessionOutcome: string | undefined = "succeeded";
+  let sessionIDOverride: string | undefined;
+  let pushEvent!: (
+    event: { type: string; data: Record<string, unknown> },
+  ) => void;
+  let closeStream!: () => void;
+
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/session/active") {
+        const failThisCall = holdActive && activeResponse === "fail";
+        if (holdActive) {
+          activeStarted.resolve();
+          await releaseActive.promise;
+        }
+        if (failThisCall || activeResponse === "fail") {
+          return new Response("down", { status: 503 });
+        }
+        return Response.json({
+          data: activeResponse === "busy" ? { ses_root: { started: 20 } } : {},
+        });
+      }
+      if (path === "/api/debug/location") {
+        if (holdLocation) {
+          locationStarted.resolve();
+          await releaseLocation.promise;
+        }
+        return Response.json([{ directory: "/repo" }]);
+      }
+      if (
+        path === "/api/shell" || path === "/api/permission/request" ||
+        path === "/api/form"
+      ) {
+        return Response.json({ location: { directory: "/repo" }, data: [] });
+      }
+      if (path === "/api/project") return Response.json([]);
+      if (path === "/api/session/ses_root") {
+        return Response.json({
+          data: {
+            ...raw("ses_root"),
+            id: sessionIDOverride ?? "ses_root",
+            outcome: sessionOutcome,
+            time: { created: 1, busy: 20, idle: 30, updated: 40 },
+          },
+        });
+      }
+      if (path.endsWith("/message")) {
+        messageListCalls++;
+        return page([]);
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              const enc = new TextEncoder();
+              pushEvent = (event) => {
+                controller.enqueue(
+                  enc.encode(`data: ${JSON.stringify(event)}\n\n`),
+                );
+              };
+              closeStream = () => {
+                try {
+                  controller.close();
+                } catch { /* closed */ }
+              };
+              pushEvent({ type: "server.connected", data: {} });
+              request.signal.addEventListener("abort", () => closeStream(), {
+                once: true,
+              });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+
+  const serviceFile = `${root}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const admission: Admission = {
+    acquire({ lane }) {
+      lanes.push(lane);
+      return Promise.resolve({ release() {} });
+    },
+  };
+  const phases: string[] = [];
+  const reported: SessionFact[] = [];
+  const settings = cfg();
+  const report: ReportPort = {
+    open() {
+      return { stream: "s1" as StreamID };
+    },
+    close() {},
+    status() {},
+    sessions(input) {
+      if (input.upsert) reported.push(...input.upsert);
+    },
+    projects() {},
+    transcript() {},
+    requests() {},
+  };
+  const index = new IndexStore();
+  const host = hostedFixture(
+    registration,
+    { serviceFile, harness: settings.harness, messages: settings.messages },
+    { admission },
+    testPublication(settings.messages),
+    undefined,
+    () => {},
+    fetch,
+    undefined,
+    (phase) => phases.push(phase),
+  );
+  const { signal } = new AbortController();
+  try {
+    await host.core.start({
+      index,
+      retainedSessions: [],
+      connection() {},
+      indexReset(rows) {
+        index.resetMetadata(rows);
+      },
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+      },
+      indexRemove(key) {
+        index.remove(key);
+      },
+      content() {},
+      invalidate() {},
+      bootstrapComplete() {},
+    });
+    await waitFor(
+      () => Promise.resolve(phases.includes("v2-generation-ready")),
+      Boolean,
+    );
+
+    // 1. Live hydrate (#activityCurrent === true): control lane, zero message.list, Mode 1 work.
+    lanes.length = 0;
+    const liveHydrate = (await host.native.sessions.get(
+      { id: parent, purpose: "hydrate" },
+      { signal },
+    )).session;
+    assertEquals(lanes, ["control"]);
+    assertEquals(messageListCalls, 0);
+    assertEquals(liveHydrate.activityAuthority, "current");
+    assertEquals(liveHydrate.activity?.state, "idle");
+    assertEquals(liveHydrate.activity?.work?.fresh, true);
+
+    // Make session busy on live stream so #running has ses_root before disconnect.
+    activeResponse = "busy";
+    pushEvent({
+      type: "session.execution.started",
+      data: { sessionID: "ses_root" },
+    });
+    await waitFor(
+      () => index.getMetadata(parent)?.status === "busy",
+      Boolean,
+    );
+
+    // 2. Disconnect with pending reconnect resync held so #activityCurrent === false.
+    holdLocation = true;
+    locationStarted = Promise.withResolvers<void>();
+    releaseLocation = Promise.withResolvers<void>();
+    closeStream();
+    await waitFor(
+      () => index.getMetadata(parent)?.activityAuthority === "stale",
+      Boolean,
+    );
+    await locationStarted.promise;
+
+    // 2a. Pre-resync Mode 2 idle hydrate: uses api.session.active (idle) alone, NOT stale #running,
+    // and pre-disconnect completion was withdrawn cleanly.
+    activeResponse = "idle";
+    lanes.length = 0;
+    const mode2Idle = (await host.native.sessions.get(
+      { id: parent, purpose: "hydrate" },
+      { signal },
+    )).session;
+    assertEquals(lanes.every((l) => l === "control"), true);
+    assertEquals(messageListCalls, 0);
+    assertEquals(mode2Idle.activityAuthority, "current");
+    assertEquals(mode2Idle.activity?.state, "idle");
+    assertEquals(mode2Idle.activity?.work, {
+      keys: [],
+      fresh: false,
+      shellsComplete: false,
+      items: [],
+    });
+    assertEquals(mode2Idle.activity?.withdrawn, undefined);
+
+    // 2b. Pre-resync Mode 2 busy hydrate: synthesizes activeRun work with activeStartedAt.
+    activeResponse = "busy";
+    const mode2Busy = (await host.native.sessions.get(
+      { id: parent, purpose: "hydrate" },
+      { signal },
+    )).session;
+    assertEquals(messageListCalls, 0);
+    assertEquals(mode2Busy.activityAuthority, "current");
+    assertEquals(mode2Busy.activity?.state, "busy");
+    assertEquals(mode2Busy.activity?.work?.keys, ["execution:20"]);
+    assertEquals(mode2Busy.activity?.work?.items?.[0]?.startedAt, 20);
+    assertEquals(mode2Busy.activity?.work?.fresh, false);
+
+    // 2c. Pre-resync Mode 3 on api.session.active error: preserves previous busy status & work,
+    // emits no withdrawn completion, and does NOT inject idle-only "Execution failed." onto busy row.
+    activeResponse = "fail";
+    sessionOutcome = "failed";
+    const mode3Error = (await host.native.sessions.get(
+      { id: parent, purpose: "hydrate" },
+      { signal },
+    )).session;
+    assertEquals(messageListCalls, 0);
+    assertEquals(mode3Error.activityAuthority, "stale");
+    assertEquals(mode3Error.activity?.state, "busy");
+    assertEquals(mode3Error.error, undefined);
+    assertEquals(mode3Error.activity?.work?.keys, ["execution:20"]);
+    assertEquals(mode3Error.activity?.work?.fresh, false);
+    assertEquals(mode3Error.activity?.withdrawn, undefined);
+
+    // 2d. Race: #activityCurrent flips true DURING await api.session.active -> re-reads live state
+    // (Mode 1, fresh: true) with zero TOCTOU mismatch.
+    sessionOutcome = "succeeded";
+    activeResponse = "fail";
+    holdActive = true;
+    activeStarted = Promise.withResolvers<void>();
+    releaseActive = Promise.withResolvers<void>();
+    const raceHydrate = host.native.sessions.get(
+      { id: parent, purpose: "hydrate" },
+      { signal },
+    );
+    await activeStarted.promise;
+    // Allow resync to finish (using idle active response for resync).
+    holdActive = false;
+    activeResponse = "idle";
+    releaseLocation.resolve();
+    await waitFor(
+      () => phases.filter((p) => p === "v2-generation-ready").length >= 2,
+      Boolean,
+    );
+    const beforeRaceSettle = messageListCalls;
+    // Now release the in-flight hydrate's api.session.active (which fails with 503):
+    // catch branch sees this.#activityCurrent === true and returns current Mode 1!
+    releaseActive.resolve();
+    const settledRace = (await raceHydrate).session;
+    assertEquals(settledRace.activityAuthority, "current");
+    assertEquals(settledRace.activity?.work?.fresh, true);
+    assertEquals(messageListCalls, beforeRaceSettle);
+
+    // 3. Raw ID mismatch rejects cleanly.
+    sessionIDOverride = "ses_wrong";
+    await assertRejects(() =>
+      host.native.sessions.get({ id: parent, purpose: "hydrate" }, { signal })
+    );
+    sessionIDOverride = undefined;
+    void report;
+    void reported;
+  } finally {
+    releaseActive.resolve();
+    releaseLocation.resolve();
+    await host.core.stop();
+    await server.shutdown();
   }
 });

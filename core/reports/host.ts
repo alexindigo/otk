@@ -30,6 +30,7 @@ import {
   type HarnessCore,
   HarnessError,
   type HarnessSink,
+  type HydratePriority,
   isSessionNotFound,
   type TranscriptIngress,
 } from "@otk/harness";
@@ -833,7 +834,7 @@ export function hostContractAdapter(
 
   function pullRequests(
     id: SessionID,
-    kind: "permission" | "question",
+    kind: "permission" | "question" | "form",
     signal = life.signal,
   ): Promise<void> {
     if (signal.aborted) {
@@ -844,7 +845,11 @@ export function hostContractAdapter(
     const key = `${kind}:${id}`;
     const pending = requestPulls.get(key);
     if (pending) return awaitWithSignal(pending, signal);
-    const group = kind === "permission" ? "permissions" : "questions";
+    const group = kind === "permission"
+      ? "permissions"
+      : kind === "question"
+      ? "questions"
+      : "forms";
     const port = adapter.capabilities?.[group];
     const owner = bridge;
     const sharedSignal = life.signal;
@@ -1517,10 +1522,16 @@ export function hostContractAdapter(
       });
       return stopping;
     },
-    async hydrate(ids: readonly string[], signal = life.signal) {
+    async hydrate(
+      ids: readonly string[],
+      signal = life.signal,
+      hydrateOptions?: { priority?: HydratePriority },
+    ) {
       const owned = ids.filter(acceptsSession);
       if (!owned.length) return;
-      if (options.digest?.hydrate) {
+      if (
+        hydrateOptions?.priority !== "interactive" && options.digest?.hydrate
+      ) {
         await options.digest.hydrate(owned, signal, false, { turns: false });
         signal.throwIfAborted();
         return;
@@ -1540,7 +1551,44 @@ export function hostContractAdapter(
           if (start !== generation || session.id !== id) {
             throw new DOMException("Hydration superseded", "AbortError");
           }
-          sink?.indexUpsert(sessionFactToMetadata(session));
+          bridge?.ingestHydrated(session);
+          if (
+            sink?.index && bridge && session.activityAuthority === "current"
+          ) {
+            const pulls: Promise<void>[] = [];
+            for (const kind of ["permission", "question", "form"] as const) {
+              const group = kind === "permission"
+                ? "permissions"
+                : kind === "question"
+                ? "questions"
+                : "forms";
+              if (
+                bridge.capabilities.has(`${group}.feed`) ||
+                !isDeclared(`${group}.list`)
+              ) continue;
+              for (
+                const targetID of bridge.uncoveredRequestSessions(id, kind)
+              ) {
+                pulls.push(
+                  pullRequests(targetID, kind, signal).catch((error) => {
+                    signal.throwIfAborted();
+                    bridgeDeps.diagnostic({
+                      report: "requests-pull",
+                      session: targetID,
+                      error,
+                    });
+                  }),
+                );
+              }
+            }
+            if (pulls.length) {
+              await Promise.all(pulls);
+              signal.throwIfAborted();
+              if (start !== generation) {
+                throw new DOMException("Hydration superseded", "AbortError");
+              }
+            }
+          }
           if (session.parentID && acceptsSession(session.parentID)) {
             pending.add(session.parentID);
           }

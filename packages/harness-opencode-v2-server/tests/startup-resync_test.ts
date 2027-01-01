@@ -1385,3 +1385,186 @@ test("V2 projects.seeds deduplicates per-repo inventory on the wire and shares i
     await server.shutdown();
   }
 });
+
+test("V2 atomic resync reconciles #running/#shells before #activityCurrent and preserves live SSE transitions across startup chunks", async () => {
+  const root = await tempDir("v2-atomic-resync-");
+  let pushEvent!: (
+    event: { type: string; data: Record<string, unknown> },
+  ) => void;
+  const phases: string[] = [];
+  const upserts = new Map<
+    string,
+    { status: string; retry?: unknown; authority?: string }
+  >();
+  // Create 3 sessions so publishrows: 1 yields between chunks!
+  const sessionIDs = ["ses_a", "ses_b", "ses_c"];
+  let injectedDuringChunks = false;
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const url = new URL(request.url);
+      const path = url.pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/session/active") {
+        // ses_a and ses_b active at resync snapshot time; after live SSE events
+        // during startup chunks, ses_b is idle and ses_c is active.
+        return Response.json({
+          data: injectedDuringChunks
+            ? { ses_a: { started: 10 }, ses_c: { started: 25 } }
+            : { ses_a: { started: 10 }, ses_b: { started: 10 } },
+        });
+      }
+      if (path === "/api/debug/location") {
+        return Response.json([{ directory: "/repo" }]);
+      }
+      if (
+        path === "/api/shell" || path === "/api/permission/request" ||
+        path === "/api/form"
+      ) {
+        return Response.json({ location: { directory: "/repo" }, data: [] });
+      }
+      if (path === "/api/project") return Response.json([]);
+      const match = /^\/api\/session\/([^/]+)$/.exec(path);
+      if (match && sessionIDs.includes(match[1])) {
+        const busyTime = match[1] === "ses_c" && injectedDuringChunks ? 25 : 10;
+        const updatedTime = match[1] === "ses_c" && injectedDuringChunks
+          ? 25
+          : 20;
+        return Response.json({
+          data: {
+            id: match[1],
+            title: match[1],
+            projectID: "repo",
+            location: { directory: "/repo" },
+            time: {
+              created: 1,
+              busy: busyTime,
+              idle: 20,
+              updated: updatedTime,
+            },
+            outcome: "succeeded",
+            cost: 0,
+            tokens: {
+              input: 0,
+              output: 0,
+              reasoning: 0,
+              cache: { read: 0, write: 0 },
+            },
+          },
+        });
+      }
+      if (path.endsWith("/message")) {
+        return Response.json({ data: [], cursor: {} });
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              const enc = new TextEncoder();
+              pushEvent = (event) => {
+                controller.enqueue(
+                  enc.encode(`data: ${JSON.stringify(event)}\n\n`),
+                );
+              };
+              pushEvent({ type: "server.connected", data: {} });
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* closed */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  const serviceFile = `${root}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const settings = cfg();
+  const host = hostedFixture(
+    registration,
+    {
+      serviceFile,
+      harness: settings.harness,
+      messages: settings.messages,
+      digest: { ...settings.digest, publishrows: 1 },
+    },
+    {},
+    testPublication(settings.messages),
+    undefined,
+    () => {},
+    fetch,
+    undefined,
+    (phase) => phases.push(phase),
+  );
+  try {
+    await host.core.start(
+      {
+        retainedSessions: [
+          "opcv2-ses_a" as SessionID,
+          "opcv2-ses_b" as SessionID,
+          "opcv2-ses_c" as SessionID,
+        ],
+        connection() {},
+        indexReset() {},
+        indexRemove() {},
+        content() {},
+        invalidate() {},
+        bootstrapComplete() {},
+        indexUpsert(row: {
+          id: string;
+          status: string;
+          retry?: unknown;
+          activityAuthority?: string;
+        }) {
+          upserts.set(row.id, {
+            status: row.status,
+            retry: row.retry,
+            authority: row.activityAuthority,
+          });
+          // As soon as the first startup chunk publishes, emit live SSE transitions
+          // for ses_b (finished) and ses_c (started) BEFORE subsequent chunks run.
+          if (!injectedDuringChunks) {
+            injectedDuringChunks = true;
+            pushEvent({
+              type: "session.execution.succeeded",
+              data: { sessionID: "ses_b" },
+            });
+            pushEvent({
+              type: "session.execution.started",
+              data: { sessionID: "ses_c" },
+            });
+          }
+        },
+      } as unknown as Parameters<typeof host.core.start>[0],
+    );
+    await waitFor(
+      () => Promise.resolve(phases.includes("v2-generation-ready")),
+      Boolean,
+    );
+    await waitFor(
+      () =>
+        upserts.get("opcv2-ses_b")?.status === "idle" &&
+        upserts.get("opcv2-ses_c")?.status === "busy",
+      Boolean,
+    );
+    assertEquals(upserts.get("opcv2-ses_a")?.status, "busy");
+    assertEquals(upserts.get("opcv2-ses_b")?.status, "idle");
+    assertEquals(upserts.get("opcv2-ses_c")?.status, "busy");
+    assertEquals(upserts.get("opcv2-ses_b")?.retry, undefined);
+  } finally {
+    await host.core.stop();
+    await server.shutdown();
+  }
+});

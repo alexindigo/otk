@@ -155,9 +155,37 @@ function waitsForUser(row: IndexMetadata | undefined): boolean {
     (row.attention.permissions > 0 || row.attention.questions > 0);
 }
 
-function activityKnown(row: IndexMetadata | undefined): boolean {
+export function activityKnown(row: IndexMetadata | undefined): boolean {
   return !!row && row.activityAuthority !== "stale" &&
     row.activityAuthority !== "unknown";
+}
+
+/** Whether a scheduling decision requires a live session hydrate because
+ * metadata is absent or the hold depends on non-current activity authority
+ * (including stale waiting-for-user attention counts before refresh). */
+export function decisionNeedsLiveHydrate(
+  decision: Decision,
+  metadata: IndexMetadata | undefined,
+): boolean {
+  if (decision.kind === "none") return false;
+  if (!metadata) return true;
+  if (decision.kind !== "hold") return false;
+  if (decision.reason === "activity-unknown") return true;
+  return !activityKnown(metadata) &&
+    (decision.reason === "selection-change" ||
+      decision.reason === "current-reply" ||
+      decision.reason === "waiting-for-user");
+}
+
+/** Legacy unknown-outcome recovery proves absence only when native is idle
+ * before and after scanning history (`wasIdle && this.#idle(id)`). */
+export function legacyObservationNeedsLiveHydrate(
+  state: LedgerState,
+  supportsExactCheck: boolean,
+  metadata: IndexMetadata | undefined,
+): boolean {
+  return !supportsExactCheck && state.phase === "unknown" &&
+    !activityKnown(metadata);
 }
 
 const sessionWide = new Set<WaitReason>([

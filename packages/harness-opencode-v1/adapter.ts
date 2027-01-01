@@ -81,6 +81,8 @@ import {
   mapSession,
   mapStreamingShell,
   mergeSessionMetadataUpdate,
+  mergeV1HydratedMetadata,
+  type V1LiveStatusSnapshot,
 } from "./map.ts";
 import { MessageClocks } from "./message-clocks.ts";
 import {
@@ -658,6 +660,7 @@ export class OpencodeV1Adapter implements Adapter {
       directory,
       this.#transcript,
       listSessions,
+      (id, signal) => this.#hydrateSession(id, signal),
     );
     this.creation = sessionCreation(this.client);
     const launch: Launch = (...args) => this.#launch(...args);
@@ -1343,68 +1346,155 @@ export class OpencodeV1Adapter implements Adapter {
     for (const parentID of parents) this.#observeDelivery({ parentID });
     return Promise.resolve({ items });
   }
-  #publication(signal: AbortSignal): Publication {
-    const evidence = (entry: IndexEntry): IndexEntry => {
-      if (this.#idle.get(entry.id) === this.#connection && !signal.aborted) {
-        this.#terminals.set(
-          entry.id,
-          latestTerminal(
-            this.#terminals.get(entry.id),
-            this.#terminalCandidates.get(entry.id),
-          ),
-        );
-      }
-      const inputs = [...this.#questions.values()].filter((p) =>
-        p.request.sessionID === entry.id &&
-        this.#questionFresh.get(p.request.id) === this.#connection
-      ).map((p) => p.request.id);
-      const permissions = [...this.#permissions.values()].filter((p) =>
-        p.request.sessionID === entry.id && p.generation === this.#connection
-      ).map((p) => p.request.id);
-      const terminal = this.#terminals.get(entry.id);
-      const execution = this.#liveWork.get(entry.id);
-      return ({
-        ...entry,
-        activity: {
-          ...terminal,
-          completion: !signal.aborted && this.#controller &&
-              !this.#controller.signal.aborted
-            ? this.#completionEvidence(entry.id)
-            : undefined,
-          ...(terminal?.terminal !== undefined &&
-              entry.activity?.terminal === terminal.terminal &&
-              entry.activity.terminalOrigin === "historical"
-            ? { terminalOrigin: "historical" as const }
-            : {}),
-          work: {
-            keys: execution ? [execution.key] : [],
-            fresh: !signal.aborted &&
-              execution?.generation === this.#connection,
-            items: execution
-              ? [{
-                id: execution.key,
-                kind: "execution",
-                label: "Execution",
-                title: entry.title,
-                startedAt: execution.startedAt,
-              }]
-              : [],
-          },
-          inputs: {
-            keys: inputs,
-            fresh: !signal.aborted &&
-              (inputs.length > 0 || this.#questions.known(entry.directory)),
-          },
-          permissions: {
-            keys: permissions,
-            fresh: !signal.aborted &&
-              (permissions.length > 0 ||
-                this.#permissionInventories.get(entry.directory) ===
-                  this.#connection),
-          },
+  #withEvidence(
+    entry: IndexEntry,
+    signal = this.#controller?.signal,
+  ): IndexEntry {
+    const live = !!signal && !signal.aborted && !!this.#controller &&
+      !this.#controller.signal.aborted;
+    if (live && this.#idle.get(entry.id) === this.#connection) {
+      this.#terminals.set(
+        entry.id,
+        latestTerminal(
+          this.#terminals.get(entry.id),
+          this.#terminalCandidates.get(entry.id),
+        ),
+      );
+    }
+    const inputs = [...this.#questions.values()].filter((p) =>
+      p.request.sessionID === entry.id &&
+      this.#questionFresh.get(p.request.id) === this.#connection
+    ).map((p) => p.request.id);
+    const permissions = [...this.#permissions.values()].filter((p) =>
+      p.request.sessionID === entry.id && p.generation === this.#connection
+    ).map((p) => p.request.id);
+    const terminal = this.#terminals.get(entry.id);
+    const execution = this.#liveWork.get(entry.id);
+    return {
+      ...entry,
+      activity: {
+        ...terminal,
+        completion: live ? this.#completionEvidence(entry.id) : undefined,
+        ...(terminal?.terminal !== undefined &&
+            entry.activity?.terminal === terminal.terminal &&
+            entry.activity.terminalOrigin === "historical"
+          ? { terminalOrigin: "historical" as const }
+          : {}),
+        work: {
+          keys: execution ? [execution.key] : [],
+          fresh: live && execution?.generation === this.#connection,
+          items: execution
+            ? [{
+              id: execution.key,
+              kind: "execution",
+              label: "Execution",
+              title: entry.title,
+              startedAt: execution.startedAt,
+            }]
+            : [],
         },
-      });
+        inputs: {
+          keys: inputs,
+          fresh: live &&
+            (inputs.length > 0 || this.#questions.known(entry.directory)),
+        },
+        permissions: {
+          keys: permissions,
+          fresh: live &&
+            (permissions.length > 0 ||
+              this.#permissionInventories.get(entry.directory) ===
+                this.#connection),
+        },
+      },
     };
+  }
+  async #hydrateSession(
+    id: SessionID,
+    signal: AbortSignal,
+  ): Promise<SessionFact> {
+    const nativeID = ids.decode(id);
+    const connection = this.#connection;
+    const raw = await this.client.json<Session>(
+      `/session/${encodeURIComponent(nativeID)}`,
+      {
+        lane: "control",
+        query: { directory: this.#directory(id) },
+        signal,
+      },
+    );
+    signal.throwIfAborted();
+    if (ids.encode(raw.id) !== id) {
+      throw new HarnessError(
+        "session",
+        "Session metadata does not match the requested session.",
+      );
+    }
+    let live: V1LiveStatusSnapshot;
+    try {
+      const statuses = await this.client.json<
+        Record<
+          string,
+          {
+            type: IndexEntry["status"];
+            attempt?: number;
+            message?: string;
+            next?: number;
+          }
+        >
+      >("/session/status", {
+        lane: "control",
+        query: { directory: raw.directory },
+        signal,
+      });
+      signal.throwIfAborted();
+      const status = statuses[nativeID];
+      live = {
+        authority: "current",
+        status: status?.type ?? "idle",
+        ...(status?.type === "retry"
+          ? {
+            retry: {
+              attempt: status.attempt!,
+              message: status.message!,
+              next: status.next!,
+            },
+          }
+          : {}),
+      };
+    } catch (error) {
+      signal.throwIfAborted();
+      this.diagnostic("warn", "hydrate session status", error);
+      live = { authority: "stale" };
+    }
+    const entry = mergeV1HydratedMetadata(
+      mapIndex(raw),
+      this.#cache.row(id),
+      live,
+      this.#errors.snapshot(id),
+    );
+    if (
+      live.authority === "current" &&
+      this.#controller && !this.#controller.signal.aborted &&
+      connection === this.#connection && !this.#retired.has(id)
+    ) {
+      if (entry.status === "idle") {
+        this.#idle.set(id, connection);
+        this.#liveWork.delete(id);
+      } else {
+        this.#idle.delete(id);
+        this.#completionReads.delete(id);
+        this.#confirmedIdle.delete(id);
+        this.#observeExecution(id);
+      }
+      const fact = this.#remember(this.#withEvidence(entry));
+      if (entry.status === "idle") this.#confirmCompletion(id);
+      return fact;
+    }
+    return sessionFact(entry);
+  }
+  #publication(signal: AbortSignal): Publication {
+    const evidence = (entry: IndexEntry): IndexEntry =>
+      this.#withEvidence(entry, signal);
     return connectionPublication(
       {
         session: (entry) => this.#reportSessions([evidence(entry)]),

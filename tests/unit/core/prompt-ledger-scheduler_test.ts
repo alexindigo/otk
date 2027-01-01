@@ -7,13 +7,16 @@ import type {
 } from "@otk/protocol";
 import {
   activityEvidence,
+  activityKnown,
   BLOCKER_RECHECK_DELAYS_MS,
   blockerCleared,
   decideDelivery,
+  decisionNeedsLiveHydrate,
   handedAtOnce,
   heldBlocker,
   inFlightReason,
   inherited,
+  legacyObservationNeedsLiveHydrate,
   nativeIdle,
   nextBlockerRecheckDelay,
   normalizedActivityForEvidence,
@@ -589,4 +592,115 @@ Deno.test("activity evidence ignores attention, titles, timestamps and completio
     false,
   );
   assertEquals(activityEvidence(undefined), "null");
+});
+
+Deno.test("activityKnown, decisionNeedsLiveHydrate, and legacyObservationNeedsLiveHydrate gate live hydration precisely", () => {
+  const currentIdle = metadata("idle", { activityAuthority: "current" });
+  const staleIdle = metadata("idle", { activityAuthority: "stale" });
+  const unknownIdle = metadata("idle", { activityAuthority: "unknown" });
+
+  assertEquals(activityKnown(undefined), false);
+  assertEquals(activityKnown(staleIdle), false);
+  assertEquals(activityKnown(unknownIdle), false);
+  assertEquals(activityKnown(currentIdle), true);
+
+  // None decision never hydrates, even without metadata.
+  assertEquals(decisionNeedsLiveHydrate({ kind: "none" }, undefined), false);
+
+  // Absent metadata hydrates for any hand/hold decision.
+  assertEquals(
+    decisionNeedsLiveHydrate({ kind: "hand", mode: "queue" }, undefined),
+    true,
+  );
+  assertEquals(
+    decisionNeedsLiveHydrate(
+      { kind: "hold", reason: "disconnected" },
+      undefined,
+    ),
+    true,
+  );
+
+  // Indexed hand decision never needs hydration, even when authority is stale/unknown.
+  assertEquals(
+    decisionNeedsLiveHydrate({ kind: "hand", mode: "queue" }, staleIdle),
+    false,
+  );
+  assertEquals(
+    decisionNeedsLiveHydrate({ kind: "hand", mode: "steer" }, unknownIdle),
+    false,
+  );
+
+  // activity-unknown always needs hydration.
+  assertEquals(
+    decisionNeedsLiveHydrate(
+      { kind: "hold", reason: "activity-unknown" },
+      currentIdle,
+    ),
+    true,
+  );
+
+  // selection-change, current-reply, and waiting-for-user hydrate ONLY when !activityKnown.
+  for (
+    const reason of [
+      "selection-change",
+      "current-reply",
+      "waiting-for-user",
+    ] as const
+  ) {
+    assertEquals(
+      decisionNeedsLiveHydrate({ kind: "hold", reason }, staleIdle),
+      true,
+    );
+    assertEquals(
+      decisionNeedsLiveHydrate({ kind: "hold", reason }, unknownIdle),
+      true,
+    );
+    assertEquals(
+      decisionNeedsLiveHydrate({ kind: "hold", reason }, currentIdle),
+      false,
+    );
+  }
+
+  // Non-activity holds do not hydrate when metadata exists.
+  for (
+    const reason of [
+      "disconnected",
+      "session-unavailable",
+      "earlier-prompt",
+      "shell-running",
+      "session-operation",
+      "consent",
+    ] as const
+  ) {
+    assertEquals(
+      decisionNeedsLiveHydrate({ kind: "hold", reason }, staleIdle),
+      false,
+    );
+  }
+
+  // Legacy unknown-outcome observation hydrates ONLY when !supportsExactCheck && phase === "unknown" && !activityKnown.
+  const unknownState: LedgerState = {
+    phase: "unknown",
+    evidence: "no-receipt",
+  };
+  assertEquals(
+    legacyObservationNeedsLiveHydrate(unknownState, false, staleIdle),
+    true,
+  );
+  assertEquals(
+    legacyObservationNeedsLiveHydrate(unknownState, false, undefined),
+    true,
+  );
+  assertEquals(
+    legacyObservationNeedsLiveHydrate(unknownState, false, currentIdle),
+    false,
+  );
+  assertEquals(
+    legacyObservationNeedsLiveHydrate(unknownState, true, staleIdle),
+    false,
+  );
+  assertEquals(
+    legacyObservationNeedsLiveHydrate({ phase: "admitted" }, false, staleIdle),
+    false,
+  );
 });

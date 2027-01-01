@@ -1,20 +1,28 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
 import { markdown } from "@otk/content";
-import type { MessageFact, SessionID } from "@otk/contract";
+import type {
+  MessageFact,
+  SessionFact,
+  SessionID,
+  StreamID,
+} from "@otk/contract";
 import type { HarnessSink, TranscriptIngress } from "@otk/harness";
 import {
   type ContentOp,
   type HelperSummary,
   knownDerived,
+  type SessionMetadata,
 } from "@otk/protocol";
 import {
   createReportBridge,
   harnessStatusFor,
+  mergeSessionMetadata,
   messageFactToMessage,
   pageHelperSummary,
   partFactToPart,
   requestFactToOp,
+  retireDetachedRequests,
   sessionFactToMetadata,
   settledReplyFact,
   shouldRecordUnsubscribedReceipt,
@@ -24,6 +32,7 @@ import {
   staleCheckpointParts,
   toolImageInlineSrc,
 } from "../../../../core/reports/bridge.ts";
+import { IndexStore } from "../../../../core/index/store.ts";
 import { buildMessagePage } from "../../../../core/reports/message-page.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { heldOperation } from "../../../../core/held-transcript-input.ts";
@@ -1004,8 +1013,8 @@ Deno.test("closing a mixed stream suspends only its reported transcript", functi
   bridge.close({ stream });
   assertEquals(calls.slice(beforeClose), [
     ["upsert", session, "stale"],
-    ["session-ended", session, "idle"],
     ["upsert", other, "stale"],
+    ["session-ended", session, "idle"],
   ]);
 });
 
@@ -2894,6 +2903,691 @@ Deno.test("internal helper-hold snapshots with no browser subscriber do not emit
     );
   } finally {
     bridge.close({ stream });
+    publication.stop();
+  }
+});
+
+Deno.test("mergeSessionMetadata enforces hydrate live override, preserveCurrentActivity on stale/unknown, and scalar/report freshness", () => {
+  const base = (
+    overrides: Partial<SessionMetadata> = {},
+  ): SessionMetadata => ({
+    id: session,
+    title: "Session",
+    directory: "/repo",
+    projectID: "proj",
+    timeCreated: 1,
+    timeUpdated: 100,
+    archived: false,
+    status: "busy",
+    retry: { attempt: 1, message: "retry", next: 200 },
+    activityAuthority: "current",
+    activity: {
+      terminal: 50,
+      completion: { pending: ["job-1"], continuation: ["cont-1"] },
+      work: { keys: ["run-1"], fresh: true },
+    },
+    attention: {
+      permissions: 2,
+      questions: 1,
+      childPermissions: 3,
+      childQuestions: 4,
+    },
+    ...overrides,
+  });
+
+  const current = base();
+
+  // 1. Live hydrate (activityAuthority: "current") updates status/retry/activity even when
+  // current has higher timeUpdated, while preserving current.timeUpdated, newer scalar title, and attention counts.
+  const liveIdle = base({
+    title: "Older scalar title",
+    timeUpdated: 50,
+    status: "idle",
+    retry: undefined,
+    activityAuthority: "current",
+    activity: { terminal: 40, work: { keys: [], fresh: false } },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  });
+  const mergedLive = mergeSessionMetadata(current, liveIdle, "hydrate");
+  assertEquals(mergedLive.timeUpdated, 100);
+  assertEquals(mergedLive.title, "Session");
+  assertEquals(mergedLive.status, "idle");
+  assertEquals(mergedLive.retry, undefined);
+  assertEquals(mergedLive.activityAuthority, "current");
+  assertEquals(mergedLive.activity?.work, { keys: [], fresh: false });
+  assertEquals(mergedLive.activity?.terminal, 50);
+  assertEquals(mergedLive.attention, current.attention);
+
+  // 2. Failed hydrate (activityAuthority: "stale" or "unknown") against warm current row
+  // enforces preserveCurrentActivity: never downgrades current to stale or wipes status/retry/work/completion,
+  // while still merging newer scalar fields and newer terminal via latestTerminal.
+  for (const authority of ["stale", "unknown"] as const) {
+    const failed = base({
+      title: "Newer title",
+      timeUpdated: 150,
+      status: "idle",
+      retry: undefined,
+      activityAuthority: authority,
+      activity: { terminal: 120, work: { keys: [], fresh: false } },
+    });
+    const mergedFailed = mergeSessionMetadata(current, failed, "hydrate");
+    assertEquals(mergedFailed.title, "Newer title");
+    assertEquals(mergedFailed.timeUpdated, 150);
+    assertEquals(mergedFailed.activityAuthority, "current");
+    assertEquals(mergedFailed.status, "busy");
+    assertEquals(mergedFailed.retry, current.retry);
+    assertEquals(mergedFailed.activity?.work, current.activity?.work);
+    assertEquals(
+      mergedFailed.activity?.completion,
+      current.activity?.completion,
+    );
+    assertEquals(mergedFailed.activity?.terminal, 120);
+  }
+
+  // 3. "scalar" mode preserves activity when next.activityAuthority === "unknown",
+  // and "report" mode skips older timeUpdated rows.
+  const olderReport = base({ timeUpdated: 50, status: "idle" });
+  assertEquals(mergeSessionMetadata(current, olderReport, "report"), current);
+  const newerScalar = base({
+    title: "Scalar rename",
+    timeUpdated: 200,
+    status: "idle",
+    activityAuthority: "unknown",
+  });
+  const mergedScalar = mergeSessionMetadata(current, newerScalar, "scalar");
+  assertEquals(mergedScalar.title, "Scalar rename");
+  assertEquals(mergedScalar.status, "busy");
+  assertEquals(mergedScalar.activityAuthority, "current");
+});
+
+Deno.test("retireDetachedRequests retires streamless and dead-stream coverage idempotently and accepts Map directly", () => {
+  const activeStream = "stream-active" as StreamID;
+  const deadStream = "stream-dead" as StreamID;
+  const activeStreams = new Map<StreamID, { id: string }>([
+    [activeStream, { id: "live" }],
+  ]);
+  const state = {
+    present: new Map([
+      ["k-active", {} as never],
+      ["k-dead", {} as never],
+    ]),
+    live: new Map([
+      ["k-active", { position: 1, stream: activeStream }],
+      ["k-dead", { position: 2, stream: deadStream }],
+    ]),
+    livePermissions: new Map([
+      ["k-perm", new Set<StreamID>([activeStream, deadStream])],
+    ]),
+    coverage: new Map<
+      "permission" | "question" | "form",
+      { authority: "current" | "unknown"; stream?: StreamID }
+    >([
+      ["permission", { authority: "current" }],
+      ["question", { authority: "current", stream: activeStream }],
+      ["form", { authority: "current", stream: deadStream }],
+    ]),
+  };
+
+  assertEquals(retireDetachedRequests(state, activeStreams), true);
+  assertEquals(state.live.has("k-active"), true);
+  assertEquals(state.live.has("k-dead"), false);
+  assertEquals([...state.livePermissions.get("k-perm")!], [activeStream]);
+  assertEquals(state.coverage.get("permission"), { authority: "unknown" });
+  assertEquals(state.coverage.get("question"), {
+    authority: "current",
+    stream: activeStream,
+  });
+  assertEquals(state.coverage.get("form"), { authority: "unknown" });
+
+  // Second call is idempotent (returns false).
+  assertEquals(retireDetachedRequests(state, activeStreams), false);
+});
+
+Deno.test("ReportBridge.ingestHydrated is atomic, protects live rows against stale withdrawn hydrates, ignores deleted rows, replays request routes on directory discovery, and notifies observeMetadata", () => {
+  const index = new IndexStore();
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const observed: { id: string; authority?: string; prev?: string }[] = [];
+  const publishedContent: { id: string; op: string }[] = [];
+  publication.bind((id, op) => {
+    publishedContent.push({ id, op: op.op });
+  });
+  let packetDepth = 0;
+  let packetCount = 0;
+  const wrappedIndex = new Proxy(index, {
+    get(target, prop, receiver) {
+      if (prop === "publicationPacket") {
+        return (fn: () => void) => {
+          if (packetDepth === 0) packetCount++;
+          packetDepth++;
+          try {
+            return target.publicationPacket(fn);
+          } finally {
+            packetDepth--;
+          }
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  const bridge = createReportBridge({
+    sink: {
+      index: wrappedIndex,
+      invalidate() {},
+      connection() {},
+      indexReset(rows) {
+        index.resetMetadata(rows);
+      },
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+      },
+      indexRemove(key) {
+        index.remove(key);
+      },
+      content() {},
+      bootstrapComplete() {},
+    },
+    declaredMembers: () => ["permissions.list"],
+    observeMetadata(next, prev) {
+      observed.push({
+        id: next.id,
+        authority: next.activityAuthority,
+        prev: prev?.activityAuthority,
+      });
+    },
+    recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    publication,
+    now: () => 10,
+    startGeneration: () => 1,
+    diagnostic() {},
+  });
+
+  try {
+    // 1. Cold stale hydrate records "stale" atomically inside one publicationPacket.
+    packetCount = 0;
+    const coldFact: SessionFact = {
+      id: session,
+      workspace: { kind: "directory", path: "" },
+      nativeProject: "proj",
+      title: "Cold",
+      created: 1,
+      updated: 10,
+      activityAuthority: "stale",
+      activity: { session, state: "idle" },
+    };
+    const cold = bridge.ingestHydrated(coldFact);
+    assertEquals(cold?.activityAuthority, "stale");
+    assertEquals(packetCount, 1);
+    assertEquals(observed.length, 1);
+
+    // Attach a pending permission while directory is empty, then hydrate with a real directory
+    // and verify request route replay fires.
+    const stream = bridge.open({}).stream;
+    bridge.requests({
+      stream,
+      session,
+      complete: {
+        authority: "current",
+        ids: ["perm-replay"],
+        kind: "permission",
+      },
+      upsert: [{
+        kind: "permission",
+        id: "perm-replay",
+        options: [{ id: "once", kind: "once", label: "Allow" }],
+      }],
+    });
+    const beforeReplay = publishedContent.length;
+
+    // 2. Live current hydrate with completion, work, and newly known directory upgrades atomically
+    // inside one publicationPacket (even with request attention reprojection).
+    packetCount = 0;
+    const liveFact: SessionFact = {
+      id: session,
+      workspace: { kind: "directory", path: "/repo" },
+      nativeProject: "proj",
+      title: "Live",
+      created: 1,
+      updated: 20,
+      activityAuthority: "current",
+      activity: {
+        session,
+        state: "busy",
+        work: { keys: ["run-1"], fresh: true },
+        completion: { pending: ["job-1"], continuation: ["cont-1"] },
+      },
+    };
+    const live = bridge.ingestHydrated(liveFact);
+    assertEquals(live?.activityAuthority, "current");
+    assertEquals(live?.status, "busy");
+    assertEquals(live?.activity?.completion?.continuation, ["cont-1"]);
+    assertEquals(packetCount, 1);
+    assert(
+      publishedContent.slice(beforeReplay).some((entry) =>
+        entry.id === session && entry.op === "permission.upsert"
+      ),
+      "ingestHydrated must replay request routes when directory becomes known",
+    );
+
+    // 3. Failed stale hydrate with withdrawn: ["completion"] never downgrades live row or wipes completion/work.
+    const staleWithdrawn: SessionFact = {
+      id: session,
+      workspace: { kind: "directory", path: "/repo" },
+      nativeProject: "proj",
+      title: "Live updated title",
+      created: 1,
+      updated: 30,
+      activityAuthority: "stale",
+      activity: {
+        session,
+        state: "idle",
+        work: { keys: [], fresh: false },
+        withdrawn: ["completion"],
+      },
+    };
+    const protectedRow = bridge.ingestHydrated(staleWithdrawn);
+    assertEquals(protectedRow?.title, "Live updated title");
+    assertEquals(protectedRow?.activityAuthority, "current");
+    assertEquals(protectedRow?.status, "busy");
+    assertEquals(protectedRow?.activity?.work?.keys, ["run-1"]);
+    assertEquals(protectedRow?.activity?.completion?.continuation, ["cont-1"]);
+
+    // 4. Deleted tombstone is ignored by ingestHydrated.
+    bridge.observeDurableRemoval(session);
+    assertEquals(bridge.ingestHydrated(liveFact), undefined);
+    bridge.close({ stream });
+  } finally {
+    publication.stop();
+  }
+});
+
+for (
+  const order of ["close-then-reconnecting", "reconnecting-then-close"] as const
+) {
+  for (const withIndex of [true, false] as const) {
+    Deno.test(`atomic disconnect retirement (${order}, withIndex=${withIndex}) emits at most one upsert directly to final authority, skips unchanged unknown rows, and never refreshes streamless pulled sessions`, async () => {
+      const index = withIndex ? new IndexStore() : undefined;
+      const publication = new TranscriptPublication({
+        replayops: 32,
+        replaybytes: 16384,
+      });
+      const upserts: SessionMetadata[] = [];
+      let packetDepth = 0;
+      let packetCount = 0;
+      const refreshCalls: SessionID[][] = [];
+      const parentID = "tstv1-disc-parent" as SessionID;
+      const childID = "tstv1-disc-child" as SessionID;
+      const pulledID = "tstv1-disc-pulled" as SessionID;
+      const alreadyUnknownID = "tstv1-disc-unknown" as SessionID;
+
+      const wrappedIndex = index
+        ? new Proxy(index, {
+          get(target, prop, receiver) {
+            if (prop === "publicationPacket") {
+              return (fn: () => void) => {
+                if (packetDepth === 0) packetCount++;
+                packetDepth++;
+                try {
+                  return target.publicationPacket(fn);
+                } finally {
+                  packetDepth--;
+                }
+              };
+            }
+            const value = Reflect.get(target, prop, receiver);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        })
+        : undefined;
+
+      const bridge = createReportBridge({
+        sink: {
+          ...(wrappedIndex ? { index: wrappedIndex } : {}),
+          invalidate() {},
+          connection() {},
+          indexReset(rows) {
+            index?.resetMetadata(rows);
+          },
+          indexUpsert(row) {
+            upserts.push(row);
+            index?.upsertMetadata(row);
+          },
+          indexRemove(key) {
+            index?.remove(key);
+          },
+          content() {},
+          bootstrapComplete() {},
+        },
+        refreshRequests(ids) {
+          refreshCalls.push([...ids]);
+        },
+        declaredMembers: () => ["permissions.list", "questions.list"],
+        recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+        publication,
+        now: () => 10,
+        startGeneration: () => 1,
+        diagnostic() {},
+      });
+
+      try {
+        bridge.status({
+          state: "connected",
+          capabilities: ["permissions.list", "questions.list"],
+        });
+        const stream = bridge.open({}).stream;
+        bridge.sessions({
+          stream,
+          upsert: [
+            {
+              id: parentID,
+              workspace: { kind: "directory", path: "/repo" },
+              nativeProject: "proj",
+              title: "Parent",
+              created: 1,
+              updated: 10,
+              activityAuthority: "current",
+              activity: { session: parentID, state: "idle" },
+            },
+            {
+              id: childID,
+              parentID,
+              workspace: { kind: "directory", path: "/repo" },
+              nativeProject: "proj",
+              title: "Child",
+              created: 2,
+              updated: 10,
+              activityAuthority: "current",
+              activity: { session: childID, state: "idle" },
+            },
+            {
+              id: alreadyUnknownID,
+              workspace: { kind: "directory", path: "/repo" },
+              nativeProject: "proj",
+              title: "Already Unknown",
+              created: 4,
+              updated: 10,
+              activityAuthority: "current",
+              activity: { session: alreadyUnknownID, state: "idle" },
+            },
+          ],
+        });
+        // Stream-owned request coverage on child (affects child + parent ancestor).
+        bridge.requests({
+          stream,
+          session: childID,
+          complete: { authority: "current", ids: [], kind: "permission" },
+        });
+        bridge.requests({
+          stream,
+          session: childID,
+          complete: { authority: "current", ids: [], kind: "question" },
+        });
+        bridge.requests({
+          stream,
+          session: parentID,
+          complete: { authority: "current", ids: [], kind: "permission" },
+        });
+        bridge.requests({
+          stream,
+          session: parentID,
+          complete: { authority: "current", ids: [], kind: "question" },
+        });
+        // alreadyUnknownID has NO request coverage yet so its index row is already "unknown".
+        if (index) {
+          assertEquals(
+            index.getMetadata(alreadyUnknownID)?.activityAuthority,
+            "unknown",
+          );
+        }
+
+        // Streamless hydrated session with pulled request coverage (applyPulledRequests).
+        bridge.ingestHydrated({
+          id: pulledID,
+          workspace: { kind: "directory", path: "/repo" },
+          nativeProject: "proj",
+          title: "Pulled",
+          created: 3,
+          updated: 10,
+          activityAuthority: "current",
+          activity: { session: pulledID, state: "idle" },
+        });
+        const permTok = bridge.markRequests({
+          session: pulledID,
+          kind: "permission",
+        }).token;
+        bridge.applyPulledRequests({
+          session: pulledID,
+          token: permTok,
+          items: [],
+        });
+        const qTok = bridge.markRequests({
+          session: pulledID,
+          kind: "question",
+        }).token;
+        bridge.applyPulledRequests({
+          session: pulledID,
+          token: qTok,
+          items: [],
+        });
+        assertEquals(
+          bridge.uncoveredRequestSessions(pulledID, "permission"),
+          [],
+        );
+        if (index) {
+          assertEquals(
+            index.getMetadata(parentID)?.activityAuthority,
+            "current",
+          );
+          assertEquals(
+            index.getMetadata(childID)?.activityAuthority,
+            "current",
+          );
+          assertEquals(
+            index.getMetadata(pulledID)?.activityAuthority,
+            "current",
+          );
+        }
+
+        // Clear counters before disconnect sequence.
+        upserts.length = 0;
+        packetCount = 0;
+
+        if (order === "close-then-reconnecting") {
+          bridge.close({ stream });
+          if (withIndex) {
+            assertEquals(
+              packetCount,
+              1,
+              "close() must emit one publicationPacket",
+            );
+            // alreadyUnknownID was already "unknown" with unchanged attention/activity -> ZERO spurious upserts!
+            assertEquals(
+              upserts.filter((u) => u.id === alreadyUnknownID).length,
+              0,
+              "already-unknown row must not emit a spurious indexUpsert on disconnect",
+            );
+          }
+          const firstPassCount = upserts.length;
+          for (const sid of [parentID, childID, pulledID]) {
+            const perSession = upserts.filter((u) => u.id === sid);
+            assertEquals(
+              perSession.length,
+              1,
+              `expected exactly one upsert for ${sid} on close`,
+            );
+            if (withIndex) {
+              assertEquals(perSession[0].activityAuthority, "unknown");
+            }
+          }
+          bridge.status({ state: "reconnecting" });
+          assertEquals(upserts.length, firstPassCount);
+        } else {
+          bridge.status({ state: "reconnecting" });
+          if (withIndex) {
+            assertEquals(
+              packetCount,
+              1,
+              "reconnecting must emit one publicationPacket",
+            );
+          }
+          bridge.close({ stream });
+          if (withIndex) {
+            assertEquals(
+              upserts.filter((u) => u.id === alreadyUnknownID).length,
+              0,
+            );
+          }
+          for (const sid of [parentID, childID, pulledID]) {
+            const perSession = upserts.filter((u) => u.id === sid);
+            assertEquals(
+              perSession.length,
+              1,
+              `expected exactly one total upsert for ${sid} across reconnecting + close`,
+            );
+            if (withIndex) {
+              assertEquals(perSession[0].activityAuthority, "unknown");
+            }
+          }
+        }
+
+        // Pulled coverage was retired so uncoveredRequestSessions includes pulledID again.
+        if (withIndex) {
+          assertEquals(
+            bridge.uncoveredRequestSessions(pulledID, "permission"),
+            [pulledID],
+          );
+        }
+
+        // Drain microtask queue to inspect scheduled refreshRequests: must NEVER include pulledID!
+        await Promise.resolve();
+        const refreshedIDs = refreshCalls.flat();
+        assertEquals(
+          refreshedIDs.includes(pulledID),
+          false,
+          "streamless pulled sessions must not trigger refreshRequests on close",
+        );
+      } finally {
+        publication.stop();
+      }
+    });
+  }
+}
+
+Deno.test("retireDisconnected resets parent childPermissions/childQuestions to 0 in one atomic upsert when the last child request clears on disconnect", () => {
+  const index = new IndexStore();
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const upserts: SessionMetadata[] = [];
+  const parentID = "tstv1-clear-parent" as SessionID;
+  const childID = "tstv1-clear-child" as SessionID;
+  const bridge = createReportBridge({
+    sink: {
+      index,
+      invalidate() {},
+      connection() {},
+      indexReset(rows) {
+        index.resetMetadata(rows);
+      },
+      indexUpsert(row) {
+        upserts.push(row);
+        index.upsertMetadata(row);
+      },
+      indexRemove(key) {
+        index.remove(key);
+      },
+      content() {},
+      bootstrapComplete() {},
+    },
+    declaredMembers: () => ["permissions.list"],
+    recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    publication,
+    now: () => 10,
+    startGeneration: () => 1,
+    diagnostic() {},
+  });
+
+  try {
+    const stream = bridge.open({}).stream;
+    bridge.sessions({
+      stream,
+      upsert: [
+        {
+          id: parentID,
+          workspace: { kind: "directory", path: "/repo" },
+          nativeProject: "proj",
+          title: "Parent",
+          created: 1,
+          updated: 10,
+          activityAuthority: "current",
+          activity: { session: parentID, state: "idle" },
+        },
+        {
+          id: childID,
+          parentID,
+          workspace: { kind: "directory", path: "/repo" },
+          nativeProject: "proj",
+          title: "Child",
+          created: 2,
+          updated: 10,
+          activityAuthority: "current",
+          activity: { session: childID, state: "idle" },
+        },
+      ],
+    });
+    // Record a stream-owned live permission on child (with undeclared request kinds so
+    // coverage stays current after retirement), then remove the item while keeping a
+    // stale childPermissions/childQuestions count on parent to verify affected projection resets it.
+    bridge.requests({
+      stream,
+      session: childID,
+      upsert: [{
+        kind: "permission",
+        id: "perm-last",
+        options: [{ id: "once", kind: "once", label: "Allow" }],
+      }],
+    });
+    assertEquals(index.getMetadata(parentID)?.attention.childPermissions, 1);
+    bridge.requests({
+      stream,
+      session: childID,
+      remove: ["perm-last"],
+    });
+    // Simulate a live permission mark / coverage transition where parent had stale counts
+    // in the index and child's pending stream retires on close (leaving #child empty).
+    bridge.requests({
+      stream,
+      session: childID,
+      complete: { authority: "current", ids: [], kind: "permission" },
+    });
+    index.upsertMetadata({
+      ...index.getMetadata(parentID)!,
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 1,
+        childQuestions: 1,
+      },
+    });
+    upserts.length = 0;
+
+    bridge.close({ stream });
+    const parentUpserts = upserts.filter((u) => u.id === parentID);
+    assertEquals(parentUpserts.length, 1);
+    assertEquals(parentUpserts[0].attention.childPermissions, 0);
+    assertEquals(parentUpserts[0].attention.childQuestions, 0);
+    assertEquals(index.getMetadata(parentID)?.attention.childPermissions, 0);
+    assertEquals(index.getMetadata(parentID)?.attention.childQuestions, 0);
+  } finally {
     publication.stop();
   }
 });

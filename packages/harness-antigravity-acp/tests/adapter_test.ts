@@ -4,6 +4,7 @@ import type { Process, Storage } from "@otk/contract";
 import { SessionSupervision } from "../../../core/index/supervision.ts";
 import { OperationFailure } from "../../../tests/support/contract-host.ts";
 import { AdapterFailure, decodeStorageRecord } from "../acp.ts";
+import { acpSessionFact } from "../adapter.ts";
 import {
   configCatalog,
   configCatalogEqual,
@@ -1692,6 +1693,74 @@ Deno.test("ACP adapter normalizes stale cached flat combined model IDs on startu
     assertEquals(watched.values.models?.value?.defaultVariant, undefined);
   } finally {
     controller.abort();
+    await f.adapter.core.stop();
+  }
+});
+
+Deno.test("acpSessionFact projects idle, busy, error-ended, and lastTerminal uniformly", () => {
+  const base = {
+    id,
+    workspace: { kind: "directory" as const, path: directory },
+    title: "ACP session",
+    created: 1,
+    updated: 10,
+  };
+  const idle = acpSessionFact({
+    value: base,
+    lastTerminal: { at: 10, runID: "run-1", outcome: "succeeded" },
+  });
+  assertEquals(idle.activityAuthority, "current");
+  assertEquals(idle.activity?.state, "idle");
+  assertEquals(idle.activity?.terminal?.terminal, 10);
+  assertEquals(idle.activity?.terminal?.runID, "run-1");
+
+  const busy = acpSessionFact({
+    value: base,
+    activeRun: { id: "run-2", startedAt: 20 },
+    lastTerminal: { at: 10, runID: "run-1", outcome: "succeeded" },
+    failure: {
+      revision: 1,
+      observations: [{ id: "o1", source: "event", message: "old error" }],
+    },
+  });
+  assertEquals(busy.activityAuthority, "current");
+  assertEquals(busy.activity?.state, "busy");
+  assertEquals(busy.activity?.work?.keys, ["run-2"]);
+  assertEquals(busy.activity?.terminal, undefined);
+
+  const errored = acpSessionFact({
+    value: base,
+    failure: {
+      revision: 2,
+      observations: [{ id: "o2", source: "event", message: "Model error" }],
+    },
+    lastTerminal: { at: 30, runID: "run-3", outcome: "failed" },
+  });
+  assertEquals(errored.activityAuthority, "current");
+  assertEquals(errored.activity?.state, "ended");
+  assertEquals(errored.activity?.outcome, "error");
+  assertEquals(errored.activity?.cause, "Model error");
+  assertEquals(errored.activity?.terminal?.outcome, "failed");
+});
+
+Deno.test("ACP sessions.get hydrate matches live #publish activity and activityAuthority", async () => {
+  const peer = fake();
+  const f = fixture(peer);
+  await f.adapter.core.start(f.sink);
+  try {
+    await f.adapter.core.createSession({ directory });
+    const { signal } = new AbortController();
+    const hydrated = (await f.native.sessions.get(
+      { id, purpose: "hydrate" },
+      { signal },
+    )).session;
+    const published = f.sessionReports.flatMap((r) => r.upsert ?? [])
+      .findLast((row) => row.id === id);
+    assert(published);
+    assertEquals(hydrated.activityAuthority, "current");
+    assertEquals(hydrated.activityAuthority, published.activityAuthority);
+    assertEquals(hydrated.activity, published.activity);
+  } finally {
     await f.adapter.core.stop();
   }
 });
