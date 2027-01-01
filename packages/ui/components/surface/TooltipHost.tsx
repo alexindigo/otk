@@ -2,7 +2,12 @@
 import { createSignal, type Element, onSettled, Show } from "solid-js";
 import { hoverIntent } from "../hover-intent.ts";
 import { TRANSIENT_HELP } from "./help-pointer.ts";
+import {
+  resolveTooltipAnchorBox,
+  type TooltipPoint,
+} from "./help-placement.ts";
 import Popover, {
+  anchorBounds,
   cancelHelpOnOpen,
   canShowHelp,
   type PopoverControl,
@@ -13,9 +18,11 @@ import {
   type TooltipHelp,
 } from "./tooltip-session.ts";
 
-function tooltipAnchor(origin: HTMLElement) {
-  const { x, y, width, height } = origin.getBoundingClientRect();
-  return { origin, x, y, width, height };
+function tooltipAnchor(origin: HTMLElement, point?: TooltipPoint) {
+  return {
+    origin,
+    ...resolveTooltipAnchorBox(anchorBounds(origin), point),
+  };
 }
 
 /** One passive Popover for plain action help and read-only facts. */
@@ -64,13 +71,13 @@ export default function TooltipHost(): Element {
         });
         return () => updates.disconnect();
       },
-      onOpen: (element, content, reason) => {
+      onOpen: (element, content, reason, point) => {
         setHelp(content);
-        surface.open(tooltipAnchor(element), reason);
+        surface.open(tooltipAnchor(element, point), reason);
       },
-      onUpdate: (element, content, reason) => {
+      onUpdate: (element, content, reason, point) => {
         setHelp(content);
-        const anchor = tooltipAnchor(element);
+        const anchor = tooltipAnchor(element, point);
         if (!surface.update(anchor)) surface.open(anchor, reason);
       },
       onClose: () => surface.close(false),

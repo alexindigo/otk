@@ -19,7 +19,9 @@ test("attention.transient-help-releases-the-neighboring-control", {
   const add = page.getByRole("button", { name: "Add project", exact: true });
   const help = page.locator(".otk-popover-tooltip:popover-open");
   await search.hover();
-  await expect(help).toBeVisible();
+  await expect(help).toHaveText(
+    "Search indexed sessions, notes, added documents and logs.",
+  );
   const neighbor = (await add.boundingBox())!;
   const anchor = (await search.boundingBox())!;
   const surface = (await help.boundingBox())!;
@@ -32,18 +34,18 @@ test("attention.transient-help-releases-the-neighboring-control", {
     "help stays at its anchor, not midway down the screen",
   ).toBeLessThan(anchor.height);
   expect(
-    Math.min(neighbor.x + neighbor.width, surface.x + surface.width) <=
-        Math.max(neighbor.x, surface.x) ||
-      Math.min(neighbor.y + neighbor.height, surface.y + surface.height) <=
-        Math.max(neighbor.y, surface.y),
-    "painted help is beside, not on the neighboring control",
+    surface.y + surface.height <= anchor.y + 0.5 ||
+      surface.y >= anchor.y + anchor.height - 0.5,
+    "painted help clears the hovered anchor",
   ).toBe(true);
+  await expect(help).toHaveCSS("pointer-events", "none");
   await page.screenshot({
     path: info.outputPath("help-beside-add-project.png"),
   });
   await page.mouse.move(neighbor.x + neighbor.width / 2, neighbor.y + 2);
-  await expect(help).toBeHidden();
+  await expect(help).toHaveText((await add.getAttribute("aria-description"))!);
   await page.mouse.click(neighbor.x + neighbor.width / 2, neighbor.y + 2);
+  await expect(help).toBeHidden();
   await expect(page.getByRole("dialog", { name: "Add project", exact: true }))
     .toBeVisible();
 });

@@ -374,3 +374,227 @@ test(
     await showHelp(badges.nth(1), page);
   },
 );
+
+test(
+  "visual.tooltip-wide-fold-row-anchors-near-pointer-not-far-edge",
+  {
+    tag: ["@visual", "@isolated", "@messages"],
+  },
+  async ({ isolatedState: state, page }) => {
+    await page.setViewportSize({ width: 1800, height: 1000 });
+    await page.goto(`${state.url}/?scene=fold-timing`);
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+    const fold = page.locator("#steps .otk-turn-path-fold-toggle");
+    const foldBox = (await fold.boundingBox())!;
+    expect(foldBox.width).toBeGreaterThan(400);
+
+    const point = await fold.evaluate((element) => {
+      const rect = element.getBoundingClientRect();
+      const limit = rect.left + rect.width / 3;
+      const y = rect.y + rect.height / 2;
+      for (let x = rect.left + 2; x < limit; x += 2) {
+        if (
+          document.elementFromPoint(x, y)?.closest("[data-otk-tooltip]") ===
+            element
+        ) return { x, y };
+      }
+      throw new Error(
+        "Fold must expose a button-owned hit point on its left third",
+      );
+    });
+    expect(point.x).toBeLessThan(foldBox.x + foldBox.width / 3);
+
+    await page.mouse.move(point.x, point.y);
+    const help = page.getByRole("tooltip");
+    await expect(help).toHaveText("4 steps - 1m 44.1s");
+
+    const metrics = await page.evaluate(() => {
+      const panel = document.querySelector<HTMLElement>("[role=tooltip]")!;
+      const face = panel.querySelector<HTMLElement>(".otk-surface")!;
+      const tip = face.getBoundingClientRect();
+      const style = getComputedStyle(panel);
+      const fromToken = Number.parseFloat(
+        style.getPropertyValue("--popover-gutter").trim(),
+      );
+      const fromMargin = Number.parseFloat(style.marginTop);
+      const gutter = Number.isFinite(fromToken) && fromToken > 0
+        ? fromToken
+        : Number.isFinite(fromMargin) && fromMargin > 0
+        ? fromMargin
+        : 0;
+      return {
+        side: panel.dataset.helpSide ?? "",
+        left: tip.left,
+        right: tip.right,
+        top: tip.top,
+        bottom: tip.bottom,
+        gutter,
+        viewportWidth: document.documentElement.clientWidth,
+        viewportHeight: document.documentElement.clientHeight,
+      };
+    });
+
+    expect(["above", "below"]).toContain(metrics.side);
+    const tipCenterX = (metrics.left + metrics.right) / 2;
+    expect(Math.abs(tipCenterX - point.x)).toBeLessThanOrEqual(24);
+    expect(
+      metrics.bottom <= foldBox.y + 0.5 ||
+        metrics.top >= foldBox.y + foldBox.height - 0.5,
+    ).toBe(true);
+    expect(metrics.left).toBeGreaterThanOrEqual(metrics.gutter - 0.5);
+    expect(metrics.right).toBeLessThanOrEqual(
+      metrics.viewportWidth - metrics.gutter + 0.5,
+    );
+    expect(metrics.top).toBeGreaterThanOrEqual(metrics.gutter - 0.5);
+    expect(metrics.bottom).toBeLessThanOrEqual(
+      metrics.viewportHeight - metrics.gutter + 0.5,
+    );
+  },
+);
+
+test(
+  "visual.tooltip-flips-at-top-edge-clamps-at-side-edges-and-shares-keyboard-owner",
+  {
+    tag: ["@visual", "@isolated", "@messages"],
+  },
+  async ({ isolatedState: state, page }) => {
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(`${state.url}/?scene=fold-timing`);
+    await expect(page.locator("html")).toHaveAttribute("data-ready", "true");
+
+    const description = "Unified tooltip edge clamping check.";
+    await page.evaluate((text) => {
+      const specs = [
+        {
+          id: "tip-top-center",
+          style: "position:fixed;left:600px;top:4px;width:40px;height:28px",
+        },
+        {
+          id: "tip-top-left",
+          style: "position:fixed;left:4px;top:4px;width:40px;height:28px",
+        },
+        {
+          id: "tip-bottom-right",
+          style: "position:fixed;right:4px;bottom:4px;width:40px;height:28px",
+        },
+        {
+          id: "tip-center-wide",
+          style: "position:fixed;left:200px;top:400px;width:700px;height:32px",
+        },
+      ];
+      for (const spec of specs) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.id = spec.id;
+        button.textContent = spec.id;
+        button.dataset.otkTooltip = "action";
+        button.setAttribute("aria-description", text);
+        button.style.cssText = spec.style;
+        document.body.append(button);
+      }
+    }, description);
+
+    const help = page.getByRole("tooltip");
+    const measureTooltip = () =>
+      page.evaluate(() => {
+        const panel = document.querySelector<HTMLElement>("[role=tooltip]")!;
+        const face = panel.querySelector<HTMLElement>(".otk-surface")!;
+        const tip = face.getBoundingClientRect();
+        const style = getComputedStyle(panel);
+        const fromToken = Number.parseFloat(
+          style.getPropertyValue("--popover-gutter").trim(),
+        );
+        const fromMargin = Number.parseFloat(style.marginTop);
+        const gutter = Number.isFinite(fromToken) && fromToken > 0
+          ? fromToken
+          : Number.isFinite(fromMargin) && fromMargin > 0
+          ? fromMargin
+          : 0;
+        return {
+          side: panel.dataset.helpSide ?? "",
+          align: panel.dataset.helpAlign,
+          left: tip.left,
+          right: tip.right,
+          top: tip.top,
+          bottom: tip.bottom,
+          width: tip.width,
+          height: tip.height,
+          gutter,
+        };
+      });
+
+    // 1. Top-center: flips below, centered near pointer, inside gutters, clears button.
+    const topCenter = page.locator("#tip-top-center");
+    const topCenterBox = (await topCenter.boundingBox())!;
+    const topCenterPointerX = topCenterBox.x + topCenterBox.width / 2;
+    await topCenter.hover();
+    await expect(help).toHaveText(description);
+    const mTopCenter = await measureTooltip();
+    expect(mTopCenter.side).toBe("below");
+    expect(
+      Math.abs((mTopCenter.left + mTopCenter.right) / 2 - topCenterPointerX),
+    ).toBeLessThanOrEqual(24);
+    expect(mTopCenter.left).toBeGreaterThanOrEqual(mTopCenter.gutter - 0.5);
+    expect(mTopCenter.right).toBeLessThanOrEqual(
+      1280 - mTopCenter.gutter + 0.5,
+    );
+    expect(mTopCenter.top).toBeGreaterThanOrEqual(
+      topCenterBox.y + topCenterBox.height - 0.5,
+    );
+
+    // 2. Top-left: flips below, clamps to start without squish, clears button.
+    await page.mouse.move(10, 700);
+    await expect(help).toHaveCount(0);
+    const topLeft = page.locator("#tip-top-left");
+    const topLeftBox = (await topLeft.boundingBox())!;
+    await topLeft.hover();
+    await expect(help).toHaveText(description);
+    const mTopLeft = await measureTooltip();
+    expect(mTopLeft.side).toBe("below");
+    expect(mTopLeft.align).toBe("start");
+    expect(mTopLeft.left).toBeGreaterThanOrEqual(mTopLeft.gutter - 0.5);
+    expect(mTopLeft.right).toBeLessThanOrEqual(1280 - mTopLeft.gutter + 0.5);
+    expect(mTopLeft.width).toBeGreaterThanOrEqual(140);
+    expect(mTopLeft.height).toBeLessThanOrEqual(48);
+    expect(mTopLeft.top).toBeGreaterThanOrEqual(
+      topLeftBox.y + topLeftBox.height - 0.5,
+    );
+
+    // 3. Bottom-right: stays above, clamps to end without squish, clears button.
+    await page.mouse.move(10, 700);
+    await expect(help).toHaveCount(0);
+    const bottomRight = page.locator("#tip-bottom-right");
+    const bottomRightBox = (await bottomRight.boundingBox())!;
+    await bottomRight.hover();
+    await expect(help).toHaveText(description);
+    const mBottomRight = await measureTooltip();
+    expect(mBottomRight.side).toBe("above");
+    expect(mBottomRight.align).toBe("end");
+    expect(mBottomRight.right).toBeLessThanOrEqual(
+      1280 - mBottomRight.gutter + 0.5,
+    );
+    expect(mBottomRight.top).toBeGreaterThanOrEqual(mBottomRight.gutter - 0.5);
+    expect(mBottomRight.width).toBeGreaterThanOrEqual(140);
+    expect(mBottomRight.height).toBeLessThanOrEqual(48);
+    expect(mBottomRight.bottom).toBeLessThanOrEqual(bottomRightBox.y + 0.5);
+
+    // 4. Keyboard focus on center-wide: shared placement owner centers above full button.
+    await page.mouse.move(10, 400);
+    await expect(help).toHaveCount(0);
+    const centerWide = page.locator("#tip-center-wide");
+    const centerWideBox = (await centerWide.boundingBox())!;
+    await page.keyboard.press("Tab");
+    await centerWide.focus();
+    await expect(help).toHaveText(description);
+    const mKeyboard = await measureTooltip();
+    expect(mKeyboard.side).toBe("above");
+    const tipCenterX = (mKeyboard.left + mKeyboard.right) / 2;
+    const buttonCenterX = centerWideBox.x + centerWideBox.width / 2;
+    expect(Math.abs(tipCenterX - buttonCenterX)).toBeLessThanOrEqual(2);
+    expect(mKeyboard.bottom).toBeLessThanOrEqual(centerWideBox.y + 0.5);
+    expect(mKeyboard.left).toBeGreaterThanOrEqual(mKeyboard.gutter - 0.5);
+    expect(mKeyboard.right).toBeLessThanOrEqual(1280 - mKeyboard.gutter + 0.5);
+    expect(mKeyboard.top).toBeGreaterThanOrEqual(mKeyboard.gutter - 0.5);
+    expect(mKeyboard.bottom).toBeLessThanOrEqual(800 - mKeyboard.gutter + 0.5);
+  },
+);

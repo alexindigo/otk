@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { HelpFacts } from "../tooltip.ts";
+import type { TooltipPoint } from "./help-placement.ts";
 
 export type TooltipHelp = { text: string } | HelpFacts;
 export const TOOLTIP_HELP_ATTRIBUTES = [
@@ -72,12 +73,11 @@ export function shouldAcceptFocusTooltip(
   return !!target?.matches(":focus-visible");
 }
 
-type Point = { x: number; y: number };
 type Reason = "pointer" | "keyboard";
 
 export function movedBeyondDwellJitter(
-  origin: Point | undefined,
-  next: Point,
+  origin: TooltipPoint | undefined,
+  next: TooltipPoint,
   thresholdPx = 2,
 ): boolean {
   return !origin ||
@@ -92,15 +92,25 @@ export function createTooltipSession(options: {
     cancel(): void;
     leave(event: "pointerleave" | "focusout"): void;
   };
-  hitTest(point: Point): EventTarget | null;
+  hitTest(point: TooltipPoint): EventTarget | null;
   watch(element: HTMLElement, changed: () => void): () => void;
-  onOpen(element: HTMLElement, help: TooltipHelp, reason: Reason): void;
-  onUpdate(element: HTMLElement, help: TooltipHelp, reason: Reason): void;
+  onOpen(
+    element: HTMLElement,
+    help: TooltipHelp,
+    reason: Reason,
+    point?: TooltipPoint,
+  ): void;
+  onUpdate(
+    element: HTMLElement,
+    help: TooltipHelp,
+    reason: Reason,
+    point?: TooltipPoint,
+  ): void;
   onClose(): void;
 }) {
   let pointerTarget: HTMLElement | undefined;
-  let pointerPos: Point | undefined;
-  let dwellOrigin: Point | undefined;
+  let pointerPos: TooltipPoint | undefined;
+  let dwellOrigin: TooltipPoint | undefined;
   let focusTarget: HTMLElement | undefined;
   let activeTarget: HTMLElement | undefined;
   let activeHelp: TooltipHelp | undefined;
@@ -152,6 +162,7 @@ export function createTooltipSession(options: {
     cancelOpen();
     const transfer = target !== activeTarget;
     const changed = !sameTooltipHelp(help, activeHelp);
+    const modeChanged = reason !== openedBy;
     const wasVisible = visible;
     activeTarget = target;
     activeHelp = help;
@@ -161,9 +172,10 @@ export function createTooltipSession(options: {
       stopWatching?.();
       stopWatching = options.watch(target, refresh);
     }
-    if (!wasVisible) options.onOpen(target, help, reason);
-    else if (transfer || changed || force) {
-      options.onUpdate(target, help, reason);
+    const point = reason === "pointer" ? pointerPos : undefined;
+    if (!wasVisible) options.onOpen(target, help, reason, point);
+    else if (transfer || changed || modeChanged || force) {
+      options.onUpdate(target, help, reason, point);
     }
   }
   function refresh() {
@@ -186,7 +198,7 @@ export function createTooltipSession(options: {
   }
   function pointer(
     target: EventTarget | null,
-    point: Point,
+    point: TooltipPoint,
     moving = false,
   ) {
     if (disposed) return;
