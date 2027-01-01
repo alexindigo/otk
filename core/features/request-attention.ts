@@ -103,10 +103,16 @@ class ReportedRequestAttention {
 
   /** Project staged request attention and authority onto an in-memory row
    * before writing to the index, avoiding intermediate upserts. */
-  project(row: SessionMetadata): SessionMetadata {
+  project(
+    row: SessionMetadata,
+    options?: { affected?: boolean },
+  ): SessionMetadata {
     const index = this.index;
     if (!index || index.snapshotEntry(row.id)?.deleted) return row;
-    if (!this.#requests.has(row.id) && !this.#child.has(row.id)) return row;
+    if (
+      !this.#requests.has(row.id) && !this.#child.has(row.id) &&
+      !options?.affected
+    ) return row;
     return this.#computeRow(row.id, row, false);
   }
 

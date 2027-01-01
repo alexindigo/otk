@@ -1486,7 +1486,9 @@ export class OpencodeV1Adapter implements Adapter {
         this.#confirmedIdle.delete(id);
         this.#observeExecution(id);
       }
-      return this.#remember(this.#withEvidence(entry));
+      const fact = this.#remember(this.#withEvidence(entry));
+      if (entry.status === "idle") this.#confirmCompletion(id);
+      return fact;
     }
     return sessionFact(entry);
   }

@@ -241,6 +241,27 @@ Deno.test("ReportedRequestAttention stage, project, and widened reproject handle
     const restoredParent = index.getMetadata(parentID)!;
     assertEquals(restoredParent.attention.childPermissions, 1);
     assertEquals(restoredParent.activityAuthority, "unknown");
+
+    // Removing the last request-bearing child deletes the parent's #child entry
+    // while keeping parentID in affected; project(..., { affected: true }) must
+    // still reset stale childPermissions/childQuestions back to 0 in memory,
+    // while leaving unaffected rows untouched.
+    const cleared = reported.stage(childID, undefined);
+    assertEquals(cleared, new Set([childID, parentID]));
+    const staleParentRow = {
+      ...index.getMetadata(parentID)!,
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 1,
+        childQuestions: 2,
+      },
+    };
+    const withoutAffected = reported.project(staleParentRow);
+    assertEquals(withoutAffected, staleParentRow);
+    const withAffected = reported.project(staleParentRow, { affected: true });
+    assertEquals(withAffected.attention.childPermissions, 0);
+    assertEquals(withAffected.attention.childQuestions, 0);
   } finally {
     stop();
   }

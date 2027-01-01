@@ -1552,7 +1552,9 @@ export function createReportBridge(
               : {}),
           }
           : source;
-        const final = index ? requestRoutes.project(base) : base;
+        const final = index
+          ? requestRoutes.project(base, { affected: affectedIDs.has(id) })
+          : base;
         if (!current || !metadataProjectionEqual(current, final)) {
           sink.indexUpsert(final);
         }

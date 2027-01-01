@@ -413,7 +413,29 @@ test("V1 sessions.get hydrate uses control lane, shares #withEvidence, clears wo
     )!;
     assertEquals(sseUpdated.activityAuthority, "current");
 
-    // 3. Live busy -> idle hydrate clears work cleanly without contradictory work.keys.
+    // 3. Live busy -> idle hydrate clears work cleanly without contradictory work.keys,
+    // and triggers #confirmCompletion when a live terminal candidate arrived while busy.
+    const terminalAt = now + 100;
+    pushEvent({
+      type: "message.updated",
+      properties: {
+        info: {
+          id: "msg_done",
+          sessionID: "ses_h",
+          role: "assistant",
+          agent: "build",
+          providerID: "fake",
+          modelID: "m1",
+          finish: "stop",
+          time: { created: now, completed: terminalAt },
+        },
+      },
+    });
+    await waitFor(
+      () => reports.some((fact) => fact.updated === terminalAt),
+      Boolean,
+    );
+    const beforeConfirmReports = reports.length;
     statusMode = "idle";
     const idleFact = (await adapter.sessions.get({ id, purpose: "hydrate" }, {
       signal,
@@ -422,6 +444,13 @@ test("V1 sessions.get hydrate uses control lane, shares #withEvidence, clears wo
     assertEquals(idleFact.activity?.state, "idle");
     assertEquals(idleFact.activity?.work?.keys, []);
     assertEquals(idleFact.activity?.work?.items, []);
+    await waitFor(
+      () =>
+        reports.slice(beforeConfirmReports).some((fact) =>
+          fact.id === id && fact.activity?.completion?.confirmed === terminalAt
+        ),
+      Boolean,
+    );
 
     // 4. ID mismatch rejects with session error.
     const mismatchReads = sessionReads(

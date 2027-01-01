@@ -3480,3 +3480,114 @@ for (
     });
   }
 }
+
+Deno.test("retireDisconnected resets parent childPermissions/childQuestions to 0 in one atomic upsert when the last child request clears on disconnect", () => {
+  const index = new IndexStore();
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const upserts: SessionMetadata[] = [];
+  const parentID = "tstv1-clear-parent" as SessionID;
+  const childID = "tstv1-clear-child" as SessionID;
+  const bridge = createReportBridge({
+    sink: {
+      index,
+      invalidate() {},
+      connection() {},
+      indexReset(rows) {
+        index.resetMetadata(rows);
+      },
+      indexUpsert(row) {
+        upserts.push(row);
+        index.upsertMetadata(row);
+      },
+      indexRemove(key) {
+        index.remove(key);
+      },
+      content() {},
+      bootstrapComplete() {},
+    },
+    declaredMembers: () => ["permissions.list"],
+    recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    publication,
+    now: () => 10,
+    startGeneration: () => 1,
+    diagnostic() {},
+  });
+
+  try {
+    const stream = bridge.open({}).stream;
+    bridge.sessions({
+      stream,
+      upsert: [
+        {
+          id: parentID,
+          workspace: { kind: "directory", path: "/repo" },
+          nativeProject: "proj",
+          title: "Parent",
+          created: 1,
+          updated: 10,
+          activityAuthority: "current",
+          activity: { session: parentID, state: "idle" },
+        },
+        {
+          id: childID,
+          parentID,
+          workspace: { kind: "directory", path: "/repo" },
+          nativeProject: "proj",
+          title: "Child",
+          created: 2,
+          updated: 10,
+          activityAuthority: "current",
+          activity: { session: childID, state: "idle" },
+        },
+      ],
+    });
+    // Record a stream-owned live permission on child (with undeclared request kinds so
+    // coverage stays current after retirement), then remove the item while keeping a
+    // stale childPermissions/childQuestions count on parent to verify affected projection resets it.
+    bridge.requests({
+      stream,
+      session: childID,
+      upsert: [{
+        kind: "permission",
+        id: "perm-last",
+        options: [{ id: "once", kind: "once", label: "Allow" }],
+      }],
+    });
+    assertEquals(index.getMetadata(parentID)?.attention.childPermissions, 1);
+    bridge.requests({
+      stream,
+      session: childID,
+      remove: ["perm-last"],
+    });
+    // Simulate a live permission mark / coverage transition where parent had stale counts
+    // in the index and child's pending stream retires on close (leaving #child empty).
+    bridge.requests({
+      stream,
+      session: childID,
+      complete: { authority: "current", ids: [], kind: "permission" },
+    });
+    index.upsertMetadata({
+      ...index.getMetadata(parentID)!,
+      attention: {
+        permissions: 0,
+        questions: 0,
+        childPermissions: 1,
+        childQuestions: 1,
+      },
+    });
+    upserts.length = 0;
+
+    bridge.close({ stream });
+    const parentUpserts = upserts.filter((u) => u.id === parentID);
+    assertEquals(parentUpserts.length, 1);
+    assertEquals(parentUpserts[0].attention.childPermissions, 0);
+    assertEquals(parentUpserts[0].attention.childQuestions, 0);
+    assertEquals(index.getMetadata(parentID)?.attention.childPermissions, 0);
+    assertEquals(index.getMetadata(parentID)?.attention.childQuestions, 0);
+  } finally {
+    publication.stop();
+  }
+});
