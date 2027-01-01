@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { SessionID } from "@otk/contract";
-import { assert, assertEquals } from "@std/assert";
+import type { SessionID, Storage } from "@otk/contract";
+import { assert, assertEquals, assertRejects } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { deliverySchema } from "../delivery.ts";
 import { deliveryCoversTerminal } from "../metadata.ts";
@@ -231,7 +231,10 @@ Deno.test("selectNextDeliveryStep drains O(1) witnesses across all parents befor
 
 async function openDeliverySinkFixture(
   sqlSetup: string,
-  options: { admission?: NativeReadAdmission } = {},
+  options: {
+    admission?: NativeReadAdmission;
+    wrapStorage?: (storage: Storage) => Storage;
+  } = {},
 ) {
   const root = await tempDir("v2-delivery-supervision-");
   const nativeFile = root + "/native.db";
@@ -296,6 +299,9 @@ async function openDeliverySinkFixture(
       pid: 42,
     }),
   );
+  const storage = options.wrapStorage
+    ? options.wrapStorage(records.storage)
+    : records.storage;
   const sink = new OpencodeV2DigestSink(
     {
       serviceFile,
@@ -315,7 +321,7 @@ async function openDeliverySinkFixture(
       diagnostic() {},
     },
     {
-      records: records.storage,
+      records: storage,
       ...(options.admission ? { admission: options.admission } : {}),
     },
   );
@@ -628,6 +634,180 @@ test("coalesced plain parent observation still runs tail scan and retires after 
       await f.observations.pending(10, signal),
       [],
       "plain observation key must be retired from plugin_storage after tail scan finishes",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("unmatched witness falls back to full scan to recover an earlier receipt past the saved cursor while keeping witness-first priority", async () => {
+  const f = await openDeliverySinkFixture(`
+    INSERT INTO session_v2 VALUES
+      ('ses_parent','p','/repo',NULL,1,200,200,'succeeded','Parent'),
+      ('ses_child_0','p','/repo','ses_parent',2,120,120,'succeeded','Child 0'),
+      ('ses_child_late','p','/repo','ses_parent',3,150,NULL,NULL,'Child Late'),
+      ('ses_parent_b','p','/repo',NULL,4,200,200,'succeeded','Parent B'),
+      ('ses_child_b','p','/repo','ses_parent_b',5,160,160,'succeeded','Child B');
+    INSERT INTO session_message VALUES
+      ('msg_child0_idle','ses_child_0','idle',1,120,120,'{"outcome":"succeeded"}'),
+      ('msg_a1','ses_parent','assistant',1,100,100,'{}'),
+      ('msg_receipt_early','ses_parent','synthetic',2,180,180,
+        '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child_late"}}'),
+      ('msg_later','ses_parent','assistant',3,190,190,'{}'),
+      ('msg_child_b_idle','ses_child_b','idle',1,160,160,'{"outcome":"succeeded"}'),
+      ('msg_b_receipt','ses_parent_b','synthetic',1,170,170,
+        '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child_b"}}');
+  `);
+  const signal = new AbortController().signal;
+  try {
+    // Initial scan advances opcv2_delivery_scan past seq=2 (cursor=[3, MAX]) while ses_child_late has no idle yet.
+    for (let i = 0; i < 20; i++) {
+      const page = await f.sink.readerInitialScan(10, signal, () => {});
+      if (page.done) break;
+    }
+    assertEquals(
+      f.store.prepare(
+        "SELECT cursor, complete FROM opcv2_delivery_scan WHERE parent_id=?",
+      ).get("opcv2-ses_parent"),
+      { cursor: "[3,9007199254740991]", complete: 1 },
+    );
+
+    // Trigger an unmatched witness for the earlier receipt while child terminal is still missing.
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent" as SessionID,
+      witness: { id: "msg_receipt_early" },
+    }, signal);
+    const step1 = await f.sink.readerDeliveryScan(10, signal, () => {});
+    assertEquals(step1.done, false);
+    assertEquals((await f.observations.pending(10, signal)).length, 1);
+
+    // Now commit ses_child_late's idle (at time 150 <= receipt time 180) without adding any message on ses_parent,
+    // and also queue a fresh witness for ses_parent_b to prove witness-first priority still wins over the full scan.
+    f.native.exec(`
+      INSERT INTO session_message VALUES
+        ('msg_late_idle','ses_child_late','idle',1,150,150,'{"outcome":"succeeded"}');
+      UPDATE session_v2 SET time_idle=150, idle_outcome='succeeded', time_updated=150 WHERE id='ses_child_late';
+    `);
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent_b" as SessionID,
+      witness: { id: "msg_b_receipt" },
+    }, signal);
+
+    // Step 2 must drain parent B's O(1) witness ahead of parent A's fallback full scan.
+    const step2 = await f.sink.readerDeliveryScan(10, signal, () => {});
+    assertEquals(
+      step2.report?.sessions?.find((s) => s.id === "opcv2-ses_child_b")
+        ?.activity?.delivered?.receipt,
+      "msg_b_receipt",
+    );
+
+    // Drain remaining steps: parent A's fallback full scan resets to seq=0 and recovers msg_receipt_early.
+    const emitted: import("@otk/contract").SessionFact[] = [];
+    for (let i = 0; i < 10; i++) {
+      const page = await f.sink.readerDeliveryScan(10, signal, () => {});
+      if (page.report?.sessions) emitted.push(...page.report.sessions);
+      if (page.done) break;
+    }
+    const recovered = emitted.find((s) =>
+      s.id === "opcv2-ses_child_late" &&
+      s.activity?.delivered?.receipt === "msg_receipt_early"
+    );
+    assert(
+      recovered,
+      "unmatched witness fallback must run a full scan from seq 0 to recover earlier receipt",
+    );
+    assertEquals(await f.observations.pending(10, signal), []);
+  } finally {
+    await f.close();
+  }
+});
+
+test("transient retirement failure releases loaded observation keys and resets cursor so next scan retries and retires cleanly", async () => {
+  let failOnce = true;
+  const f = await openDeliverySinkFixture(
+    `
+    INSERT INTO session_v2 VALUES
+      ('ses_parent','p','/repo',NULL,1,300,300,'succeeded','Parent'),
+      ('ses_child_1','p','/repo','ses_parent',2,150,150,'succeeded','Child 1'),
+      ('ses_child_2','p','/repo','ses_parent',3,250,250,'succeeded','Child 2');
+    INSERT INTO session_message VALUES
+      ('msg_idle_1','ses_child_1','idle',1,150,150,'{"outcome":"succeeded"}'),
+      ('msg_idle_2','ses_child_2','idle',1,250,250,'{"outcome":"succeeded"}'),
+      ('msg_r1','ses_parent','synthetic',1,160,160,
+        '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child_1"}}'),
+      ('msg_r2','ses_parent','synthetic',2,260,260,
+        '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child_2"}}');
+  `,
+    {
+      wrapStorage(inner) {
+        return {
+          ...inner,
+          batch(input, call) {
+            if (
+              failOnce &&
+              input.writes.some((write) => write.kind === "delete")
+            ) {
+              failOnce = false;
+              return Promise.reject(new Error("transient retire failure"));
+            }
+            return inner.batch(input, call);
+          },
+        };
+      },
+    },
+  );
+  const signal = new AbortController().signal;
+  try {
+    const parentID = "opcv2-ses_parent" as SessionID;
+    await f.observations.remember(
+      { parentID, witness: { id: "msg_r1" } },
+      signal,
+    );
+    await f.observations.remember(
+      { parentID, witness: { id: "msg_r2" } },
+      signal,
+    );
+
+    // limit=1 advances #observationCursor past key 1; retirement rejects once.
+    await assertRejects(
+      () => f.sink.readerDeliveryScan(1, signal, () => {}),
+      Error,
+      "transient retire failure",
+    );
+    assertEquals(
+      (await f.observations.pending(10, signal)).length,
+      2,
+      "both durable keys must remain in storage after failed retire",
+    );
+
+    // Subsequent scans must re-load key 1 (not stranded in #loadedObservationKeys or skipped by cursor)
+    // and retire both keys cleanly.
+    const emitted: import("@otk/contract").SessionFact[] = [];
+    for (let i = 0; i < 10; i++) {
+      const page = await f.sink.readerDeliveryScan(1, signal, () => {});
+      if (page.report?.sessions) emitted.push(...page.report.sessions);
+      if (page.done) break;
+    }
+    assertEquals(
+      emitted.some((s) =>
+        s.id === "opcv2-ses_child_1" &&
+        s.activity?.delivered?.receipt === "msg_r1"
+      ),
+      true,
+      "retried key 1 must re-run and emit ses_child_1",
+    );
+    assertEquals(
+      emitted.some((s) =>
+        s.id === "opcv2-ses_child_2" &&
+        s.activity?.delivered?.receipt === "msg_r2"
+      ),
+      true,
+      "key 2 must also emit ses_child_2",
+    );
+    assertEquals(
+      await f.observations.pending(10, signal),
+      [],
+      "all durable observation keys must retire cleanly after retry",
     );
   } finally {
     await f.close();

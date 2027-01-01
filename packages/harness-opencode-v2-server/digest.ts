@@ -589,8 +589,14 @@ export class OpencodeV2DigestSink {
     signal: AbortSignal,
   ): Promise<void> {
     if (!keys.length) return;
-    await this.#deliveryObservations.retire(keys, signal);
-    for (const key of keys) this.#loadedObservationKeys.delete(key);
+    try {
+      await this.#deliveryObservations.retire(keys, signal);
+      for (const key of keys) this.#loadedObservationKeys.delete(key);
+    } catch (error) {
+      for (const key of keys) this.#loadedObservationKeys.delete(key);
+      this.#observationCursor = undefined;
+      throw error;
+    }
   }
 
   async #readRegistration(signal: AbortSignal): Promise<string> {
@@ -679,7 +685,7 @@ export class OpencodeV2DigestSink {
       }, limit);
       if (page.after === undefined) work.witnesses.delete(selected.key);
       if (page.unmatched) {
-        work.refresh = true;
+        work.full = true;
         if (selected.entry.observations.length) {
           (work.observations ??= []).push(...selected.entry.observations);
         }
