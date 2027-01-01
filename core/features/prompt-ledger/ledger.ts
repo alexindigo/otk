@@ -35,6 +35,7 @@ import {
   type SubmissionReceipt,
   type ViewLease,
   type WaitReason,
+  type WithdrawReceipt,
 } from "@otk/protocol";
 import {
   type BranchScope,
@@ -82,6 +83,7 @@ import { commandInput } from "../commands.ts";
 import { shellInput } from "../shell.ts";
 import {
   ledgerItem,
+  ledgerNativeCancellable,
   ledgerRecallable,
   ledgerResendable,
   ledgerStatus,
@@ -502,6 +504,80 @@ export function isFencedPendingActive(
   now: number,
 ): boolean {
   return expiresAt !== undefined && now <= expiresAt;
+}
+
+/** Convert a proven native withdrawal receipt into a ledger fact.
+ * Never withdraws a locally-held prompt that has not left OTK. */
+export function nativeWithdrawalFact(
+  state: LedgerState,
+  receipt: WithdrawReceipt,
+  cancelled: LedgerFact = { type: "withdrawn", by: "native-cancel" },
+): LedgerFact | undefined {
+  if (receipt.state === "started") {
+    return { type: "started", evidence: "native-promotion" };
+  }
+  if (receipt.state !== "withdrawn" && receipt.state !== "absent") {
+    return undefined;
+  }
+  if (state.phase !== "accepted" && state.phase !== "unknown") {
+    return undefined;
+  }
+  return cancelled;
+}
+
+/** Convert definite exact native absence into a ledger fact: human prompts
+ * retain their draft for Edit/Recall, while accepted automation retires as
+ * natively cancelled and never becomes a user draft. */
+export function observedAbsenceFact(
+  row: Pick<Row, "state" | "automation">,
+): LedgerFact | undefined {
+  if (row.state.phase === "accepted") {
+    return row.automation
+      ? { type: "withdrawn", by: "native-cancel" }
+      : { type: "absent", reason: nativePromptAbsent };
+  }
+  if (row.state.phase === "unknown") {
+    return { type: "absent", reason: nativePromptAbsent };
+  }
+  return undefined;
+}
+
+/** Decide whether `session.outbox.check` may query native, return a cached
+ * absence verdict, or refuse because the ledger already holds another state. */
+export function checkSubmissionEligibility(
+  state: LedgerState | undefined,
+): "check" | "absent" | "unavailable" {
+  if (!state) return "check";
+  if (
+    state.phase === "settled" && state.reason === nativePromptAbsent ||
+    state.phase === "withdrawn" && state.by === "native-cancel"
+  ) {
+    return "absent";
+  }
+  if (
+    state.phase === "unknown" ||
+    state.phase === "accepted" && state.evidence === "native-inbox"
+  ) {
+    return "check";
+  }
+  return "unavailable";
+}
+
+/** Passive exact observation concludes definite absence only after native
+ * inbox custody was already established. An unknown handoff may still have
+ * an in-flight POST, so only explicit Check send concludes it. */
+export function shouldConcludeObservedAbsence(state: LedgerState): boolean {
+  return state.phase === "accepted" && state.evidence === "native-inbox";
+}
+
+/** Human Stop keeps human drafts for durable Recall; automation retires as
+ * natively cancelled and is never reclassified as a user draft. */
+export function stopCancelledFact(
+  row: Pick<Row, "automation">,
+): LedgerFact {
+  return row.automation
+    ? { type: "withdrawn", by: "native-cancel" }
+    : { type: "stopped", reason: stoppedBeforeStart };
 }
 
 export class PromptLedger implements FrameSource {
@@ -1247,8 +1323,9 @@ export class PromptLedger implements FrameSource {
       execution: readExecution(({ sessionID }) => ({ sessionID })),
       handler: (_, { sessionID }) =>
         this.#store.live(sessionID)
-          .filter(({ state }) =>
-            state.phase === "settled" && state.reason === stoppedBeforeStart
+          .filter(({ automation, state }) =>
+            !automation && state.phase === "settled" &&
+            state.reason === stoppedBeforeStart
           )
           .map(({ messageID }) => messageID),
     });
@@ -1431,7 +1508,13 @@ export class PromptLedger implements FrameSource {
     const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
     this.#store.db.write((tx) => {
       for (const row of this.#store.live(id)) {
-        if (ledgerLocal(row.state)) this.#write(row, stop, tx);
+        if (ledgerLocal(row.state)) {
+          this.#write(
+            row,
+            row.automation ? { type: "withdrawn", by: "expired" } : stop,
+            tx,
+          );
+        }
       }
       this.#after(tx, id);
     });
@@ -1461,15 +1544,20 @@ export class PromptLedger implements FrameSource {
     inFlight?: string,
     sweep = false,
   ): Promise<void> {
-    const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
-    for (const row of this.#store.live(id)) {
+    const delivery = this.#delivery(id);
+    const candidates = this.#store.live(id);
+    if (inFlight && !candidates.some((row) => row.messageID === inFlight)) {
+      const row = this.#store.get(id, inFlight);
+      if (row && row.state.phase === "unknown") candidates.push(row);
+    }
+    for (const row of candidates) {
       if (
-        row.state.phase === "accepted" && this.#recallable(row) ||
+        ledgerNativeCancellable(row.state, delivery) ||
         row.state.phase === "unknown" && (row.messageID === inFlight ||
             sweep && this.#fencedPending.get(id)?.has(row.messageID))
       ) {
         try {
-          await this.#withdrawNative(row, stop, false);
+          await this.#withdrawNative(row, stopCancelledFact(row), false);
         } catch (cause) {
           this.diagnostic(cause);
         }
@@ -1493,6 +1581,20 @@ export class PromptLedger implements FrameSource {
     }
     if (!pending?.size) this.#fencedPending.delete(id);
     if (!this.#stopping.has(id) && this.#sessions.has(id)) this.#pulse(id);
+  }
+
+  /** Reconcile a proven native withdrawal receipt from `session.withdraw`
+   * into the ledger so accepted custody never outlives native removal. */
+  recordNativeWithdrawal(
+    sessionID: string,
+    messageID: string,
+    receipt: WithdrawReceipt,
+  ): void {
+    if (this.#stop.signal.aborted) return;
+    const row = this.#store.get(sessionID, messageID);
+    if (!row) return;
+    const fact = nativeWithdrawalFact(row.state, receipt);
+    if (fact) this.#apply(row, fact);
   }
 
   #unpack(row: Row): OutboxInput {
@@ -1533,13 +1635,8 @@ export class PromptLedger implements FrameSource {
       : await withdraw();
     const latest = this.#store.get(row.sessionID, row.messageID);
     if (!latest) return;
-    if (receipt.state === "withdrawn" || receipt.state === "absent") {
-      // Absent after a definite native admission is the same cancellation:
-      // the input is neither pending nor in history.
-      this.#apply(latest, cancelled);
-    } else if (receipt.state === "started") {
-      this.#apply(latest, { type: "started", evidence: "native-promotion" });
-    }
+    const fact = nativeWithdrawalFact(latest.state, receipt, cancelled);
+    if (fact) this.#apply(latest, fact);
   }
   #idle(id: string): boolean {
     return this.rpc.harnessConnected(this.index.projectInstance(id)) &&
@@ -1637,16 +1734,8 @@ export class PromptLedger implements FrameSource {
     wait: (read: Promise<PromptEvidence>) => Promise<PromptEvidence>,
   ): Promise<PromptEvidence> {
     const row = this.#store.get(id.sessionID, id.messageID);
-    if (
-      row?.state.phase === "settled" && row.state.reason === nativePromptAbsent
-    ) {
-      return { state: "absent" };
-    }
-    // A ledger record (including a tombstone) takes precedence over a
-    // browser checkpoint's direct native observation.
-    if (row ? row.state.phase !== "unknown" : false) {
-      return { state: "unavailable" };
-    }
+    const eligibility = checkSubmissionEligibility(row?.state);
+    if (eligibility !== "check") return { state: eligibility };
     const current = AbortSignal.any([signal, this.#stop.signal]);
     const evidence = await wait(this.#exactEvidence(id, current));
     current.throwIfAborted();
@@ -1663,7 +1752,8 @@ export class PromptLedger implements FrameSource {
    * never count as absence. */
   #observed(row: Row, evidence: PromptEvidence): void {
     if (evidence.state === "absent") {
-      this.#apply(row, { type: "refused", reason: nativePromptAbsent });
+      const fact = observedAbsenceFact(row);
+      if (fact) this.#apply(row, fact);
     } else if (evidence.state === "present") {
       const { receipt } = evidence;
       this.#apply(
@@ -1738,11 +1828,15 @@ export class PromptLedger implements FrameSource {
 
   async #observeExact(row: Row, target: SessionTarget) {
     const signal = this.#stop.signal;
-    const reported = reportedReads(target.harness.core)?.deliveryFor({
-      session: row.sessionID as SessionID,
-      correlation: row.messageID,
-    });
-    if (reportedPromotion(reported, row.messageID)) {
+    const deliveryReported = () =>
+      reportedPromotion(
+        reportedReads(target.harness.core)?.deliveryFor({
+          session: row.sessionID as SessionID,
+          correlation: row.messageID,
+        }),
+        row.messageID,
+      );
+    if (deliveryReported()) {
       signal.throwIfAborted();
       if (this.#sameObservation(row)) {
         this.#apply(row, { type: "started", evidence: "native-promotion" });
@@ -1752,10 +1846,13 @@ export class PromptLedger implements FrameSource {
     const evidence = await this.#exactEvidence(row, signal, target);
     signal.throwIfAborted();
     if (!this.#sameObservation(row)) return;
-    // Absence at one observation is not proof: an in-flight POST can still
-    // land, and an admitted item can be racing promotion. Only an explicit
-    // Check send concludes it.
-    if (evidence.state === "absent") return;
+    if (evidence.state === "absent") {
+      if (deliveryReported()) {
+        this.#apply(row, { type: "started", evidence: "native-promotion" });
+        return;
+      }
+      if (!shouldConcludeObservedAbsence(row.state)) return;
+    }
     this.#observed(row, evidence);
   }
 

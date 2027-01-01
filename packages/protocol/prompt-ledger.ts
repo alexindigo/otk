@@ -66,6 +66,8 @@ export type LedgerFact =
   | { type: "lost"; evidence: UnknownEvidence }
   /** A definite refusal before native admission, with the user-facing reason. */
   | { type: "refused"; reason: string }
+  /** Exact native evidence proved an unstarted prompt is no longer in native. */
+  | { type: "absent"; reason: string }
   | { type: "withdrawn"; by: WithdrawnBy }
   /** An explicit user consent released a consent hold. */
   | { type: "requeue" }
@@ -143,6 +145,10 @@ export function ledgerTransition(
         : state;
     case "refused":
       return local || state.phase === "handed" || state.phase === "unknown"
+        ? { phase: "settled", result: "failed", reason: fact.reason }
+        : state;
+    case "absent":
+      return state.phase === "unknown" || state.phase === "accepted"
         ? { phase: "settled", result: "failed", reason: fact.reason }
         : state;
     case "withdrawn":

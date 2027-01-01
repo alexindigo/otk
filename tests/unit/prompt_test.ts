@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertThrows } from "@std/assert";
-import { promptParts } from "../../core/mod.ts";
+import { promptParts, registerPrompt, RpcRegistry } from "../../core/mod.ts";
 import { mapPromptParts } from "@otk/harness-opencode-v1";
-import { parsePendingMessageIDs } from "../../core/features/prompt.ts";
+import {
+  parsePendingMessageIDs,
+  type StopOutboxHooks,
+} from "../../core/features/prompt.ts";
 import { HarnessError } from "@otk/harness";
+import type { WithdrawReceipt } from "@otk/protocol";
+import { stub } from "./core/rpc_test.ts";
 
 Deno.test("pending prompt identities are optional, validated and deduplicated", () => {
   const id = "msg_12345678901234567890";
@@ -66,4 +71,61 @@ Deno.test("prompt mapping preserves upload bytes and validates sizes and ranges"
     Error,
     "base64",
   );
+});
+
+Deno.test("session.withdraw reports proven receipts to StopOutboxHooks and stays safe without object hooks", async () => {
+  const sessionID = "tstv1-withdraw-hook";
+  const messageID = "msg_12345678901234567890";
+  const receipts: WithdrawReceipt[] = [
+    { state: "withdrawn" },
+    { state: "absent" },
+    { state: "started" },
+    { state: "unconfirmed" },
+  ];
+  for (const receipt of receipts) {
+    const recorded: [string, string, WithdrawReceipt][] = [];
+    const native = stub({
+      prompt: {
+        prompt: () => Promise.resolve({ messageID, state: "queued" }),
+        abort: () => Promise.resolve(),
+        withdraw: () => Promise.resolve(receipt),
+      },
+    });
+    const rpc = new RpcRegistry(native, undefined);
+    const hooks: StopOutboxHooks = {
+      beginStop() {},
+      stopPending: () => Promise.resolve(),
+      sweepPendingAfterAbort: () => Promise.resolve(),
+      finishStop() {},
+      recordNativeWithdrawal(sid, mid, value) {
+        recorded.push([sid, mid, value]);
+      },
+    };
+    registerPrompt(rpc, undefined, hooks);
+    assertEquals(
+      await rpc.dispatch("session.withdraw", { sessionID, messageID }),
+      receipt,
+    );
+    assertEquals(recorded, [[sessionID, messageID, receipt]]);
+  }
+  for (
+    const stopOutbox of [
+      undefined,
+      () => {},
+    ] as const
+  ) {
+    const native = stub({
+      prompt: {
+        prompt: () => Promise.resolve({ messageID, state: "queued" }),
+        abort: () => Promise.resolve(),
+        withdraw: () => Promise.resolve({ state: "withdrawn" }),
+      },
+    });
+    const rpc = new RpcRegistry(native, undefined);
+    registerPrompt(rpc, undefined, stopOutbox);
+    assertEquals(
+      await rpc.dispatch("session.withdraw", { sessionID, messageID }),
+      { state: "withdrawn" },
+    );
+  }
 });

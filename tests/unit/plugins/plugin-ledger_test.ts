@@ -12,12 +12,16 @@ import {
   type MessagePage,
   type OperationContext,
   OperationFailure,
+  type OutboxFrame,
   type PromptBlocked,
   type PromptDeliveryCapability,
+  type PromptEvidence,
   type PromptInput,
   type PromptReceipt,
   requestFingerprint,
+  type ViewLease,
   type WaitReason,
+  type WithdrawReceipt,
 } from "@otk/protocol";
 import {
   OtkDb,
@@ -298,6 +302,7 @@ async function composed(delivery = v2, port?: Port) {
     store,
     lane,
     instances,
+    ownership,
     admit,
     start: () => ledger.start(lane, "local"),
     row: (id: string) => store.get(sessionID, id)!,
@@ -1407,4 +1412,387 @@ test("automation helpers retain exact metadata filtering and settlement state se
     automationReleasesPayload({ phase: "accepted", evidence: "native-inbox" }),
     false,
   );
+});
+
+test("2.461: session.withdraw retires payload-bearing and payload-free accepted automation", async () => {
+  for (const releasePayload of [false, true]) {
+    for (
+      const receipt of [
+        { state: "withdrawn" },
+        { state: "absent" },
+      ] as WithdrawReceipt[]
+    ) {
+      await using app = await composed(v2);
+      const settledSessions: string[] = [];
+      app.ledger.observeSettlement((id) => settledSessions.push(id));
+      app.native.capabilities.prompt!.withdraw = () => Promise.resolve(receipt);
+      registerPrompt(app.rpc, undefined, app.ledger);
+
+      const input = pluginPrompt();
+      assert(app.admit(input).ok);
+      app.store.apply(app.row(input.messageID), {
+        phase: "accepted",
+        evidence: "native-inbox",
+      }, { release: releasePayload });
+      assertEquals(
+        app.row(input.messageID).payloadRef === null,
+        releasePayload,
+      );
+      assert(app.ledger.hasPending(sessionID));
+      assertEquals(app.admit().ok, false);
+
+      assertEquals(
+        await app.rpc.dispatch("session.withdraw", {
+          sessionID,
+          messageID: input.messageID,
+        }),
+        receipt,
+      );
+
+      assertEquals(app.row(input.messageID).state, {
+        phase: "withdrawn",
+        by: "native-cancel",
+      });
+      assertEquals(app.row(input.messageID).payloadRef, null);
+      assertEquals(app.ledger.hasPending(sessionID), false);
+      assert(settledSessions.includes(sessionID));
+      assertEquals(
+        app.policy.effect(
+          "builtin",
+          "example",
+          sessionID,
+          input.automation.occurrenceKey,
+        )?.state,
+        "withdrawn",
+      );
+      assertEquals(
+        app.settled.findLast(({ messageID }) => messageID === input.messageID)
+          ?.state,
+        "withdrawn",
+      );
+      assert(app.admit().ok);
+      assertEquals(app.errors, []);
+    }
+  }
+});
+
+test("2.461: passive exact observation via message.remove and restart retires absent accepted automation", async () => {
+  await using app = await composed(v2);
+  let evidence: PromptEvidence = { state: "unavailable" };
+  let checks = 0;
+  app.native.capabilities.prompt!.checkSubmission = () => {
+    checks++;
+    return Promise.resolve(evidence);
+  };
+  const frames: OutboxFrame[] = [];
+  const settledSessions: string[] = [];
+  const unlistenFrames = app.ledger.open(() =>
+    ({ selected: sessionID }) as unknown as ViewLease
+  ).listen((frame) => frames.push(frame as OutboxFrame));
+  const unlistenSettled = app.ledger.observeSettlement((id) =>
+    settledSessions.push(id)
+  );
+  try {
+    const first = pluginPrompt();
+    assert(app.admit(first).ok);
+    app.start();
+    await until(() => app.row(first.messageID).state.phase === "accepted");
+
+    // Unavailable exact check keeps accepted custody intact.
+    app.ledger.content(sessionID, {
+      op: "message.remove",
+      messageID: first.messageID,
+    });
+    await until(() => checks >= 1);
+    assertEquals(app.row(first.messageID).state, {
+      phase: "accepted",
+      evidence: "native-inbox",
+    });
+
+    // Definite absence via message.remove retires accepted automation cleanly.
+    evidence = { state: "absent" };
+    app.ledger.content(sessionID, {
+      op: "message.remove",
+      messageID: first.messageID,
+    });
+    await until(() => app.row(first.messageID).state.phase === "withdrawn");
+    assertEquals(app.row(first.messageID).state, {
+      phase: "withdrawn",
+      by: "native-cancel",
+    });
+    assertEquals(app.row(first.messageID).payloadRef, null);
+    assertEquals(app.ledger.hasPending(sessionID), false);
+    assert(settledSessions.includes(sessionID));
+    assert(
+      frames.some((frame) =>
+        frame.settled?.some((entry) =>
+          entry.messageID === first.messageID &&
+          entry.state.phase === "withdrawn" &&
+          entry.state.by === "native-cancel"
+        )
+      ),
+    );
+    assertEquals(
+      app.policy.effect(
+        "builtin",
+        "example",
+        sessionID,
+        first.automation.occurrenceKey,
+      )?.state,
+      "withdrawn",
+    );
+    assertEquals(
+      app.settled.findLast(({ messageID }) => messageID === first.messageID)
+        ?.state,
+      "withdrawn",
+    );
+
+    // Fresh automation admits immediately; test restart reconciliation on it.
+    evidence = { state: "unavailable" };
+    const second = pluginPrompt();
+    assert(app.admit(second).ok);
+    await until(() => app.row(second.messageID).state.phase === "accepted");
+
+    app.ledger.close();
+    evidence = { state: "absent" };
+    const restartedRpc = new RpcRegistry(app.native, app.db);
+    restartedRpc.bindSessions(app.instances, app.ownership);
+    const restarted = new PromptLedger(
+      restartedRpc,
+      app.index,
+      (cause) => app.errors.push(cause),
+    );
+    const restartSettled: AutomationSettlement[] = [];
+    const restartDrain: string[] = [];
+    restarted.bindAutomation({
+      snapshot: () => app.facts,
+      onAutomationSettled: (event) => restartSettled.push(event),
+    });
+    restarted.observeSettlement((id) => restartDrain.push(id));
+    try {
+      restarted.start(app.lane, "local");
+      await until(() => app.row(second.messageID).state.phase === "withdrawn");
+      assertEquals(app.row(second.messageID).state, {
+        phase: "withdrawn",
+        by: "native-cancel",
+      });
+      assertEquals(app.row(second.messageID).payloadRef, null);
+      assertEquals(restarted.hasPending(sessionID), false);
+      assert(restartDrain.includes(sessionID));
+      assertEquals(
+        app.policy.effect(
+          "builtin",
+          "example",
+          sessionID,
+          second.automation.occurrenceKey,
+        )?.state,
+        "withdrawn",
+      );
+      assertEquals(
+        restartSettled.findLast(({ messageID }) =>
+          messageID === second.messageID
+        )?.state,
+        "withdrawn",
+      );
+      assertEquals(app.errors, []);
+    } finally {
+      restarted.close();
+    }
+  } finally {
+    unlistenFrames();
+    unlistenSettled();
+  }
+});
+
+test("2.461: explicit session.outbox.check retires accepted automation without exposing Recall", async () => {
+  await using app = await composed(v2);
+  let explicitReads = 0;
+  app.native.capabilities.prompt!.checkSubmission = () => {
+    explicitReads++;
+    return Promise.resolve({ state: "absent" });
+  };
+  const target = pluginPrompt();
+  assert(app.admit(target).ok);
+  app.store.apply(app.row(target.messageID), {
+    phase: "accepted",
+    evidence: "native-inbox",
+  }, { release: false });
+
+  const [projected] = app.ledger.frame(sessionID).items;
+  assertEquals(projected.checkable, true);
+  assertEquals(projected.recallable, undefined);
+  assertEquals(projected.resendable, undefined);
+  assert(activeAutomationCompetitor(app.row(target.messageID).state));
+  assertEquals(app.admit().ok, false);
+
+  assertEquals(
+    await app.rpc.dispatch("session.outbox.check", {
+      sessionID,
+      messageID: target.messageID,
+    }),
+    { state: "absent" },
+  );
+  assertEquals(explicitReads, 1);
+  assertEquals(app.row(target.messageID).state, {
+    phase: "withdrawn",
+    by: "native-cancel",
+  });
+  assertEquals(app.row(target.messageID).payloadRef, null);
+  assertEquals(app.ledger.hasPending(sessionID), false);
+  assertEquals(
+    activeAutomationCompetitor(app.row(target.messageID).state),
+    false,
+  );
+  assertEquals(
+    await app.rpc.dispatch("session.outbox.check", {
+      sessionID,
+      messageID: target.messageID,
+    }),
+    { state: "absent" },
+  );
+  assertEquals(explicitReads, 1);
+  assert(app.admit().ok);
+});
+
+test("2.461: human Stop cancels accepted and post-POST unknown automation without user-draft reclassification", async () => {
+  // 1. session.abort { recoverOutbox: true } cancels accepted automation natively.
+  {
+    await using app = await composed(v2);
+    const withdrawn: string[] = [];
+    const settledSessions: string[] = [];
+    app.ledger.observeSettlement((id) => settledSessions.push(id));
+    app.native.capabilities.prompt!.withdraw = (_sid, mid) => {
+      withdrawn.push(mid);
+      return Promise.resolve({ state: "withdrawn" });
+    };
+    registerPrompt(app.rpc, undefined, app.ledger);
+
+    const input = pluginPrompt();
+    assert(app.admit(input).ok);
+    app.start();
+    await until(() => app.row(input.messageID).state.phase === "accepted");
+    assertEquals(app.ledger.frame(sessionID).items[0].recallable, undefined);
+
+    await app.rpc.dispatch("session.abort", {
+      sessionID,
+      recoverOutbox: true,
+    });
+    assertEquals(withdrawn, [input.messageID]);
+    assertEquals(app.row(input.messageID).state, {
+      phase: "withdrawn",
+      by: "native-cancel",
+    });
+    assertEquals(app.row(input.messageID).payloadRef, null);
+    assertEquals(
+      await app.rpc.dispatch("session.outbox.stopped", { sessionID }),
+      [],
+    );
+    assertEquals(app.ledger.hasPending(sessionID), false);
+    assert(settledSessions.includes(sessionID));
+    assertEquals(
+      app.policy.effect(
+        "builtin",
+        "example",
+        sessionID,
+        input.automation.occurrenceKey,
+      )?.state,
+      "withdrawn",
+    );
+    assertEquals(
+      app.settled.findLast(({ messageID }) => messageID === input.messageID)
+        ?.state,
+      "withdrawn",
+    );
+    assert(app.admit().ok);
+  }
+
+  // 2. Promotion winning the Stop race transitions accepted automation to started.
+  {
+    await using app = await composed(v2);
+    app.native.capabilities.prompt!.withdraw = () =>
+      Promise.resolve({ state: "started" });
+    const input = pluginPrompt();
+    assert(app.admit(input).ok);
+    app.store.apply(app.row(input.messageID), {
+      phase: "accepted",
+      evidence: "native-inbox",
+    }, { release: false });
+
+    await app.ledger.stopPending(sessionID);
+    assertEquals(app.row(input.messageID).state, {
+      phase: "started",
+      evidence: "native-promotion",
+    });
+    assertEquals(
+      await app.rpc.dispatch("session.outbox.stopped", { sessionID }),
+      [],
+    );
+  }
+
+  // 3. Post-POST in-flight unknown automation (already payload-free / out of live) is cancelled by Stop.
+  {
+    const postedStarted = Promise.withResolvers<void>();
+    const finishPost = Promise.withResolvers<void>();
+    const withdrawn: string[] = [];
+    const app = await composed(v2, async (_input, operation) => {
+      await operation.beforeEffect();
+      await operation.beforePrompt?.();
+      operation.progress({ phase: "running", code: "prompt-attempted" });
+      postedStarted.resolve();
+      await finishPost.promise;
+      throw new Error("lost after POST");
+    });
+    await using _owned = app;
+    app.native.capabilities.prompt!.withdraw = (_sid, mid) => {
+      withdrawn.push(mid);
+      return Promise.resolve({ state: "withdrawn" });
+    };
+
+    const input = pluginPrompt();
+    assert(app.admit(input).ok);
+    app.start();
+    await postedStarted.promise;
+
+    const stopping = app.ledger.stopPending(sessionID);
+    finishPost.resolve();
+    await stopping;
+
+    assertEquals(withdrawn, [input.messageID]);
+    assertEquals(app.row(input.messageID).state, {
+      phase: "withdrawn",
+      by: "native-cancel",
+    });
+    assertEquals(app.row(input.messageID).payloadRef, null);
+    assertEquals(
+      await app.rpc.dispatch("session.outbox.stopped", { sessionID }),
+      [],
+    );
+    assertEquals(app.ledger.hasPending(sessionID), false);
+    assertEquals(
+      app.policy.effect(
+        "builtin",
+        "example",
+        sessionID,
+        input.automation.occurrenceKey,
+      )?.state,
+      "withdrawn",
+    );
+    assert(app.admit().ok);
+  }
+
+  // 4. Local automation retired via #stopLocal (sweepPendingAfterAbort) ends as withdrawn / expired, never stoppedBeforeStart.
+  {
+    await using app = await composed(v2);
+    const localAuto = seed(app.store);
+    await app.ledger.sweepPendingAfterAbort(sessionID);
+    assertEquals(app.row(localAuto.messageID).state, {
+      phase: "withdrawn",
+      by: "expired",
+    });
+    assertEquals(app.row(localAuto.messageID).payloadRef, null);
+    assertEquals(
+      await app.rpc.dispatch("session.outbox.stopped", { sessionID }),
+      [],
+    );
+  }
 });
