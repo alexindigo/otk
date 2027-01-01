@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   basename,
+  dirname,
   extname,
   fromFileUrl,
   isAbsolute,
+  join,
+  normalize,
   relative,
   resolve,
 } from "@std/path/posix";
@@ -41,6 +44,10 @@ const SNIFF_BYTES = 1024;
 const STAT_MS = 1000;
 const HEADER_BYTES = 256 * 1024;
 export type ImageLimits = { maxbytes: number; maxpixels: number };
+export type ContainerHomeMapping = {
+  readonly privateHome: string;
+  readonly mounts: readonly string[];
+};
 export type LocalFileBytes =
   | {
     bytes: Uint8Array<ArrayBuffer>;
@@ -136,6 +143,37 @@ function lexicalPath(path: string, home: string, directory: string) {
 
 const inside = (path: string, root: string) =>
   path === root || path.startsWith(root === "/" ? root : root + "/");
+
+export function mapContainerPath(
+  logical: string,
+  home: string,
+  mapping?: ContainerHomeMapping,
+): string {
+  if (!mapping || !isAbsolute(home)) return logical;
+  const cleanHome = normalize(home);
+  if (mapping.mounts.some((mount) => inside(logical, normalize(mount)))) {
+    return logical;
+  }
+  if (inside(logical, cleanHome)) {
+    const rel = relative(cleanHome, logical);
+    return rel
+      ? join(mapping.privateHome, rel)
+      : normalize(mapping.privateHome);
+  }
+  return logical;
+}
+
+export function mapContainerRoots(
+  roots: readonly string[],
+  home: string,
+  mapping?: ContainerHomeMapping,
+): string[] {
+  const mapped = new Set<string>();
+  for (const root of roots) {
+    mapped.add(mapContainerPath(root, home, mapping));
+  }
+  return [...mapped];
+}
 const longestRoot = (path: string, roots: readonly string[]) =>
   roots.reduce<string | undefined>(
     (longest, root) =>
@@ -157,9 +195,10 @@ const hidden = (path: string, root: string) =>
   relative(root, path).split("/").some((segment) => segment.startsWith("."));
 const realPath = (path: string) => Deno.realPath(path).catch(() => undefined);
 async function resolveRoots(roots: readonly string[]): Promise<string[]> {
-  return (await Promise.all(roots.map(realPath))).filter((root) =>
-    root !== undefined
-  );
+  const explicitRoot = roots.includes("/");
+  return (await Promise.all(roots.map(realPath))).filter((
+    root,
+  ): root is string => root !== undefined && (root !== "/" || explicitRoot));
 }
 type Scope = { roots: readonly string[]; deny: readonly string[] };
 type Target = { lexical: string; real: string; info: Deno.FileInfo };
@@ -357,6 +396,7 @@ export class LocalFiles {
       deny: readonly string[];
       protectedPaths?: () => readonly string[];
       roots: Pick<ImageRoots, "roots">;
+      containerHome?: (sessionID: string) => ContainerHomeMapping | undefined;
     },
   ) {}
 
@@ -366,15 +406,24 @@ export class LocalFiles {
   }
 
   // Link discovery is not authority to serve a preview.
-  private async factScope(directory: string): Promise<Scope> {
-    const roots = [this.options.home, directory].filter(isAbsolute);
+  private async factScope(
+    directory: string,
+    extraRoots: readonly string[] = [],
+    mapping?: ContainerHomeMapping,
+  ): Promise<Scope> {
+    const roots = [
+      this.options.home,
+      directory,
+      ...(mapping ? [mapping.privateHome] : []),
+      ...extraRoots,
+    ].filter(isAbsolute);
     const deny = this.#deny();
     const [realRoots, realDeny] = await Promise.all([
-      Promise.all(roots.map(realPath)),
+      resolveRoots(roots),
       Promise.all(deny.map(realPath)),
     ]);
     return {
-      roots: realRoots.filter(Boolean) as string[],
+      roots: [...new Set(realRoots)],
       deny: [...deny, ...realDeny.filter(Boolean) as string[]],
     };
   }
@@ -384,10 +433,13 @@ export class LocalFiles {
     directory: string,
     scope: Scope,
     signal?: AbortSignal,
+    mapping?: ContainerHomeMapping,
   ): Promise<Target | undefined> {
     const lexical = lexicalPath(input, this.options.home, directory);
     if (!lexical || !permitted(lexical, scope)) return;
-    const real = await realPath(lexical);
+    const hostPath = mapContainerPath(lexical, this.options.home, mapping);
+    if (!permitted(hostPath, scope)) return;
+    const real = await realPath(hostPath);
     if (!real || !contained(real, scope)) return;
     signal?.throwIfAborted();
     const info = await Deno.stat(real);
@@ -399,6 +451,7 @@ export class LocalFiles {
     directory: string,
     paths: readonly string[],
     signal?: AbortSignal,
+    sessionID?: string,
   ): Promise<FileFact[]> {
     if (paths.length > MAX_STAT_PATHS) {
       throw new HarnessError("params", "Too many local file paths");
@@ -406,9 +459,13 @@ export class LocalFiles {
     paths.forEach(validateLocalPath);
     signal?.throwIfAborted();
     // Share the root lookup without letting it sit outside the path deadline.
-    const scope = this.factScope(directory);
-    const lexical = this.options.roots.roots(directory);
-    const previewRoots = { lexical, canonical: resolveRoots(lexical) };
+    const mapping = sessionID
+      ? this.options.containerHome?.(sessionID)
+      : undefined;
+    const lexical = this.options.roots.roots(directory, sessionID);
+    const hostLexical = mapContainerRoots(lexical, this.options.home, mapping);
+    const scope = this.factScope(directory, hostLexical, mapping);
+    const previewRoots = { lexical, canonical: resolveRoots(hostLexical) };
     const facts: FileFact[] = [];
     for (const path of paths) {
       signal?.throwIfAborted();
@@ -416,7 +473,8 @@ export class LocalFiles {
         await withinFactDeadline(
           path,
           signal,
-          (active) => this.fact(directory, path, scope, previewRoots, active),
+          (active) =>
+            this.fact(directory, path, scope, previewRoots, active, mapping),
         ),
       );
     }
@@ -429,11 +487,18 @@ export class LocalFiles {
     roots: Promise<Scope>,
     previewRoots: PreviewRoots,
     signal: AbortSignal,
+    mapping?: ContainerHomeMapping,
   ): Promise<FileFact> {
     try {
       const scope = await roots;
       signal.throwIfAborted();
-      const target = await this.resolve(path, directory, scope, signal);
+      const target = await this.resolve(
+        path,
+        directory,
+        scope,
+        signal,
+        mapping,
+      );
       if (!target) return { path, status: "absent" };
       const { lexical: resolved, real, info } = target;
       if (info.isDirectory) {
@@ -498,9 +563,13 @@ export class LocalFiles {
     path: string,
     hideDotfiles: boolean,
     signal?: AbortSignal,
+    sessionID?: string,
   ): Promise<
     { target: Target; scope: Scope } | "outside" | "denied" | "missing"
   > {
+    const mapping = sessionID
+      ? this.options.containerHome?.(sessionID)
+      : undefined;
     const lexical = lexicalPath(path, this.options.home, directory);
     const lexicalRoot = lexical && longestRoot(lexical, roots);
     // Don't probe an unapproved name, even to see whether it exists.
@@ -511,10 +580,18 @@ export class LocalFiles {
       !permitted(lexical, { deny: lexicalDeny, roots })
     ) return "denied";
 
+    const hostPath = mapContainerPath(lexical, this.options.home, mapping);
+    const hostRoots = mapContainerRoots(roots, this.options.home, mapping);
+    const hostLexicalRoot = longestRoot(hostPath, hostRoots);
+    if (!hostLexicalRoot) return "outside";
+    if (!permitted(hostPath, { deny: lexicalDeny, roots: hostRoots })) {
+      return "denied";
+    }
+
     signal?.throwIfAborted();
-    const real = await realPath(lexical);
+    const real = await realPath(hostPath);
     if (!real) return "missing";
-    const canonicalRoots = await resolveRoots(roots);
+    const canonicalRoots = await resolveRoots(hostRoots);
     const root = longestRoot(real, canonicalRoots);
     if (!root) return "outside";
     const deny = [
@@ -533,17 +610,72 @@ export class LocalFiles {
     return { target: { lexical, real, info }, scope };
   }
 
+  async resolveGrantFolder(
+    directory: string,
+    path: string,
+    sessionID?: string,
+  ): Promise<string> {
+    validateLocalPath(path);
+    const lexical = lexicalPath(path, this.options.home, directory);
+    if (!lexical) {
+      throw new HarnessError("params", "Invalid local file path");
+    }
+    const folder = normalize(dirname(lexical));
+    if (!isAbsolute(folder) || folder === "/") {
+      throw new OperationFailure("rejected", "folder-not-allowed", undefined, {
+        actionLabel: "Allow folder",
+        reason: "The filesystem root cannot be added as an allowed folder.",
+      });
+    }
+    const lexicalDeny = this.#deny();
+    const mapping = sessionID
+      ? this.options.containerHome?.(sessionID)
+      : undefined;
+    const hostFolder = mapContainerPath(folder, this.options.home, mapping);
+    if (
+      !permitted(folder, { roots: [], deny: lexicalDeny }) ||
+      !permitted(hostFolder, { roots: [], deny: lexicalDeny })
+    ) {
+      throw new OperationFailure("rejected", "folder-not-allowed", undefined, {
+        actionLabel: "Allow folder",
+        reason: "That folder cannot be allowed.",
+      });
+    }
+    const real = await realPath(hostFolder);
+    if (real !== undefined) {
+      const realDeny = [
+        ...lexicalDeny,
+        ...(await Promise.all(lexicalDeny.map(realPath))).filter((value) =>
+          value !== undefined
+        ),
+      ];
+      if (real === "/" || !permitted(real, { roots: [], deny: realDeny })) {
+        throw new OperationFailure(
+          "rejected",
+          "folder-not-allowed",
+          undefined,
+          {
+            actionLabel: "Allow folder",
+            reason: "That folder cannot be allowed.",
+          },
+        );
+      }
+    }
+    return folder;
+  }
+
   async imageFacts(
     directory: string,
     paths: readonly string[],
     limits: ImageLimits,
     signal?: AbortSignal,
+    sessionID?: string,
   ): Promise<InlineImageFact[]> {
     if (paths.length > MAX_STAT_PATHS) {
       throw new HarnessError("params", "Too many local file paths");
     }
     paths.forEach(validateLocalPath);
-    const roots = this.options.roots.roots(directory);
+    const roots = this.options.roots.roots(directory, sessionID);
     const output: InlineImageFact[] = [];
     for (const path of paths) {
       signal?.throwIfAborted();
@@ -559,6 +691,7 @@ export class LocalFiles {
               limits,
               false,
               active,
+              sessionID,
             ))
               .fact,
         ),
@@ -572,6 +705,7 @@ export class LocalFiles {
     path: string,
     limits: ImageLimits,
     signal?: AbortSignal,
+    sessionID?: string,
   ): Promise<
     { fact: ImageGood; bytes: Uint8Array<ArrayBuffer>; etag: string } | {
       fact: ImageUnavailable;
@@ -579,12 +713,13 @@ export class LocalFiles {
   > {
     validateLocalPath(path);
     const result = await this.#imageRead(
-      this.options.roots.roots(directory),
+      this.options.roots.roots(directory, sessionID),
       directory,
       path,
       limits,
       true,
       signal,
+      sessionID,
     );
     if (!("bytes" in result)) return result;
     const hash = await crypto.subtle.digest(
@@ -605,6 +740,7 @@ export class LocalFiles {
     limits: ImageLimits,
     complete: boolean,
     signal?: AbortSignal,
+    sessionID?: string,
   ): Promise<
     { fact: ImageGood; bytes: Uint8Array<ArrayBuffer>; witness: string } | {
       fact: ImageUnavailable;
@@ -622,6 +758,7 @@ export class LocalFiles {
         path,
         true,
         signal,
+        sessionID,
       );
       if (typeof allowed === "string") return unavailable(allowed);
       const { target, scope } = allowed;
@@ -684,16 +821,18 @@ export class LocalFiles {
     _limits: ImageLimits,
     signal?: AbortSignal,
     raw = false,
+    sessionID?: string,
   ): Promise<LocalFileBytes> {
     validateLocalPath(path);
     signal?.throwIfAborted();
     try {
       const allowed = await this.#allowedTarget(
-        this.options.roots.roots(directory),
+        this.options.roots.roots(directory, sessionID),
         directory,
         path,
         false,
         signal,
+        sessionID,
       );
       if (typeof allowed === "string") return { reason: allowed };
       const { target, scope } = allowed;
@@ -755,16 +894,18 @@ export class LocalFiles {
     directory: string,
     path: string,
     signal?: AbortSignal,
+    sessionID?: string,
   ): Promise<FilePreview> {
     validateLocalPath(path);
     signal?.throwIfAborted();
     try {
       const allowed = await this.#allowedTarget(
-        this.options.roots.roots(directory),
+        this.options.roots.roots(directory, sessionID),
         directory,
         path,
         false,
         signal,
+        sessionID,
       );
       if (allowed === "outside") {
         return { kind: "unavailable", reason: allowed };

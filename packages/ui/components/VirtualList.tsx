@@ -6,7 +6,11 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import ContentSlot from "./ContentSlot.tsx";
 import { isCancellation, type TranscriptPaintWitness } from "@otk/protocol";
 import { intersectsViewport } from "./transcript-paint.ts";
-import { retainMountedRows } from "./virtual-list-lifetime.ts";
+import {
+  isCommittedTrailingRow,
+  remapRetiredAnchor,
+  retainMountedRows,
+} from "./virtual-list-lifetime.ts";
 import {
   createWindow,
   reconcileKeyed,
@@ -165,6 +169,7 @@ export default function VirtualList(props: {
   measurements?(path: string): Map<string, number>;
   measurementKey?(key: string): string;
   anchorable?(key: string): boolean;
+  remapAnchor?(key: string): string | undefined;
   livePrompt?(key: string): boolean;
   openingReady?: boolean;
   intrinsic?: boolean;
@@ -665,25 +670,22 @@ export default function VirtualList(props: {
         // Solid can mount from a stale numeric top. This is not new demand.
         const frontier = initialized ? model.anchor(top()) : undefined;
         if (initialized) {
-          positionOwner?.remap(path, (anchor) => {
-            if (
-              included.has(anchor.key) && anchorable(anchor.key)
-            ) return anchor;
-            const at = previous?.indexOf(anchor.key) ?? -1;
-            const measuredNeighbor = (key: string) =>
-              included.has(key) && anchorable(key) &&
-              elements.get(key)?.isConnected && model.measured(key) &&
-              !measuring.has(key);
-            const neighbor = previous?.slice(at + 1).find((key) =>
-              measuredNeighbor(key)
-            ) ?? [...previous?.slice(0, at) ?? []].reverse().find((key) =>
-              measuredNeighbor(key)
-            );
-            const base = neighbor ? rowStart(neighbor) : undefined;
-            return neighbor && base !== undefined
-              ? { key: neighbor, offset: viewport().scrollTop - base }
-              : undefined;
-          });
+          positionOwner?.remap(path, (anchor) =>
+            remapRetiredAnchor({
+              anchor,
+              included,
+              anchorable,
+              remapAnchor: props.remapAnchor,
+              connectedRowStart: (key) =>
+                elements.get(key)?.isConnected ? rowStart(key) : undefined,
+              viewportTop: () => viewport().scrollTop,
+              previous,
+              measuredNeighbor: (key) =>
+                included.has(key) && anchorable(key) &&
+                !!elements.get(key)?.isConnected && model.measured(key) &&
+                !measuring.has(key),
+              rowStart,
+            }));
         }
         changing();
         if (intrinsic() && !initialized) {
@@ -925,11 +927,15 @@ export default function VirtualList(props: {
           const key = untrack(() => props.keys.at(-1));
           // Only a measured final row can witness optional early compensation.
           // Do not materialize it for this, or use a retained old tail node.
-          if (key === undefined || key !== currentKeys?.at(-1)) return;
-          const element = elements.get(key);
+          const element = key !== undefined ? elements.get(key) : undefined;
           if (
-            element?.isConnected && container.contains(element) &&
-            matchesMeasuredRow(key, windowGeometry.bounds(element).height)
+            isCommittedTrailingRow({
+              key,
+              currentLastKey: currentKeys?.at(-1),
+              connected: !!element?.isConnected,
+              contained: !!element && container.contains(element),
+              measured: key !== undefined && model.measured(key),
+            })
           ) {
             return element;
           }

@@ -58,6 +58,62 @@ import {
   turnAnchorSQL,
   type TurnAnchorSyntheticSource,
 } from "./turn-anchor.ts";
+import { MESSAGE_PAGE_SIZE } from "./native-page-order.ts";
+
+/** Safe upper bound on rows returned atomically for the newest prompted turn. */
+export const MAX_NEWEST_TURN_ROWS = 100;
+
+/** Whether an initial newest-page slice needs expansion to include the full
+ * newest prompted turn (no `user` row yet, and at least one assistant or
+ * turn-anchor synthetic step is present in the tail). */
+export function shouldExpandNewestTurnPage(
+  items: readonly Pick<ScalarMessage, "type" | "syntheticSource">[],
+): boolean {
+  if (items.some((row) => row.type === "user")) return false;
+  return items.some((row) =>
+    row.type === "assistant" ||
+    (row.type === "synthetic" && row.syntheticSource !== undefined)
+  );
+}
+
+/** Resolve how many trailing rows to return atomically on a newest-page read
+ * (`before === undefined && !snapshot`) so the full newest prompted turn—back
+ * to its prompting `user` row across any mid-turn `synthetic` (`shell`/`subagent`)
+ * continuations—arrives in one response, clamped to `[baseLimit, maxRows]`. */
+export function newestTurnRawLimit(
+  rows: readonly Pick<ScalarMessage, "id" | "type" | "syntheticSource">[],
+  baseLimit = MESSAGE_PAGE_SIZE,
+  maxRows = MAX_NEWEST_TURN_ROWS,
+): number {
+  if (rows.length <= baseLimit) return baseLimit;
+  const tail = rows.slice(-baseLimit);
+  if (tail.some((row) => row.type === "user")) return baseLimit;
+  for (let i = rows.length - 1; i >= 0; i--) {
+    if (rows[i].type === "user") {
+      return Math.min(maxRows, Math.max(baseLimit, rows.length - i));
+    }
+  }
+  return rows.some((row) => row.type === "assistant")
+    ? Math.min(maxRows, Math.max(baseLimit, rows.length))
+    : baseLimit;
+}
+
+/** Whether a turn ending at `lastTurnSeq` has been settled by a following `idle`
+ * row or subsequent turn anchor (`user` or `synthetic` `shell`/`subagent`). */
+export function isTurnSettledByFollower(
+  rows: readonly Pick<
+    ScalarMessage,
+    "id" | "type" | "syntheticSource" | "seq"
+  >[],
+  _turnID: string,
+  lastTurnSeq: number,
+): boolean {
+  for (const row of rows) {
+    if (row.seq <= lastTurnSeq) continue;
+    if (row.type === "idle" || isTurnAnchorMessage(row)) return true;
+  }
+  return false;
+}
 
 type NativeModel = NonNullable<SelectionFact["model"]> & { provider: string };
 type LatestPrompt = Pick<SelectionFact, "agent" | "variant"> & {
@@ -331,10 +387,13 @@ export function factsFrom(
     prompt: LatestPrompt | undefined,
     latestContext: MessageContext | undefined;
   const boundaries = new Map<string, ReplyRangeFact>();
+  const turnLastSeq = new Map<string, number>();
+  const activeRows: ScalarMessage[] = [];
   const selected = new Set(wanted);
   const steps: QuestionStep[] = [];
   for (const row of rows) {
     if (cutoffOrder !== undefined && row.seq >= cutoffOrder) continue;
+    activeRows.push(row);
     if (row.type === "agent-switched") {
       agent = row.agent;
     }
@@ -373,6 +432,10 @@ export function factsFrom(
     }
     if (row.type === "assistant") {
       const turnID = replyTo ?? row.id, previous = boundaries.get(turnID);
+      turnLastSeq.set(
+        turnID,
+        Math.max(turnLastSeq.get(turnID) ?? -Infinity, row.seq),
+      );
       if (row.timing) {
         steps.push({
           messageID: row.id,
@@ -389,6 +452,16 @@ export function factsFrom(
       });
     }
     openTurn = advanceOpenTurn(openTurn, row, replyTo);
+  }
+  for (const row of activeRows) {
+    if (row.type !== "assistant") continue;
+    const ctx = contexts[row.id];
+    if (!ctx) continue;
+    const turnID = ctx.replyTo ?? row.id;
+    const lastSeq = turnLastSeq.get(turnID) ?? row.seq;
+    if (isTurnSettledByFollower(activeRows, turnID, lastSeq)) {
+      ctx.turnSettled = true;
+    }
   }
   if (prompt && latestContext) contexts[prompt.id] ??= latestContext;
   // Prefer the actual assistant turn's selection over an older switch row; fall
@@ -987,6 +1060,7 @@ export class TranscriptReads {
       };
     }
     const boundaries: ReplyRangeFact[] = [];
+    const settledTurns = new Set<string>();
     const turns = [
       ...new Set(
         [
@@ -1018,7 +1092,7 @@ export class TranscriptReads {
           "SELECT id FROM session_message WHERE session_id=? AND type='assistant' AND seq>? AND seq<? ORDER BY seq LIMIT 1",
         ).get(sid, start, limit),
         last = sql.prepare(
-          "SELECT id FROM session_message WHERE session_id=? AND type='assistant' AND seq>? AND seq<? ORDER BY seq DESC LIMIT 1",
+          "SELECT id,seq FROM session_message WHERE session_id=? AND type='assistant' AND seq>? AND seq<? ORDER BY seq DESC LIMIT 1",
         ).get(sid, start, limit);
       boundaries.push({
         turnID,
@@ -1026,6 +1100,28 @@ export class TranscriptReads {
         lastID: last ? String(last.id) : undefined,
         complete: true,
       });
+      if (last?.seq != null) {
+        const settledByAnchor = next?.seq != null && Number(next.seq) < end;
+        const settledByIdle = !settledByAnchor && !!sql.prepare(
+          "SELECT 1 FROM session_message WHERE session_id=? AND type='idle' AND seq>? AND seq<? LIMIT 1",
+        ).get(sid, Number(last.seq), limit);
+        if (settledByAnchor || settledByIdle) settledTurns.add(turnID);
+      }
+    }
+    for (const row of rows) {
+      if (row.type !== "assistant") continue;
+      const rowCtx = contexts[String(row.id)];
+      if (!rowCtx) continue;
+      if (rowCtx.replyTo) {
+        if (settledTurns.has(rowCtx.replyTo)) rowCtx.turnSettled = true;
+      } else {
+        const followed = !!sql.prepare(
+          `SELECT 1 FROM session_message t WHERE t.session_id=? AND t.seq>? AND t.seq<? AND (t.type='idle' OR ${
+            turnAnchorSQL("t")
+          }) LIMIT 1`,
+        ).get(sid, Number(row.seq), end);
+        if (followed) rowCtx.turnSettled = true;
+      }
     }
     const ctx = latest ? contexts[String(latest.id)] : undefined;
     const lastAssistant = latest

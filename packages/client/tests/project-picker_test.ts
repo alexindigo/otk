@@ -319,3 +319,199 @@ Deno.test("named project addition assigns the saved project ID on the captured s
     f.owner.dispose();
   }
 });
+
+Deno.test("addedProjectRecord extracts a complete ProjectRecord only when required fields are present", () => {
+  assertEquals(
+    client.addedProjectRecord({
+      directory: "/home/user/Projects/_distribution",
+      added: true,
+      inactive: false,
+      lastVisit: 1234,
+    }),
+    {
+      directory: "/home/user/Projects/_distribution",
+      added: true,
+      inactive: false,
+      lastVisit: 1234,
+    },
+  );
+  assertEquals(
+    client.addedProjectRecord({
+      directory: "/home/user/Projects/_distribution",
+      added: true,
+      inactive: true,
+      lastVisit: 1234,
+      inactiveAt: 5678,
+    }),
+    {
+      directory: "/home/user/Projects/_distribution",
+      added: true,
+      inactive: true,
+      lastVisit: 1234,
+      inactiveAt: 5678,
+    },
+  );
+  assertEquals(
+    client.addedProjectRecord({
+      directory: "/home/user/Projects/_distribution",
+    }),
+    undefined,
+  );
+});
+
+Deno.test("project picker admits committed ProjectRecord after assign and before open for leading-underscore projects", async () => {
+  const events: string[] = [];
+  const admitted: {
+    sidecarId: string;
+    project: import("@otk/protocol").ProjectRecord;
+  }[] = [];
+  const owner = client.createProjectPicker({
+    connection: () => ({ sidecarId: "local", key: 1, connected: true }),
+    scan: () => Promise.resolve([]),
+    add: (_id, params) => {
+      events.push(`add:${params.name ?? params.directory}`);
+      return Promise.resolve({
+        directory: "/home/user/Projects/_distribution",
+        otkProjectID: "otk-distribution",
+        added: true,
+        inactive: false,
+        lastVisit: 9001,
+      });
+    },
+    assign: (_id, params) => {
+      events.push(`assign:${params.project}:${params.program}`);
+      return Promise.resolve();
+    },
+    admit: (sidecarId, project) => {
+      events.push(`admit:${project.directory}`);
+      admitted.push({ sidecarId, project });
+    },
+    open: (project) => {
+      events.push(`open:${project.directory}`);
+    },
+    close: () => {
+      events.push("close");
+    },
+  });
+  try {
+    await owner.add({
+      sidecarId: "local",
+      name: "_distribution",
+      create: true,
+      programID: "prog-thrudhame",
+    });
+    assertEquals(events, [
+      "add:_distribution",
+      "assign:otk-distribution:prog-thrudhame",
+      "admit:/home/user/Projects/_distribution",
+      "open:/home/user/Projects/_distribution",
+      "close",
+    ]);
+    assertEquals(admitted, [{
+      sidecarId: "local",
+      project: {
+        directory: "/home/user/Projects/_distribution",
+        added: true,
+        inactive: false,
+        lastVisit: 9001,
+      },
+    }]);
+  } finally {
+    owner.dispose();
+  }
+});
+
+Deno.test("project picker admits committed ProjectRecord without programID and when assign fails after add", async () => {
+  const unassignedEvents: string[] = [];
+  const unassigned = client.createProjectPicker({
+    connection: () => ({ sidecarId: "local", key: 1, connected: true }),
+    scan: () => Promise.resolve([]),
+    add: () => {
+      unassignedEvents.push("add");
+      return Promise.resolve({
+        directory: "/home/user/Projects/_distribution",
+        otkProjectID: "otk-distribution",
+        added: true,
+        inactive: false,
+        lastVisit: 42,
+      });
+    },
+    assign: () => {
+      unassignedEvents.push("assign");
+      return Promise.resolve();
+    },
+    admit: (_id, project) => {
+      unassignedEvents.push(`admit:${project.directory}`);
+    },
+    open: (project) => {
+      unassignedEvents.push(`open:${project.directory}`);
+    },
+    close: () => {
+      unassignedEvents.push("close");
+    },
+  });
+  try {
+    await unassigned.add({
+      sidecarId: "local",
+      name: "_distribution",
+      create: true,
+    });
+    assertEquals(unassignedEvents, [
+      "add",
+      "admit:/home/user/Projects/_distribution",
+      "open:/home/user/Projects/_distribution",
+      "close",
+    ]);
+  } finally {
+    unassigned.dispose();
+  }
+
+  const failedAssignEvents: string[] = [];
+  const failing = client.createProjectPicker({
+    connection: () => ({ sidecarId: "local", key: 1, connected: true }),
+    scan: () => Promise.resolve([]),
+    add: () => {
+      failedAssignEvents.push("add");
+      return Promise.resolve({
+        directory: "/home/user/Projects/_distribution",
+        otkProjectID: "otk-distribution",
+        added: true,
+        inactive: false,
+        lastVisit: 43,
+      });
+    },
+    assign: () => {
+      failedAssignEvents.push("assign");
+      return Promise.reject(new Error("assign rejected"));
+    },
+    admit: (_id, project) => {
+      failedAssignEvents.push(`admit:${project.directory}`);
+    },
+    open: () => {
+      failedAssignEvents.push("open");
+    },
+    close: () => {
+      failedAssignEvents.push("close");
+    },
+  });
+  try {
+    await assertRejects(
+      () =>
+        failing.add({
+          sidecarId: "local",
+          name: "_distribution",
+          create: true,
+          programID: "prog-thrudhame",
+        }),
+      Error,
+      "assign rejected",
+    );
+    assertEquals(failedAssignEvents, [
+      "add",
+      "assign",
+      "admit:/home/user/Projects/_distribution",
+    ]);
+  } finally {
+    failing.dispose();
+  }
+});

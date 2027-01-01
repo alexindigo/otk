@@ -2,12 +2,15 @@
 import { parseJson } from "@otk/json";
 import {
   type CapabilityName,
+  type CatalogAgent,
   type ContentSession,
+  type DirectoryCatalog,
   type FileDiff,
   type LatestPrompt,
   type Message,
   type MessageCursor,
   type MessagePage,
+  type ModelCatalog,
   type Part,
   type ProgramsFrame,
   type ProjectLocation,
@@ -33,6 +36,7 @@ import {
 import { isSessionRecord, type SessionRecord } from "./session-facts.ts";
 
 export const LOCAL_CACHE_DB = "otk.cache.v1";
+export const MAX_CACHED_CATALOGS = 64;
 export const MAX_CACHED_TRANSCRIPT_ITEMS = 50;
 export const MAX_CACHED_TRANSCRIPT_SESSIONS = 128;
 export const MAX_CACHED_TRANSCRIPT_BYTES = 128 * 1024 * 1024;
@@ -46,6 +50,8 @@ const PRINCIPAL_PREFIX = "otk.cache.principal.v1:";
 type StoreName = "sidebar" | "transcripts";
 /** One small record per session, outside every transcript limit. */
 const SESSION = "session";
+/** Minimal per-directory display catalog (models + agents) for frame-0 paint. */
+const CATALOG = "catalog";
 /** Size and age of each transcript, readable without its messages. */
 const TRANSCRIPT_USE = "transcript-use";
 
@@ -391,6 +397,76 @@ export interface TranscriptLruEntry {
   bytes: number;
   viewedAt: number;
 }
+export interface CachedDisplayCatalog {
+  target: string;
+  directory: string;
+  models?: ModelCatalog;
+  agents?: CatalogAgent[];
+  savedAt: number;
+}
+
+/** Extract a minimal, proxy-free display catalog from ready models/agents. */
+export function buildCachedDisplayCatalog(
+  target: string,
+  directory: string,
+  catalog: DirectoryCatalog | undefined,
+  now: number,
+): CachedDisplayCatalog | undefined {
+  if (!catalog || catalog.generation === "") return undefined;
+  const models = catalog.values.models?.state === "ready"
+    ? catalog.values.models.value
+    : undefined;
+  const agents = catalog.values.agents?.state === "ready"
+    ? catalog.values.agents.value
+    : undefined;
+  if (models === undefined && agents === undefined) return undefined;
+  return toPlainCacheValue<CachedDisplayCatalog>({
+    target,
+    directory,
+    ...(models !== undefined ? { models } : {}),
+    ...(agents !== undefined ? { agents } : {}),
+    savedAt: now,
+  });
+}
+
+/** Convert cached display models/agents into a non-authoritative digesting catalog. */
+export function toRetainedDisplayCatalog(
+  cached: CachedDisplayCatalog | undefined,
+): DirectoryCatalog | undefined {
+  if (!cached || (!cached.models && !cached.agents)) return undefined;
+  const values: DirectoryCatalog["values"] = {};
+  if (cached.models) {
+    values.models = {
+      state: "digesting",
+      revision: 0,
+      value: cached.models,
+    };
+  }
+  if (cached.agents) {
+    values.agents = {
+      state: "digesting",
+      revision: 0,
+      value: cached.agents,
+    };
+  }
+  return {
+    directory: cached.directory,
+    generation: "",
+    revision: 0,
+    paths: { style: "posix", separator: "/" },
+    values,
+  };
+}
+
+function isCachedDisplayCatalog(value: unknown): value is CachedDisplayCatalog {
+  if (!value || typeof value !== "object") return false;
+  const entry = value as Partial<CachedDisplayCatalog>;
+  return typeof entry.target === "string" &&
+    typeof entry.directory === "string" &&
+    typeof entry.savedAt === "number" && Number.isFinite(entry.savedAt) &&
+    (entry.models !== undefined || entry.agents !== undefined);
+}
+
 export interface LocalCacheStorage {
   get<T>(store: StoreName, key: readonly string[]): Promise<T | undefined>;
   put(store: StoreName, key: readonly string[], value: unknown): Promise<void>;
@@ -401,6 +477,7 @@ export interface LocalCacheStorage {
     records: readonly SessionRecord[],
   ): Promise<boolean>;
   listSessions?(serverOrigin: string, principal: string): Promise<unknown[]>;
+  listCatalogs?(serverOrigin: string, principal: string): Promise<unknown[]>;
   del(store: StoreName, key: readonly string[]): Promise<void>;
   listTranscriptMeta(
     serverOrigin: string,
@@ -832,6 +909,15 @@ export function createMemoryCacheStorage(): LocalCacheStorage {
             : [];
         }),
       ),
+    listCatalogs: (origin, principal) =>
+      Promise.resolve(
+        [...stores.sidebar].flatMap(([raw, value]) => {
+          const [server, user, kind] = parseJson<string[]>(raw);
+          return server === origin && user === principal && kind === CATALOG
+            ? [structuredClone(value)]
+            : [];
+        }),
+      ),
     listTranscriptMeta: (origin, principal) =>
       Promise.resolve(
         [...stores.transcripts].flatMap(([raw, value]) => {
@@ -937,6 +1023,13 @@ function createIndexedDbStorage(): LocalCacheStorage {
         );
         records.onsuccess = () => set(records.result);
       }, []),
+    listCatalogs: (origin, principal) =>
+      tx<unknown[]>("sidebar", "readonly", (t, set) => {
+        const records = t.objectStore("sidebar").getAll(
+          within([origin, principal, CATALOG]),
+        );
+        records.onsuccess = () => set(records.result);
+      }, []),
     // Neither read touches a message body.
     listTranscriptMeta: (origin, principal) =>
       tx<TranscriptLruEntry[]>(
@@ -977,6 +1070,7 @@ export class LocalCache {
   #historyPending = false;
   #roster: CachedRoster | undefined;
   #projects = new Map<string, CachedProject>();
+  #catalogs = new Map<string, CachedDisplayCatalog>();
   #transcripts = new Map<string, CachedTranscript>();
   #reads = new Map<string, Promise<CachedTranscript | undefined>>();
 
@@ -1015,6 +1109,17 @@ export class LocalCache {
   loadedProjects(): CachedProject[] {
     return [...this.#projects.values()];
   }
+  catalog(
+    target: string,
+    directory: string,
+  ): CachedDisplayCatalog | undefined {
+    const key = this.#catalogMapKey(target, directory);
+    const hit = this.#catalogs.get(key);
+    if (!hit) return undefined;
+    this.#catalogs.delete(key);
+    this.#catalogs.set(key, hit);
+    return hit;
+  }
   transcript(sessionID: string): CachedTranscript | undefined {
     const hit = this.#transcripts.get(sessionID);
     if (hit) hit.viewedAt = this.#now();
@@ -1030,6 +1135,7 @@ export class LocalCache {
     if (switched) {
       this.#roster = undefined;
       this.#projects.clear();
+      this.#catalogs.clear();
       this.#transcripts = new Map();
       this.#reads = new Map();
     }
@@ -1121,6 +1227,114 @@ export class LocalCache {
       "project",
       directory,
     ]);
+  }
+
+  #catalogMapKey(target: string, directory: string): string {
+    return JSON.stringify([target, directory]);
+  }
+
+  #catalogStorageKey(
+    principal: string,
+    target: string,
+    directory: string,
+  ): string[] {
+    return [this.serverOrigin, principal, CATALOG, target, directory];
+  }
+
+  #trimCatalogs(): CachedDisplayCatalog[] {
+    const evicted: CachedDisplayCatalog[] = [];
+    while (this.#catalogs.size > MAX_CACHED_CATALOGS) {
+      const oldestKey = this.#catalogs.keys().next().value!;
+      const oldest = this.#catalogs.get(oldestKey);
+      this.#catalogs.delete(oldestKey);
+      if (oldest) evicted.push(oldest);
+    }
+    return evicted;
+  }
+
+  async loadCatalog(
+    target: string,
+    directory: string,
+  ): Promise<CachedDisplayCatalog | undefined> {
+    const principal = this.#principal;
+    if (!principal) return undefined;
+    const hit = this.catalog(target, directory);
+    if (hit) return hit;
+    const value = await this.#storage.get<unknown>(
+      "sidebar",
+      this.#catalogStorageKey(principal, target, directory),
+    );
+    if (this.#principal !== principal || !isCachedDisplayCatalog(value)) {
+      return undefined;
+    }
+    const key = this.#catalogMapKey(target, directory);
+    const existing = this.#catalogs.get(key);
+    if (existing && existing.savedAt >= value.savedAt) return existing;
+    this.#catalogs.delete(key);
+    this.#catalogs.set(key, value);
+    this.#trimCatalogs();
+    return value;
+  }
+
+  async loadCatalogs(): Promise<CachedDisplayCatalog[]> {
+    const principal = this.#principal;
+    if (!principal || !this.#storage.listCatalogs) return [];
+    const values = await this.#storage.listCatalogs(
+      this.serverOrigin,
+      principal,
+    );
+    if (this.#principal !== principal) return [];
+    const valid = values.filter(isCachedDisplayCatalog)
+      .sort((a, b) => a.savedAt - b.savedAt);
+    for (const entry of valid) {
+      const key = this.#catalogMapKey(entry.target, entry.directory);
+      const existing = this.#catalogs.get(key);
+      if (existing && existing.savedAt >= entry.savedAt) continue;
+      this.#catalogs.delete(key);
+      this.#catalogs.set(key, entry);
+    }
+    this.#trimCatalogs();
+    return valid;
+  }
+
+  async saveCatalog(
+    entry: Omit<CachedDisplayCatalog, "savedAt"> & { savedAt?: number },
+  ): Promise<void> {
+    const principal = this.#principal;
+    if (!principal) return;
+    if (entry.models === undefined && entry.agents === undefined) return;
+    const key = this.#catalogMapKey(entry.target, entry.directory);
+    const existing = this.#catalogs.get(key);
+    const next = toPlainCacheValue<CachedDisplayCatalog>({
+      target: entry.target,
+      directory: entry.directory,
+      ...(entry.models !== undefined
+        ? { models: entry.models }
+        : existing?.models !== undefined
+        ? { models: existing.models }
+        : {}),
+      ...(entry.agents !== undefined
+        ? { agents: entry.agents }
+        : existing?.agents !== undefined
+        ? { agents: existing.agents }
+        : {}),
+      savedAt: entry.savedAt ?? this.#now(),
+    });
+    this.#catalogs.delete(key);
+    this.#catalogs.set(key, next);
+    const evicted = this.#trimCatalogs();
+    await this.#storage.put(
+      "sidebar",
+      this.#catalogStorageKey(principal, next.target, next.directory),
+      next,
+    );
+    if (this.#principal !== principal || this.#historyPending) return;
+    for (const victim of evicted) {
+      await this.#storage.del(
+        "sidebar",
+        this.#catalogStorageKey(principal, victim.target, victim.directory),
+      );
+    }
   }
 
   #sessionKey(principal: string, sessionID: string): string[] {

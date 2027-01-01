@@ -129,6 +129,7 @@ type ServerMessage =
   | import("./signing.ts").SigningFrame
   | import("./signing.ts").SigningConflict
   | import("./targets.ts").TargetsFrame
+  | import("./local-files.ts").FileRootsChangedFrame
   | import("./session-list.ts").LoadChunk
   | { t: "sessions.changed"; directory: string }
   | { t: "providers.changed"; instance?: string }

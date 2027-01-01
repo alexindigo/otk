@@ -1,12 +1,19 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import type { Message, ProjectSummary } from "@otk/protocol";
+import type {
+  CatalogAgent,
+  DirectoryCatalog,
+  Message,
+  ModelCatalog,
+  ProjectSummary,
+} from "@otk/protocol";
 import {
   manualEnvironment,
   MemoryStorage,
 } from "../../../tests/support/manual-environment.ts";
 import { onBrowserStorageUnavailable } from "../browser-storage.ts";
 import {
+  buildCachedDisplayCatalog,
   buildCachedTranscript,
   type CachedTranscript,
   createMemoryCacheStorage,
@@ -15,6 +22,7 @@ import {
   isTransientInboxMessage,
   joinTranscriptUse,
   LocalCache,
+  MAX_CACHED_CATALOGS,
   MAX_CACHED_TRANSCRIPT_ITEMS,
   mergeUpsertOnlyProject,
   mergeUpsertOnlyRoster,
@@ -23,6 +31,7 @@ import {
   selectTranscriptEvictions,
   selectWarmTranscripts,
   stripTransientInboxMessages,
+  toRetainedDisplayCatalog,
   TRANSCRIPT_SNAPSHOT_SCHEMA,
 } from "../local-cache.ts";
 
@@ -951,4 +960,113 @@ Deno.test("LocalCache strips transient inbox messages on both save and read", as
   );
   assertEquals(storedAfterWarm?.items.map((m) => m.id), ["m-committed"]);
   assertEquals(storedAfterWarm?.resume, undefined);
+});
+
+Deno.test("2.453b: buildCachedDisplayCatalog, toRetainedDisplayCatalog, and LocalCache display catalog persistence", async () => {
+  const models: ModelCatalog = {
+    defaultState: "configured",
+    default: { provider: "openai", model: "gpt-5" },
+    providers: [{
+      id: "openai",
+      name: "OpenAI",
+      models: [{
+        id: "gpt-5",
+        name: "GPT-5",
+        variants: ["high"],
+        status: "active",
+        free: false,
+      }],
+    }],
+  };
+  const agents: CatalogAgent[] = [{
+    id: "plan",
+    name: "Plan",
+    primary: true,
+    mention: true,
+  }];
+  const liveCatalog: DirectoryCatalog = {
+    directory: "/repo",
+    generation: "g1",
+    revision: 3,
+    paths: { style: "posix", separator: "/" },
+    values: {
+      models: { state: "ready", revision: 3, value: models },
+      agents: { state: "ready", revision: 3, value: agents },
+      files: { state: "ready", revision: 3, value: [] },
+    },
+  };
+
+  // Stale (generation: "") catalogs are never saved.
+  assertEquals(
+    buildCachedDisplayCatalog(
+      "host",
+      "/repo",
+      { ...liveCatalog, generation: "" },
+      100,
+    ),
+    undefined,
+  );
+  const built = buildCachedDisplayCatalog("host", "/repo", liveCatalog, 100)!;
+  assertEquals(built, {
+    target: "host",
+    directory: "/repo",
+    models,
+    agents,
+    savedAt: 100,
+  });
+
+  const retained = toRetainedDisplayCatalog(built)!;
+  assertEquals(retained.generation, "");
+  assertEquals(retained.revision, 0);
+  assertEquals(retained.directory, "/repo");
+  assertEquals(retained.values, {
+    models: { state: "digesting", revision: 0, value: models },
+    agents: { state: "digesting", revision: 0, value: agents },
+  });
+  assertEquals(toRetainedDisplayCatalog(undefined), undefined);
+
+  // Round-trip through LocalCache storage, merging models + agents, LRU cap, and principal switch.
+  const storage = createMemoryCacheStorage();
+  const principalStore = fakePrincipalStore();
+  let now = 1000;
+  const cache = new LocalCache("http://sidecar.test", {
+    storage,
+    principalStore,
+    now: () => ++now,
+  });
+  cache.setPrincipal("alice");
+  await cache.saveCatalog({ target: "host", directory: "/repo", models });
+  await cache.saveCatalog({ target: "host", directory: "/repo", agents });
+  assertEquals(cache.catalog("host", "/repo")?.models, models);
+  assertEquals(cache.catalog("host", "/repo")?.agents, agents);
+
+  // Fresh instance hydrates saved display catalogs via loadCatalogs().
+  const reloaded = new LocalCache("http://sidecar.test", {
+    storage,
+    principalStore,
+    now: () => ++now,
+  });
+  const loaded = await reloaded.loadCatalogs();
+  assertEquals(loaded.length, 1);
+  assertEquals(reloaded.catalog("host", "/repo")?.models, models);
+  assertEquals(reloaded.catalog("host", "/repo")?.agents, agents);
+
+  // Principal switch clears in-memory display catalogs and isolates storage.
+  assertEquals(reloaded.setPrincipal("bob"), true);
+  assertEquals(reloaded.catalog("host", "/repo"), undefined);
+  assertEquals(await reloaded.loadCatalogs(), []);
+
+  // Bounded LRU evicts oldest entries past MAX_CACHED_CATALOGS.
+  for (let i = 0; i < MAX_CACHED_CATALOGS + 2; i++) {
+    await reloaded.saveCatalog({
+      target: "host",
+      directory: `/dir-${i}`,
+      agents,
+    });
+  }
+  assertEquals(reloaded.catalog("host", "/dir-0"), undefined);
+  assertEquals(reloaded.catalog("host", "/dir-1"), undefined);
+  assert(
+    reloaded.catalog("host", `/dir-${MAX_CACHED_CATALOGS + 1}`) !== undefined,
+  );
 });

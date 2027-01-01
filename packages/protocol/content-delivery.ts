@@ -17,6 +17,9 @@ export interface ContentDeliveryReceipt {
     | "gap"
     | "projection-error";
   recipients?: number;
+  tier?: "full" | "head";
+  fullRecipients?: number;
+  headRecipients?: number;
   at: number;
 }
 /** Scalar diagnostic witnesses only: never bodies, payloads or another replay. */

@@ -66,12 +66,14 @@ export class InlineImages {
     directory: Promise<string> | string,
     paths: readonly string[],
     signal?: AbortSignal,
+    sessionID?: string,
   ) {
     return await this.options.files.imageFacts(
       await directory,
       paths,
       this.options.limits,
       signal,
+      sessionID,
     );
   }
 
@@ -145,6 +147,7 @@ export class InlineImages {
           path!,
           this.options.limits,
           signal,
+          id,
         );
       if (!image) return rejection(404, "image-missing");
       if (!("bytes" in image)) {

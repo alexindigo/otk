@@ -2,6 +2,38 @@
 import { assert, assertEquals } from "@std/assert";
 import { isUncommittedPromptView, promptView } from "@otk/client";
 import type { LedgerState, WaitReason } from "@otk/protocol";
+import { recallLimit } from "../prompt-view.ts";
+
+Deno.test("Recall remains available during browser-held send and recallable ledger handoff", () => {
+  assertEquals(
+    promptView({ text: "held", local: { phase: "sending" } }).actions.recall
+      .enabled,
+    true,
+  );
+  assertEquals(
+    promptView({ text: "held", local: { phase: "sending" }, acting: true })
+      .actions.recall.enabled,
+    false,
+  );
+  assertEquals(
+    recallLimit({ phase: "handed", evidence: "in-flight" }, true),
+    undefined,
+  );
+  const view = promptView({
+    text: "held",
+    local: { phase: "sending" },
+    ledger: {
+      messageID: "held",
+      state: { phase: "handed", evidence: "in-flight" },
+      createdAt: 1,
+      intent: "queue",
+      parts: [],
+      recallable: true,
+    },
+  });
+  assertEquals(view.actions.recall.enabled, true);
+  assertEquals(view.label === "Sending to OTK", false);
+});
 
 Deno.test("uncommitted prompt paint follows each independent delivery signal", () => {
   const history = promptView({ text: "Saved prompt" });

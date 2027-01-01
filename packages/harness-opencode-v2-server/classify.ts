@@ -114,6 +114,8 @@ export function errorText(error: unknown): string {
 }
 export interface MessageContext {
   terminal?: boolean;
+  /** True when the turn is followed by an `idle` row or subsequent turn anchor. */
+  turnSettled?: boolean;
   order: number;
   replyTo?: string;
   /** Explicit native message/step parent, never a newer prompt fallback. */
@@ -128,6 +130,16 @@ export function assistantSettled(
   return raw.time.completed != null || !!raw.error ||
     typeof raw.finish === "string" && !!raw.finish &&
       !["tool-calls", "unknown"].includes(raw.finish);
+}
+
+/** Whether a completed non-retrying assistant row belongs to an already-settled
+ * turn (followed by `idle` or a subsequent turn anchor). */
+export function assistantTurnSettled(
+  raw: Extract<NativeMessage, { type: "assistant" }>,
+  context: Pick<MessageContext, "terminal" | "turnSettled">,
+): boolean {
+  return context.turnSettled === true && !raw.retry &&
+    (context.terminal === true || assistantSettled(raw));
 }
 
 /** A step's terminal error is attempt evidence, never a terminal execution. */
@@ -151,6 +163,13 @@ export function nativeRunStatus(
       state: "retrying",
       attempt: raw.retry.attempt,
       cause: errorText(raw.retry.error),
+    };
+  }
+  if (assistantTurnSettled(raw, context)) {
+    return {
+      turnID,
+      at: millis(raw.time.completed ?? raw.time.created),
+      state: "done",
     };
   }
   return { turnID, at: millis(raw.time.created), state: "running" };

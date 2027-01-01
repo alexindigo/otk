@@ -318,6 +318,18 @@ function createRangeTrack(viewport: HTMLElement) {
   };
 }
 
+export function shouldCompensateTail(input: {
+  leases: number;
+  sameTail: boolean;
+  sameRevision: boolean;
+  hasSource: boolean;
+  hasTrack: boolean;
+  hasInsertion: boolean;
+}): boolean {
+  return input.leases > 0 && input.sameTail && input.sameRevision &&
+    !input.hasSource && !input.hasTrack && !input.hasInsertion;
+}
+
 function createViewportPosition(viewport: HTMLElement): ViewportPosition {
   const geometries = new Map<string, ViewportGeometry>();
   const listeners = new Map<DemandListener, (() => void) | undefined>();
@@ -766,8 +778,14 @@ function createViewportPosition(viewport: HTMLElement): ViewportPosition {
       if (!sameTail) committedTail = undefined;
       // The same committed root and row can opt into early compensation only
       // while leases are held. They have no authority over Follow settlement.
-      const compensateTail = leases > 0 && sameTail && at === revision &&
-        !source && !track.present && !insertion();
+      const compensateTail = shouldCompensateTail({
+        leases,
+        sameTail: !!sameTail,
+        sameRevision: at === revision,
+        hasSource: !!source,
+        hasTrack: track.present,
+        hasInsertion: !!insertion(),
+      });
       let wanted = command?.kind === "latest" && command.ready
         ? facts.maximum
         : target

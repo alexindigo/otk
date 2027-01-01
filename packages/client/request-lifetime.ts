@@ -9,6 +9,7 @@ import {
   type PendingReplyResult,
   type PermissionReply,
   type PermissionRequest,
+  type PublicFailure,
   type QuestionRequest,
   type ReplyResolvedAbsent,
   type SessionLookup,
@@ -46,6 +47,22 @@ export function requestRefusal(
   response?: RequestResponse,
 ): Feedback | undefined {
   return response?.state === "refused" ? response.feedback : undefined;
+}
+
+/** Convert a terminal failure for a reload-restored reply receipt into a
+ * non-sending refusal that unlocks the dock without fabricating lost answers. */
+export function restoredReplyFailureResponse(
+  action: RequestResponseAction,
+  error?: PublicFailure,
+): RequestResponse | undefined {
+  if (!error) return undefined;
+  return {
+    state: "refused",
+    action,
+    canResend: false,
+    feedback: actionFeedback(new RequestFailure(error)) ??
+      errorFeedback("Response not sent")!,
+  };
 }
 export type AttentionRequest =
   | PermissionRequest
@@ -885,7 +902,10 @@ export class RequestLifetimes {
     state: Readonly<import("./requests.ts").OperationState>,
     result?: unknown,
   ): void {
-    if (state.phase !== "succeeded" && state.phase !== "failed") return;
+    if (
+      state.phase !== "succeeded" && state.phase !== "failed" &&
+      state.phase !== "released"
+    ) return;
     const kind = state.method === "permission.reply"
       ? "permission"
       : state.method === "question.reply" || state.method === "question.reject"
@@ -905,6 +925,10 @@ export class RequestLifetimes {
         row.replyIntent = undefined;
         this.#changed();
       } else if (state.phase === "failed") {
+        row.replyIntent = undefined;
+        row.response = restoredReplyFailureResponse(intent.action, state.error);
+        this.#changed();
+      } else if (state.phase === "released") {
         row.replyIntent = undefined;
         row.response = undefined;
         this.#changed();

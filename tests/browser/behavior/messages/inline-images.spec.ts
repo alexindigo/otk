@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { basename } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import type { Page } from "@playwright/test";
+import type { ProjectOrderFrame } from "@otk/protocol";
 import { expect } from "../../fixtures/evidence.ts";
 import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
-import { openSession } from "../../fixtures/wire.ts";
+import { openSession, wire } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/attention.ts";
 import { revealAcquired, settledNativeReply } from "../../pages/transcript.ts";
 import {
@@ -432,3 +434,224 @@ test("messages.sent-image-uses-stored-bytes-after-reload-and-in-second-tab", {
     expect(await (await page.request.get(endpoint.href)).body()).toEqual(png);
   }
 });
+
+test(
+  "messages.inline-image-allow-folder-session",
+  { tag: "@messages" },
+  async ({ isolatedState: state, page }) => {
+    const f = await openImages(state, page);
+    await showReply(state, page, f.reasons);
+    await expect(
+      page.getByRole("img", { name: "Shared mockup: Outside allowed folders" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("img", { name: "Beam revision: Not found" }),
+    ).toBeVisible();
+    await expect(
+      page.getByRole("img", { name: "Notes: Not an image" }),
+    ).toBeVisible();
+
+    // Only the "outside" card shows the Allow folder menu trigger.
+    const allowTriggers = page.getByRole("button", {
+      name: /^Allow folder for /,
+    });
+    await expect(allowTriggers).toHaveCount(1);
+    const trigger = page.getByRole("button", {
+      name: "Allow folder for Shared mockup",
+    });
+    await trigger.click();
+
+    const menu = page.getByRole("menu", { name: "Allow folder" });
+    await expect(menu).toBeVisible();
+    await expect(menu.getByText("~/Downloads", { exact: true })).toBeVisible();
+    await expect(
+      menu.getByRole("menuitem", { name: "This session", exact: true }),
+    ).toBeEnabled();
+    await expect(
+      menu.getByRole("menuitem", { name: "This project", exact: true }),
+    ).toBeEnabled();
+    await expect(
+      menu.getByRole("menuitem", { name: "This program", exact: true }),
+    ).toBeDisabled();
+    await expect(
+      menu.getByRole("menuitem", { name: "All sessions", exact: true }),
+    ).toBeEnabled();
+
+    // Choosing "This session" immediately renders the image without reload.
+    await menu.getByRole("menuitem", { name: "This session", exact: true })
+      .click();
+    const rendered = await revealImage(page, "Shared mockup");
+    await expect(rendered).toHaveJSProperty("naturalWidth", 320);
+
+    // Persists across reload and supports zoom + Open in new tab + local-file route.
+    await page.reload();
+    const afterReload = await revealImage(page, "Shared mockup");
+    await expect(afterReload).toHaveJSProperty("naturalWidth", 320);
+    await page.getByRole("button", { name: "Open image: Shared mockup" })
+      .click();
+    const dialog = page.getByRole("dialog", { name: "outside.png" });
+    await expect(dialog).toBeVisible();
+    await expect(
+      dialog.getByRole("button", { name: "Open in new tab", exact: true }),
+    ).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(dialog).toBeHidden();
+
+    const localFile = await page.request.get(`${state.url}/api/local-file`, {
+      params: { session: f.id, path: "~/Downloads/outside.png" },
+    });
+    expect(localFile.status()).toBe(200);
+    expect(localFile.headers()["content-type"]).toBe("image/png");
+
+    // Another session in the same project stays blocked for a session-scoped grant.
+    const sibling = await state.native<{ id: string }>("/session", "POST", {
+      title: "Sibling blocked session",
+    });
+    await openSession(state, page, sibling.id);
+    await showReply(state, page, "![Shared mockup](~/Downloads/outside.png)");
+    await expect(
+      page.getByRole("img", { name: "Shared mockup: Outside allowed folders" }),
+    ).toBeVisible();
+  },
+);
+
+test(
+  "messages.inline-image-allow-folder-scopes",
+  { tag: "@messages" },
+  async ({ isolatedState: state, page }) => {
+    const parent = join(dirname(state.directory), "allow-folder-scopes");
+    const siblingDir = join(parent, "peer-in-program");
+    const unrelatedDir = join(parent, "unrelated-project");
+    await mkdir(siblingDir, { recursive: true });
+    await mkdir(unrelatedDir, { recursive: true });
+
+    const png = samplePng(120, 80, 0).toString("base64");
+    await state.controller.call("writeHomeFiles", {
+      lease: state.lease.lease,
+      files: {
+        "ScopeProject/proj.png": png,
+        "ScopeProgram/prog.png": png,
+        "ScopeAll/global.png": png,
+      },
+    });
+
+    await state.product("projects.add", { directory: state.directory });
+    await state.product("projects.add", { directory: siblingDir });
+    await state.product("projects.add", { directory: unrelatedDir });
+
+    const stream = await wire(page);
+    const primarySession = await state.product("session.create", {
+      directory: state.directory,
+      title: "Scope primary",
+    });
+    await openSession(state, page, primarySession.id);
+
+    const orderFrame = () =>
+      stream.received.filter((frame) => frame.t === "projects.order").at(-1) as
+        | ProjectOrderFrame
+        | undefined;
+    await expect.poll(() => {
+      const dirs = new Set(
+        orderFrame()?.projects.flatMap((row) => row.directories) ?? [],
+      );
+      return dirs.has(state.directory) && dirs.has(siblingDir) &&
+        dirs.has(unrelatedDir);
+    }).toBe(true);
+
+    const projectIdFor = (dir: string) =>
+      orderFrame()!.projects.find((row) => row.directories.includes(dir))!.id;
+    await state.product("programs.create", {
+      name: "Studio",
+      projects: [projectIdFor(state.directory), projectIdFor(siblingDir)],
+    });
+
+    await showReply(
+      state,
+      page,
+      [
+        "![Project scoped](~/ScopeProject/proj.png)",
+        "![Program scoped](~/ScopeProgram/prog.png)",
+        "![All scoped](~/ScopeAll/global.png)",
+      ].join("\n\n"),
+    );
+
+    const grantFromMenu = async (alt: string, label: string) => {
+      await page.getByRole("button", { name: `Allow folder for ${alt}` })
+        .click();
+      const menu = page.getByRole("menu", { name: "Allow folder" });
+      await expect(menu).toBeVisible();
+      await expect(
+        menu.getByRole("menuitem", { name: "This program", exact: true }),
+      ).toBeEnabled();
+      await menu.getByRole("menuitem", { name: label, exact: true }).click();
+      await expect(await revealImage(page, alt)).toHaveJSProperty(
+        "naturalWidth",
+        120,
+      );
+    };
+
+    await grantFromMenu("Project scoped", "This project");
+    await grantFromMenu("Program scoped", "This program");
+    await grantFromMenu("All scoped", "All sessions");
+
+    // Another session in the same project sees project-scoped image immediately.
+    const sameProjectSession = await state.product("session.create", {
+      directory: state.directory,
+      title: "Same project check",
+    });
+    await openSession(state, page, sameProjectSession.id);
+    await showReply(state, page, "![Project scoped](~/ScopeProject/proj.png)");
+    await expect(await revealImage(page, "Project scoped")).toHaveJSProperty(
+      "naturalWidth",
+      120,
+    );
+
+    // Sibling project in same program sees program-scoped image, NOT project-scoped.
+    const siblingSession = await state.product("session.create", {
+      directory: siblingDir,
+      title: "Program sibling check",
+    });
+    await openSession(state, page, siblingSession.id);
+    await showReply(
+      state,
+      page,
+      [
+        "![Project scoped](~/ScopeProject/proj.png)",
+        "![Program scoped](~/ScopeProgram/prog.png)",
+      ].join("\n\n"),
+    );
+    await expect(await revealImage(page, "Program scoped")).toHaveJSProperty(
+      "naturalWidth",
+      120,
+    );
+    await expect(
+      page.getByRole("img", {
+        name: "Project scoped: Outside allowed folders",
+      }),
+    ).toBeVisible();
+
+    // Unrelated project outside program sees all-scoped image, NOT program-scoped.
+    const unrelatedSession = await state.product("session.create", {
+      directory: unrelatedDir,
+      title: "Unrelated project check",
+    });
+    await openSession(state, page, unrelatedSession.id);
+    await showReply(
+      state,
+      page,
+      [
+        "![Program scoped](~/ScopeProgram/prog.png)",
+        "![All scoped](~/ScopeAll/global.png)",
+      ].join("\n\n"),
+    );
+    await expect(await revealImage(page, "All scoped")).toHaveJSProperty(
+      "naturalWidth",
+      120,
+    );
+    await expect(
+      page.getByRole("img", {
+        name: "Program scoped: Outside allowed folders",
+      }),
+    ).toBeVisible();
+  },
+);

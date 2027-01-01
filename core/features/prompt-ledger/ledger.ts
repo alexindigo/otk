@@ -497,6 +497,13 @@ export function admitKnownLedgerSession(input: {
 /** The Prompt Ledger: the one owner of every prompt after Send. The store
  * holds custody; the scheduler decides; adapters only report facts. The sets
  * below track work in flight, never the prompt or its state. */
+export function isFencedPendingActive(
+  expiresAt: number | undefined,
+  now: number,
+): boolean {
+  return expiresAt !== undefined && now <= expiresAt;
+}
+
 export class PromptLedger implements FrameSource {
   readonly #store: PromptLedgerStore<LedgerState>;
   readonly #stop = new AbortController();
@@ -508,6 +515,12 @@ export class PromptLedger implements FrameSource {
   readonly #runs = new Map<string, boolean>();
   /** Sessions with a handoff started and not yet answered. */
   readonly #handing = new Set<string>();
+  readonly #stopping = new Map<string, number>();
+  readonly #fencedPending = new Map<string, Map<string, number>>();
+  readonly #handoffAbort = new Map<string, AbortController>();
+  readonly #handoffTasks = new Map<string, Promise<void>>();
+  readonly #handoffReason = new Map<string, "stop" | "recall">();
+  readonly #handoffMessage = new Map<string, string>();
   readonly #observing = new Map<string, boolean>();
   readonly #generations = new Map<string, string>();
   readonly #hydrated = new Map<string, string>();
@@ -929,6 +942,13 @@ export class PromptLedger implements FrameSource {
 
   close(): void {
     this.#stop.abort();
+    for (const controller of this.#handoffAbort.values()) controller.abort();
+    this.#stopping.clear();
+    this.#fencedPending.clear();
+    this.#handoffAbort.clear();
+    this.#handoffTasks.clear();
+    this.#handoffReason.clear();
+    this.#handoffMessage.clear();
     for (const timer of this.#rechecks.values()) clearTimeout(timer);
     this.#rechecks.clear();
     this.#recheckAttempts.clear();
@@ -1128,7 +1148,7 @@ export class PromptLedger implements FrameSource {
           profile: await sha256(branchScope.profile),
         };
         return localWrite(ctx, (tx) => {
-          const state = this.#store.admit({
+          let state = this.#store.admit({
             ...scope(input),
             messageID: input.messageID,
             intent:
@@ -1148,6 +1168,22 @@ export class PromptLedger implements FrameSource {
               "request.conflict",
               "That prompt identity already has different input.",
             );
+          }
+          const fenced = this.#consumeFencedPending(
+            input.sessionID,
+            input.messageID,
+          );
+          if (
+            (this.#stopping.has(input.sessionID) || fenced) &&
+            ledgerLocal(state)
+          ) {
+            const row = this.#store.get(input.sessionID, input.messageID)!;
+            const stop = {
+              type: "stopped",
+              reason: stoppedBeforeStart,
+            } as const;
+            this.#write(row, stop, tx);
+            state = ledgerTransition(state, stop);
           }
           this.withdrawAutomation(input.sessionID, {}, tx);
           db.afterCommit(
@@ -1251,28 +1287,51 @@ export class PromptLedger implements FrameSource {
         }
         // A replayed Recall finds its own completed withdrawal.
         if (current.every(recalledAlready)) return { recalled: true };
+        const wait = <T>(work: Promise<T>) =>
+          ctx.execution?.wait?.(work) ?? work;
+        const inFlight = current.filter((row) =>
+          row.state.phase === "handed" && row.state.evidence === "in-flight"
+        ).map((row) => row.messageID);
+        if (inFlight.length) {
+          const task = this.#handoffTasks.get(target.sessionID);
+          if (task) {
+            if (
+              target.messages.includes(
+                this.#handoffMessage.get(target.sessionID) ?? "",
+              )
+            ) {
+              if (!this.#handoffReason.has(target.sessionID)) {
+                this.#handoffReason.set(target.sessionID, "recall");
+              }
+              this.#handoffAbort.get(target.sessionID)?.abort(
+                new DOMException("Recalled before start", "AbortError"),
+              );
+            }
+            await wait(task);
+          }
+          current = rows();
+          if (current.every(recalledAlready)) return { recalled: true };
+        }
         const pending = current.filter((row) =>
-          row.state.phase === "accepted" && this.#recallable(row)
+          row.state.phase === "accepted" && this.#recallable(row) ||
+          row.state.phase === "unknown" && inFlight.includes(row.messageID)
         );
-        if (pending.length && current.length === 1) {
-          const wait = <T>(work: Promise<T>) =>
-            ctx.execution?.wait?.(work) ?? work;
-          await wait(this.#withdrawNative(pending[0]));
-          return localWrite(
-            ctx,
-            () => ({ recalled: rows().every(recalledAlready) }),
-            recalled,
-          );
+        for (const row of pending) await wait(this.#withdrawNative(row));
+        current = rows();
+        if (current.every(recalledAlready)) {
+          return localWrite(ctx, () => ({ recalled: true }), recalled);
         }
         return localWrite(ctx, (tx) => {
-          current = rows();
+          current = rows().filter((row) => !recalledAlready(row));
           if (
             current.some((row) =>
-              !this.#recallable(row) || row.state.phase === "accepted"
+              !this.#recallable(row) || row.state.phase === "accepted" ||
+              row.state.phase === "handed"
             )
           ) return { recalled: false };
           for (const row of current) {
             this.#write(row, { type: "withdrawn", by: "recall" }, tx);
+            this.#fencedPending.get(target.sessionID)?.delete(row.messageID);
           }
           this.#after(
             tx,
@@ -1329,8 +1388,51 @@ export class PromptLedger implements FrameSource {
    * and cancel native pending prompts by exact ID (promotion may win). The
    * input stays for the normal durable Recall handoff. Runs inside the
    * session's own native effect, so it does not take the ledger lane. */
-  async stopPending(id: string): Promise<void> {
-    this.withdrawAutomation(id);
+  beginStop(id: string, pendingMessageIDs?: readonly string[]): void {
+    const previous = this.#stopping.get(id) ?? 0;
+    this.#stopping.set(id, previous + 1);
+    try {
+      const now = Date.now();
+      for (const [session, pending] of this.#fencedPending) {
+        for (const [message, expiry] of pending) {
+          if (!isFencedPendingActive(expiry, now)) pending.delete(message);
+        }
+        if (!pending.size) this.#fencedPending.delete(session);
+      }
+      const pending = this.#fencedPending.get(id) ?? new Map<string, number>();
+      for (const message of pendingMessageIDs ?? []) {
+        const row = this.#store.get(id, message);
+        if (!row || !ledgerFinal(row.state)) pending.set(message, now + 30_000);
+      }
+      if (pending.size) this.#fencedPending.set(id, pending);
+      for (const row of this.#store.live(id)) {
+        this.#cancelRecheck(blockKey(id, row.messageID));
+      }
+      this.withdrawAutomation(id);
+      this.#abortHandoff(id, "stop");
+    } catch (error) {
+      if (previous > 0) this.#stopping.set(id, previous);
+      else this.#stopping.delete(id);
+      throw error;
+    }
+  }
+
+  #abortHandoff(id: string, reason: "stop" | "recall"): void {
+    const controller = this.#handoffAbort.get(id);
+    if (!controller) return;
+    this.#handoffReason.set(id, reason);
+    controller.abort(new DOMException("Stopped before start", "AbortError"));
+  }
+
+  #consumeFencedPending(id: string, message: string): boolean {
+    const pending = this.#fencedPending.get(id);
+    const expiry = pending?.get(message);
+    pending?.delete(message);
+    if (!pending?.size) this.#fencedPending.delete(id);
+    return isFencedPendingActive(expiry, Date.now());
+  }
+
+  #stopLocal(id: string): void {
     const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
     this.#store.db.write((tx) => {
       for (const row of this.#store.live(id)) {
@@ -1338,11 +1440,64 @@ export class PromptLedger implements FrameSource {
       }
       this.#after(tx, id);
     });
+  }
+
+  async stopPending(
+    id: string,
+    pendingMessageIDs?: readonly string[],
+  ): Promise<void> {
+    const ownsBarrier = !this.#stopping.has(id);
+    if (ownsBarrier) this.beginStop(id, pendingMessageIDs);
+    try {
+      this.withdrawAutomation(id);
+      this.#stopLocal(id);
+      const inFlight = this.#handoffMessage.get(id);
+      this.#abortHandoff(id, "stop");
+      await this.#handoffTasks.get(id);
+      this.#stopLocal(id);
+      await this.#cancelNativePendingForStop(id, inFlight);
+    } finally {
+      if (ownsBarrier) this.finishStop(id);
+    }
+  }
+
+  async #cancelNativePendingForStop(
+    id: string,
+    inFlight?: string,
+    sweep = false,
+  ): Promise<void> {
+    const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
     for (const row of this.#store.live(id)) {
-      if (row.state.phase === "accepted" && this.#recallable(row)) {
-        await this.#withdrawNative(row, stop, false);
+      if (
+        row.state.phase === "accepted" && this.#recallable(row) ||
+        row.state.phase === "unknown" && (row.messageID === inFlight ||
+            sweep && this.#fencedPending.get(id)?.has(row.messageID))
+      ) {
+        try {
+          await this.#withdrawNative(row, stop, false);
+        } catch (cause) {
+          this.diagnostic(cause);
+        }
       }
     }
+  }
+
+  async sweepPendingAfterAbort(id: string): Promise<void> {
+    await this.#handoffTasks.get(id);
+    this.#stopLocal(id);
+    await this.#cancelNativePendingForStop(id, undefined, true);
+  }
+
+  finishStop(id: string): void {
+    const remaining = (this.#stopping.get(id) ?? 1) - 1;
+    if (remaining > 0) this.#stopping.set(id, remaining);
+    else this.#stopping.delete(id);
+    const pending = this.#fencedPending.get(id);
+    for (const message of pending?.keys() ?? []) {
+      if (this.#store.get(id, message)) pending!.delete(message);
+    }
+    if (!pending?.size) this.#fencedPending.delete(id);
+    if (!this.#stopping.has(id) && this.#sessions.has(id)) this.#pulse(id);
   }
 
   #unpack(row: Row): OutboxInput {
@@ -1699,6 +1854,7 @@ export class PromptLedger implements FrameSource {
   }
 
   #pulse(id: string): void {
+    if (this.#stopping.has(id)) return;
     if (!this.#lane || !this.#sessions.has(id) || this.#stop.signal.aborted) {
       return;
     }
@@ -1740,6 +1896,7 @@ export class PromptLedger implements FrameSource {
 
   /** Re-run the decision for every live record of one session. */
   async #advance(id: string): Promise<void> {
+    if (this.#stopping.has(id)) return;
     const signal = this.#stop.signal;
     signal.throwIfAborted();
     const instance = this.index.projectInstance(id);
@@ -1755,6 +1912,7 @@ export class PromptLedger implements FrameSource {
     if (connected && target && target.available !== false) {
       await this.#hydrateForGeneration(id, instance, target, signal);
       signal.throwIfAborted();
+      if (this.#stopping.has(id)) return;
       for (const row of this.#store.live(id)) this.#observe(row, target);
     }
     const hydrateMs = performance.now() - hydrateStart;
@@ -1800,8 +1958,19 @@ export class PromptLedger implements FrameSource {
           else this.#apply(row, { type: "hold", reason: "session-operation" });
           continue;
         }
+        if (this.#stopping.has(id)) return;
         this.#handing.add(id);
-        void this.#handoff(row, decision.mode, target, delivery, hydrateMs)
+        const controller = new AbortController();
+        this.#handoffAbort.set(id, controller);
+        this.#handoffMessage.set(id, row.messageID);
+        const task = this.#handoff(
+          row,
+          decision.mode,
+          target,
+          delivery,
+          hydrateMs,
+          controller.signal,
+        )
           .catch(
             (cause) => {
               const latest = row.automation &&
@@ -1812,12 +1981,19 @@ export class PromptLedger implements FrameSource {
               if (!this.#stop.signal.aborted) this.diagnostic(cause);
             },
           ).finally(() => {
+            if (this.#handoffAbort.get(id) === controller) {
+              this.#handoffAbort.delete(id);
+              this.#handoffTasks.delete(id);
+              this.#handoffReason.delete(id);
+              this.#handoffMessage.delete(id);
+            }
             this.#handing.delete(id);
             if (!this.hasPending(id)) {
               for (const listener of this.#settlementListeners) listener(id);
             }
             this.#pulse(id);
           });
+        this.#handoffTasks.set(id, task.then(() => {}, () => {}));
         return;
       }
     }
@@ -1829,8 +2005,37 @@ export class PromptLedger implements FrameSource {
     _initialTarget: SessionTarget,
     _initialDelivery: PromptDeliveryCapability,
     hydrateMs = 0,
+    handoffAbortSignal: AbortSignal = this.#stop.signal,
   ): Promise<void> {
-    const signal = this.#stop.signal, id = row.sessionID;
+    const signal = AbortSignal.any([this.#stop.signal, handoffAbortSignal]),
+      id = row.sessionID;
+    let attempted = false;
+    let settled = false;
+    let handed: Row | undefined;
+    let resolvedDelivery = _initialDelivery;
+    const cancelHandoff = (cause: unknown): void => {
+      if (settled || this.#stop.signal.aborted) return;
+      const latest = this.#store.get(id, row.messageID);
+      if (!latest) return;
+      if (attempted) {
+        this.#apply(latest, failureFact(cause, true, resolvedDelivery));
+      } else {
+        if (handed) {
+          this.#apply(latest, {
+            type: "deferred",
+            reason: "session-operation",
+          });
+        }
+        const local = this.#store.get(id, row.messageID)!;
+        if (local.automation) this.#expireAutomation(local, true);
+        else if (
+          this.#handoffReason.get(id) === "stop" || this.#stopping.has(id)
+        ) {
+          this.#apply(local, { type: "stopped", reason: stoppedBeforeStart });
+        }
+      }
+      settled = true;
+    };
     const started = performance.now();
     const timings: HandoffTimings = {
       hydrateMs,
@@ -1927,9 +2132,9 @@ export class PromptLedger implements FrameSource {
             return;
           }
           const { target, delivery, reads } = resolved;
+          resolvedDelivery = delivery;
           const current = this.#store.get(id, row.messageID)!;
           if (!sameBranchAdmission(before, current)) return;
-          let handed: Row | undefined;
           const markHanded = () => {
             if (handed) return;
             const latest = this.#store.get(id, row.messageID);
@@ -1955,7 +2160,6 @@ export class PromptLedger implements FrameSource {
             handed = this.#store.get(id, row.messageID)!;
           };
           if (!deferredPreflight) markHanded();
-          let attempted = false;
           function observePrompt(progress: { code?: string }): void {
             if (progress.code === "prompt-attempted") attempted = true;
           }
@@ -1974,6 +2178,10 @@ export class PromptLedger implements FrameSource {
           const checkAtPost = async (
             snapshot?: ContentSession,
           ): Promise<void> => {
+            signal.throwIfAborted();
+            if (this.#stopping.has(id)) {
+              throw new DOMException("Stopped before start", "AbortError");
+            }
             if (snapshot && snapshot.id !== id) {
               throw new OperationFailure(
                 "rejected",
@@ -2051,6 +2259,12 @@ export class PromptLedger implements FrameSource {
                 },
                 beforeEffect: () => {
                   signal.throwIfAborted();
+                  if (this.#stopping.has(id)) {
+                    throw new DOMException(
+                      "Stopped before start",
+                      "AbortError",
+                    );
+                  }
                   checkAutomation();
                   if (this.rpc.migrating.isMigrating(id)) {
                     throw new OperationFailure(
@@ -2069,11 +2283,15 @@ export class PromptLedger implements FrameSource {
                 checkpoint: () => Promise.resolve(),
               }),
             );
-            signal.throwIfAborted();
+            if (this.#stop.signal.aborted) return;
             if (!handed) markHanded();
             fact = receiptFact(row.messageID, receipt);
           } catch (cause) {
-            if (signal.aborted) return;
+            if (this.#stop.signal.aborted) return;
+            if (handoffAbortSignal.aborted) {
+              cancelHandoff(cause);
+              return;
+            }
             if (
               cause instanceof OperationFailure &&
               cause.code === "prompt.branch-held"
@@ -2098,10 +2316,15 @@ export class PromptLedger implements FrameSource {
             this.#blockers.set(blockKey(id, row.messageID), blocker);
           }
           if (latest) this.#apply(latest, fact, rejection);
+          settled = true;
           this.#invalidAutomation.delete(blockKey(id, row.messageID));
           if (fact.type === "lost" || fact.type === "deferred") this.#pulse(id);
         },
       );
+    } catch (cause) {
+      if (handoffAbortSignal.aborted && !this.#stop.signal.aborted) {
+        cancelHandoff(cause);
+      } else throw cause;
     } finally {
       timings.totalMs = hydrateMs + performance.now() - started;
       const diagnostic = formatSlowHandoffDiagnostic({

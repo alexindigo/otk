@@ -93,6 +93,20 @@ export interface MergedPromptRecord extends PromptIdentity {
   into: string;
 }
 export type PromptRecord = LocalPromptRecord | MergedPromptRecord;
+
+export function canAdoptForRecall(
+  existing: PromptRecord | undefined,
+  session: string,
+): boolean {
+  return !existing || existing.session === session &&
+      (existing.phase === "sending" || existing.phase === "not-sent");
+}
+
+export function cancelableSendingPrompt(
+  record: PromptRecord | undefined,
+): record is LocalPromptRecord {
+  return !!record && record.phase === "sending" && !record.orphanSource;
+}
 export function promptTargetFromKey(key: string): Selection | undefined {
   const separator = key.indexOf("/");
   if (separator < 0) return;
@@ -253,6 +267,7 @@ export interface PromptRecords {
     lookup: (row: LocalPromptRecord) => Promise<SendEvidence>,
   ): Promise<"absent" | undefined>;
   edit(ids: string | readonly string[]): string | undefined;
+  cancelSending(ids: string | readonly string[]): string | undefined;
   recall(
     source: readonly LocalPromptRecord[],
     remove: () => Promise<RecallVerdict>,
@@ -733,6 +748,28 @@ export function createPromptRecords(options: {
     ) return;
     return moveToDraft(rows);
   }
+  function cancelSending(ids: string | readonly string[]): string | undefined {
+    const rows = [...new Set(typeof ids === "string" ? [ids] : ids)].map((id) =>
+      records.get(id)
+    );
+    const first = rows[0];
+    if (
+      !first ||
+      !rows.every((row): row is LocalPromptRecord =>
+        cancelableSendingPrompt(row) && row.session === first.session
+      )
+    ) return;
+    return moveToDraft(rows.map((row) => {
+      const {
+        envelope: _envelope,
+        legacy: _legacy,
+        unattempted: _unattempted,
+        reason: _reason,
+        ...clean
+      } = row;
+      return clean;
+    }));
+  }
   function moveToDraft(rows: LocalPromptRecord[]): string {
     const open = pickDraft(rows[0].session);
     const target = open ?? { ...rows.shift()!, phase: "draft" as const };
@@ -784,15 +821,25 @@ export function createPromptRecords(options: {
     if (
       !session ||
       source.some((row) =>
-        row.session !== session || records.has(row.messageID)
+        row.session !== session ||
+        !canAdoptForRecall(records.get(row.messageID), session)
       )
     ) return;
     const partition = custody(session);
-    const rows: LocalPromptRecord[] = source.map((row) => ({
-      ...row,
-      ...partition,
-      phase: "recalling",
-    }));
+    const rows: LocalPromptRecord[] = source.map((row) => {
+      const existing = records.get(row.messageID);
+      const retained = existing?.retainedFrom !== undefined
+        ? { retainedFrom: existing.retainedFrom }
+        : partition;
+      const {
+        envelope: _envelope,
+        legacy: _legacy,
+        unattempted: _unattempted,
+        reason: _reason,
+        ...clean
+      } = row;
+      return { ...clean, ...retained, phase: "recalling" };
+    });
     const next = new Map(records);
     for (const row of rows) next.set(row.messageID, row);
     commit(next);
@@ -832,6 +879,7 @@ export function createPromptRecords(options: {
     receipt,
     reconcile,
     edit,
+    cancelSending,
     recall,
     resumeRecall,
     get: (messageID: string) => records.get(messageID),

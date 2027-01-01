@@ -462,12 +462,12 @@ Deno.test("V2 selected idle dependencies refresh both old and new turns across b
       f.seed(`a${n}`, n * 10 + 2, "assistant", { cost: 1, tokens: zero });
     }
     await f.scan();
-    for (let n = 0; n < 4; n++) {
-      assertEquals(
-        final(`u${n}`),
-        false,
-      );
+    // Superseded turns u0..u2 are followed by subsequent user anchors (final: true);
+    // only tail turn u3 has no following boundary yet (final: false).
+    for (let n = 0; n < 3; n++) {
+      assertEquals(final(`u${n}`), true);
     }
+    assertEquals(final("u3"), false);
     const keys = ["i0", "i1", "i2", "i3"];
     for (let n = 0; n < 4; n++) f.seed(keys[n], n * 10 + 3, "idle");
     const retained = structuredClone(f.turns);
@@ -488,21 +488,23 @@ Deno.test("V2 selected idle dependencies refresh both old and new turns across b
     f.db.exec("DELETE FROM session_message WHERE type='idle'");
     f.sink.invalidate(id, 2, keys);
     await f.scan(keys);
-    for (let n = 0; n < 4; n++) {
-      assertEquals(
-        final(`u${n}`),
-        false,
-      );
+    for (let n = 0; n < 3; n++) {
+      assertEquals(final(`u${n}`), true);
     }
-    f.seed("moving", 3, "idle");
+    assertEquals(final("u3"), false);
+    f.seed("moving", 33, "idle");
     f.sink.invalidate(id, 3, ["moving"]);
     await f.scan(["moving"]);
-    assertEquals(f.turns.u0.state === "known" && f.turns.u0.final, true);
-    f.seed("moving", 13, "idle");
+    assertEquals(f.turns.u3.state === "known" && f.turns.u3.final, true);
+    f.seed("moving", 3, "idle");
     f.sink.invalidate(id, 4, ["moving"]);
     await f.scan(["moving"]);
-    assertEquals(f.turns.u0.state === "known" && f.turns.u0.final, false);
-    assertEquals(f.turns.u1.state === "known" && f.turns.u1.final, true);
+    assertEquals(f.turns.u3.state === "known" && f.turns.u3.final, false);
+    assertEquals(f.turns.u0.state === "known" && f.turns.u0.final, true);
+    f.seed("moving", 33, "idle");
+    f.sink.invalidate(id, 5, ["moving"]);
+    await f.scan(["moving"]);
+    assertEquals(f.turns.u3.state === "known" && f.turns.u3.final, true);
   } finally {
     await f.close();
   }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertExists, assertThrows } from "@std/assert";
 import * as store from "../mod.ts";
+import { clearUnpublishedDraftEdits } from "../features/saved-branches.ts";
 
 for (const first of ["outbox", "browser"] as const) {
   Deno.test(`exact revert has one saved copy when ${first} publishes first`, async () => {
@@ -409,6 +410,480 @@ Deno.test("saved branch storage reopens 50 MiB of distinct bounded chunks", asyn
       assertEquals(chunk.payload.at(-1), i & 255);
       assertEquals(chunk.last, i === count - 1);
     }
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("clearUnpublishedDraftEdits removes only incomplete published draft edits and chunks", async () => {
+  const path = Deno.makeTempDirSync({ prefix: "saved-branch-clear-" });
+  const db = new store.OtkDb(path, [store.savedBranchesMigrations], {
+    busyms: 0,
+  });
+  const scope = { principal: "alice", profile: "profile" };
+  try {
+    const saved = new store.SavedBranches(db);
+    // Published branch with 1 published record and 2 staged chunks of an abandoned draft edit.
+    saved.begin(scope, {
+      id: "published",
+      session: "branch-session",
+      boundary: "m1",
+      created: 10,
+      pending: false,
+      witness: "w1",
+    });
+    saved.append(
+      scope,
+      "published",
+      0,
+      "session",
+      0,
+      new Uint8Array([1, 2, 3]),
+      true,
+    );
+    saved.finalize(scope, "published", 1);
+    saved.append(
+      scope,
+      "published",
+      1,
+      "draft",
+      0,
+      new Uint8Array([10, 11]),
+      false,
+      undefined,
+      "edit-abandoned",
+    );
+    saved.append(
+      scope,
+      "published",
+      1,
+      "draft",
+      2,
+      new Uint8Array([12, 13]),
+      false,
+      undefined,
+      "edit-abandoned",
+    );
+
+    // Provisional branch with an incomplete draft must remain untouched.
+    saved.begin(scope, {
+      id: "provisional",
+      session: "branch-session",
+      boundary: "m2",
+      created: 11,
+      pending: true,
+      witness: "w2",
+    });
+    saved.append(
+      scope,
+      "provisional",
+      0,
+      "draft",
+      0,
+      new Uint8Array([20, 21]),
+      false,
+    );
+
+    // Retired branch must remain untouched.
+    saved.begin(scope, {
+      id: "retired",
+      session: "branch-session",
+      boundary: "m3",
+      created: 12,
+      pending: false,
+      witness: "w3",
+    });
+    saved.append(
+      scope,
+      "retired",
+      0,
+      "session",
+      0,
+      new Uint8Array([30]),
+      true,
+    );
+    saved.finalize(scope, "retired", 1);
+    saved.append(
+      scope,
+      "retired",
+      1,
+      "draft",
+      0,
+      new Uint8Array([31]),
+      false,
+      undefined,
+      "edit-retired",
+    );
+    saved.retire(scope, "retired", true);
+
+    assertEquals(clearUnpublishedDraftEdits(db, scope, "missing"), {
+      records: 0,
+      chunks: 0,
+    });
+    assertEquals(clearUnpublishedDraftEdits(db, scope, "provisional"), {
+      records: 0,
+      chunks: 0,
+    });
+    assertEquals(clearUnpublishedDraftEdits(db, scope, "retired"), {
+      records: 0,
+      chunks: 0,
+    });
+    assertEquals(clearUnpublishedDraftEdits(db, scope, "published"), {
+      records: 1,
+      chunks: 2,
+    });
+    // Second call is an idempotent no-op.
+    assertEquals(clearUnpublishedDraftEdits(db, scope, "published"), {
+      records: 0,
+      chunks: 0,
+    });
+
+    // Published record and manifest counts are intact.
+    const summary = saved.get(scope, "published")!;
+    assertEquals(summary.records, 1);
+    assertEquals(summary.bytes, 3);
+    assertEquals(
+      saved.chunk(scope, "published", 0, 0)?.payload,
+      new Uint8Array([1, 2, 3]),
+    );
+    assertEquals(
+      db.connection.prepare(
+        "SELECT count(*) AS n FROM saved_branch_records WHERE principal=? AND profile=? AND id=?",
+      ).get(scope.principal, scope.profile, "provisional")?.n,
+      1,
+    );
+    assertEquals(
+      db.connection.prepare(
+        "SELECT count(*) AS n FROM saved_branch_records WHERE principal=? AND profile=? AND id=?",
+      ).get(scope.principal, scope.profile, "retired")?.n,
+      2,
+    );
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("interrupted multi-chunk draft append does not reserve next ordinal and rejects mid-stream foreign edits", async () => {
+  const path = Deno.makeTempDirSync({ prefix: "saved-branch-draft-edit-" });
+  const open = () =>
+    new store.OtkDb(path, [store.savedBranchesMigrations], { busyms: 0 });
+  const scope = { principal: "alice", profile: "profile" };
+  const id = "published-branch";
+  let db = open();
+  try {
+    let saved = new store.SavedBranches(db);
+    saved.begin(scope, {
+      id,
+      session: "branch-session",
+      boundary: "m1",
+      created: 10,
+      pending: false,
+      witness: "stage",
+    });
+    saved.append(scope, id, 0, "session", 0, new Uint8Array([1, 2]), true);
+    saved.finalize(scope, id, 1);
+
+    // Abandoned multi-chunk draft edit: commits 2 non-final chunks then stops.
+    saved.append(
+      scope,
+      id,
+      1,
+      "draft",
+      0,
+      new Uint8Array([10, 11]),
+      false,
+      undefined,
+      "edit-abandoned",
+    );
+    saved.append(
+      scope,
+      id,
+      1,
+      "draft",
+      2,
+      new Uint8Array([12, 13]),
+      false,
+      undefined,
+      "edit-abandoned",
+    );
+    assertEquals(saved.get(scope, id)?.records, 1);
+    assertEquals(saved.get(scope, id)?.bytes, 2);
+    assertEquals(saved.chunk(scope, id, 1, 0), undefined);
+
+    // Mid-stream foreign edit (offset > 0) must be rejected without disturbing active staging.
+    assertThrows(
+      () =>
+        saved.append(
+          scope,
+          id,
+          1,
+          "draft",
+          4,
+          new Uint8Array([99]),
+          true,
+          undefined,
+          "edit-foreign",
+        ),
+      Error,
+      "Saved branch chunk out of order",
+    );
+    // Wrong offset from same edit must still be rejected.
+    assertThrows(
+      () =>
+        saved.append(
+          scope,
+          id,
+          1,
+          "draft",
+          3,
+          new Uint8Array([99]),
+          true,
+          undefined,
+          "edit-abandoned",
+        ),
+      Error,
+      "Saved branch chunk out of order",
+    );
+
+    // Failed offset=0 replacement (empty payload violates CHECK constraint) must roll back atomically.
+    assertThrows(() =>
+      saved.append(
+        scope,
+        id,
+        1,
+        "draft",
+        0,
+        new Uint8Array(0),
+        true,
+        undefined,
+        "edit-invalid",
+      )
+    );
+    assertEquals(
+      db.connection.prepare(
+        "SELECT edit, bytes FROM saved_branch_records WHERE principal=? AND profile=? AND id=? AND ordinal=1",
+      ).get(scope.principal, scope.profile, id),
+      { edit: "edit-abandoned", bytes: 4 },
+    );
+
+    // Simulate process restart / DB reopen after crash.
+    await db.close();
+    db = open();
+    saved = new store.SavedBranches(db);
+
+    // Fresh multi-chunk edit at offset=0 reclaims the abandoned staging atomically.
+    const partA = new Uint8Array([21, 22, 23]);
+    const partB = new Uint8Array([24, 25]);
+    saved.append(scope, id, 1, "draft", 0, partA, false, undefined, "edit-new");
+    // Late mid-stream chunk from the replaced edit must be rejected while edit-new is staged.
+    assertThrows(
+      () =>
+        saved.append(
+          scope,
+          id,
+          1,
+          "draft",
+          3,
+          new Uint8Array([99]),
+          true,
+          undefined,
+          "edit-abandoned",
+        ),
+      Error,
+      "Saved branch chunk out of order",
+    );
+    // Idempotent restart of the same edit ID from offset=0 succeeds cleanly.
+    saved.append(scope, id, 1, "draft", 0, partA, false, undefined, "edit-new");
+    saved.append(scope, id, 1, "draft", 3, partB, true, undefined, "edit-new");
+
+    assertEquals(saved.get(scope, id)?.records, 2);
+    assertEquals(saved.get(scope, id)?.bytes, 2 + 5);
+    assertEquals(saved.chunk(scope, id, 1, 0), {
+      type: "draft",
+      payload: partA,
+      last: false,
+    });
+    assertEquals(saved.chunk(scope, id, 1, 3), {
+      type: "draft",
+      payload: partB,
+      last: true,
+    });
+    // Late chunk after publication is rejected as out-of-order ordinal.
+    assertThrows(
+      () =>
+        saved.append(
+          scope,
+          id,
+          1,
+          "draft",
+          4,
+          new Uint8Array([99]),
+          true,
+          undefined,
+          "edit-abandoned",
+        ),
+      Error,
+      "Saved branch record out of order",
+    );
+
+    // Single-chunk fresh edit at offset=0 also reclaims an abandoned multi-chunk draft.
+    saved.append(
+      scope,
+      id,
+      2,
+      "draft",
+      0,
+      new Uint8Array([40, 41]),
+      false,
+      undefined,
+      "edit-abandoned-2",
+    );
+    const single = new Uint8Array([50, 51, 52, 53]);
+    saved.append(
+      scope,
+      id,
+      2,
+      "draft",
+      0,
+      single,
+      true,
+      undefined,
+      "edit-single",
+    );
+    assertEquals(saved.get(scope, id)?.records, 3);
+    assertEquals(saved.get(scope, id)?.bytes, 2 + 5 + 4);
+    assertEquals(saved.chunk(scope, id, 2, 0), {
+      type: "draft",
+      payload: single,
+      last: true,
+    });
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
+Deno.test("finishCapture adopts browser drafts over abandoned partial draft staging on winner", async () => {
+  const path = Deno.makeTempDirSync({ prefix: "saved-branch-adopt-" });
+  const db = new store.OtkDb(path, [store.savedBranchesMigrations], {
+    busyms: 0,
+  });
+  const scope = { principal: "alice", profile: "profile" };
+  const session = "branch-session", boundary = "m1";
+  const witness = JSON.stringify({
+    boundary,
+    stage: "stage-1",
+    epoch: "epoch",
+    ids: [boundary],
+    revisions: { m1: 1 },
+  });
+  try {
+    const saved = new store.SavedBranches(db);
+    saved.begin(scope, {
+      id: "winner",
+      session,
+      boundary,
+      created: 10,
+      pending: true,
+      witness,
+    });
+    saved.append(
+      scope,
+      "winner",
+      0,
+      "session",
+      0,
+      new Uint8Array([1, 2]),
+      true,
+    );
+    saved.finishCapture(scope, "winner", 1, 0);
+
+    // Leave an abandoned multi-chunk draft edit at ordinal = winner.records (1).
+    saved.append(
+      scope,
+      "winner",
+      1,
+      "draft",
+      0,
+      new Uint8Array([9, 9]),
+      false,
+      undefined,
+      "edit-abandoned",
+    );
+    saved.append(
+      scope,
+      "winner",
+      1,
+      "draft",
+      2,
+      new Uint8Array([9, 9]),
+      false,
+      undefined,
+      "edit-abandoned",
+    );
+
+    // Losing capture has 2 complete browser drafts to adopt onto winner.
+    saved.begin(scope, {
+      id: "browser",
+      session,
+      boundary,
+      created: 11,
+      pending: true,
+      witness,
+    });
+    const draft1 = new Uint8Array([10, 11, 12]);
+    const draft2 = new Uint8Array([20, 21]);
+    saved.append(
+      scope,
+      "browser",
+      0,
+      "draft",
+      0,
+      draft1.subarray(0, 2),
+      false,
+    );
+    saved.append(scope, "browser", 0, "draft", 2, draft1.subarray(2), true);
+    saved.append(scope, "browser", 1, "draft", 0, draft2, true);
+
+    const adopted = saved.finishCapture(scope, "browser", 2, 2);
+    assertEquals(adopted.id, "winner");
+    assertEquals(adopted.records, 3);
+    assertEquals(adopted.bytes, 2 + draft1.length + draft2.length);
+    assertEquals(saved.chunk(scope, "winner", 1, 0), {
+      type: "draft",
+      payload: draft1.subarray(0, 2),
+      last: false,
+    });
+    assertEquals(saved.chunk(scope, "winner", 1, 2), {
+      type: "draft",
+      payload: draft1.subarray(2),
+      last: true,
+    });
+    assertEquals(saved.chunk(scope, "winner", 2, 0), {
+      type: "draft",
+      payload: draft2,
+      last: true,
+    });
+
+    // Late mid-stream chunk from the abandoned edit is cleanly rejected.
+    assertThrows(
+      () =>
+        saved.append(
+          scope,
+          "winner",
+          1,
+          "draft",
+          4,
+          new Uint8Array([99]),
+          true,
+          undefined,
+          "edit-abandoned",
+        ),
+      Error,
+      "Saved branch record out of order",
+    );
   } finally {
     await db.close();
     Deno.removeSync(path, { recursive: true });

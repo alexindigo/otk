@@ -7,8 +7,10 @@ import {
 } from "@std/assert";
 import {
   createDirectoryCatalogs,
+  hasReadyDisplayCatalogUpdate,
   heldCatalogKinds,
   isRetainedStaleCatalog,
+  preserveRetainedKindsOnSnapshot,
   staleCatalogValuesForRefresh,
 } from "../directory-catalogs.ts";
 import { createCatalogCodecs, OperationFailure } from "@otk/protocol";
@@ -451,6 +453,145 @@ Deno.test("transient native.unavailable watch failure keeps inline failed state 
   assertEquals(notices, []);
   regular.release();
   owner.stop();
+});
+
+Deno.test("2.453b: preserveRetainedKindsOnSnapshot keeps retained supported choices omitted from a transient header", () => {
+  const live = retainedChoices("Cached");
+  const retained = staleCatalogValuesForRefresh(live)!;
+  const transientValues: DirectoryCatalog["values"] = {
+    commands: { state: "digesting", revision: 1 },
+  };
+  const preserved = preserveRetainedKindsOnSnapshot(
+    retained,
+    transientValues,
+    (kind) => kind === "models" || kind === "agents",
+  );
+  assertEquals(preserved.models, {
+    state: "digesting",
+    revision: 0,
+    value: live.values.models!.value,
+  });
+  assertEquals(preserved.agents, {
+    state: "digesting",
+    revision: 0,
+    value: live.values.agents!.value,
+  });
+  assertEquals(preserved.commands, { state: "digesting", revision: 1 });
+  // Unsupported kinds are not preserved.
+  const modelsOnly = preserveRetainedKindsOnSnapshot(
+    retained,
+    transientValues,
+    (kind) => kind === "models",
+  );
+  assertEquals(modelsOnly.models?.value, live.values.models!.value);
+  assertEquals(modelsOnly.agents, undefined);
+  // Live (non-stale) previous catalogs do not override explicit omissions.
+  assertEquals(
+    preserveRetainedKindsOnSnapshot(live, transientValues, () => true),
+    transientValues,
+  );
+});
+
+Deno.test("2.453b: initialCatalog, transient snapshot preservation, seedFromInitial, and onCatalogReady work together", async () => {
+  const cached = staleCatalogValuesForRefresh(retainedChoices("Cached"))!;
+  const saved: DirectoryCatalog[] = [];
+  let seeded: DirectoryCatalog | undefined = cached;
+  const watches: ReturnType<typeof Promise.withResolvers<DirectoryCatalog>>[] =
+    [];
+  const owner = createDirectoryCatalogs({
+    watch() {
+      const watch = Promise.withResolvers<DirectoryCatalog>();
+      watches.push(watch);
+      return { result: watch.promise, release() {} };
+    },
+    demand: () => Promise.resolve(),
+    refresh: () => Promise.resolve(),
+    codecs: createCatalogCodecs(),
+    supportsChoice: (kind) => kind === "models" || kind === "agents",
+    initialCatalog: (directory) => directory === "/p" ? seeded : undefined,
+    onCatalogReady: (_directory, catalog) => saved.push(catalog),
+  });
+  const lease = owner.acquire("/p");
+  try {
+    // Frame 0 starts with cached display models/agents in refreshing state.
+    assertEquals(lease.view("models").state, {
+      tag: "refreshing",
+      value: cached.values.models!.value!,
+    });
+    assertEquals(lease.view("agents").state, {
+      tag: "refreshing",
+      value: cached.values.agents!.value!,
+    });
+    assertEquals(heldCatalogKinds(lease.state.catalog, ["models"]), undefined);
+    assertEquals(saved.length, 0);
+
+    // Transient snapshot header omits models/agents: retained values stay painted!
+    watches[0].resolve({
+      directory: "/p",
+      generation: "g2",
+      revision: 1,
+      paths: { style: "posix", separator: "/" },
+      values: { commands: { state: "digesting", revision: 1 } },
+    });
+    await lease.ready();
+    assertEquals(lease.view("models").state, {
+      tag: "refreshing",
+      value: cached.values.models!.value!,
+    });
+    assertEquals(lease.view("agents").state, {
+      tag: "refreshing",
+      value: cached.values.agents!.value!,
+    });
+    assertEquals(saved.length, 0);
+
+    // Live chunk makes agents ready and triggers onCatalogReady.
+    owner.receive({
+      t: "catalog.chunk",
+      directory: "/p",
+      instance: "host",
+      generation: "g2",
+      revision: 2,
+      transfer: "agents-1",
+      kind: "agents",
+      part: 0,
+      last: true,
+      items: [{ name: "Live Agent", primary: true, mention: true }],
+    });
+    assertEquals(lease.view("agents").state.tag, "ready");
+    assertEquals(saved.length, 1);
+    assertEquals(
+      hasReadyDisplayCatalogUpdate(cached, lease.state.catalog),
+      true,
+    );
+
+    // seedFromInitial hydrates an acquired directory that started before IDB resolved.
+    seeded = undefined;
+    const late = owner.acquire("/late");
+    assertEquals(late.state.catalog, undefined);
+    seeded = staleCatalogValuesForRefresh(retainedChoices("Late", "/late"))!;
+    const lateOwner = createDirectoryCatalogs({
+      watch: () => ({
+        result: Promise.withResolvers<DirectoryCatalog>().promise,
+        release() {},
+      }),
+      demand: () => Promise.resolve(),
+      refresh: () => Promise.resolve(),
+      codecs: createCatalogCodecs(),
+      initialCatalog: (dir) => dir === "/late" ? seeded : undefined,
+    });
+    seeded = undefined;
+    const lateLease = lateOwner.acquire("/late");
+    assertEquals(lateLease.state.catalog, undefined);
+    seeded = staleCatalogValuesForRefresh(retainedChoices("Late", "/late"))!;
+    lateOwner.seedFromInitial?.();
+    assertEquals(lateLease.view("models").state.tag, "refreshing");
+    lateLease.release();
+    lateOwner.stop();
+    late.release();
+  } finally {
+    lease.release();
+    owner.stop();
+  }
 });
 
 Deno.test("a completed catalog kind survives replayed metadata and chunks at its revision", async () => {

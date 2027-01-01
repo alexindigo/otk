@@ -13,6 +13,7 @@ import {
   type TranscriptInteraction,
   type TranscriptReply,
   type TranscriptState,
+  type TurnPathCollapseState,
 } from "@otk/client";
 import type { Message, Part, Preferences } from "@otk/protocol";
 import type { PartPresentation } from "../registries/renderers.ts";
@@ -29,6 +30,26 @@ export interface RenderableTranscriptRows {
   /** Each shown gap marker's run of gap keys, newest first. */
   gapRuns: Map<string, readonly string[]>;
   showOlder: boolean;
+}
+
+export function transcriptRowMeasurementKey(input: {
+  key: string;
+  isGap: boolean;
+  recordRevision: number;
+  completionRevision: number;
+  collapse: TurnPathCollapseState;
+}): string {
+  if (input.isGap) return input.key;
+  const fold = input.collapse.folds.get(input.key);
+  if (fold) {
+    return `${input.key}:fold:${fold.rowKeys.length}:${fold.actions}:${fold.errors}`;
+  }
+  const leading = input.collapse.leadingWork.get(input.key);
+  const settled = input.collapse.settledReplies.has(input.key) ? 1 : 0;
+  const leadingTag = leading
+    ? `${leading.rowKeys.length}:${leading.stops.length}`
+    : "0";
+  return `${input.key}:${input.recordRevision}:${input.completionRevision}:${settled}:${leadingTag}`;
 }
 
 export function stagedRevertRevealKey(

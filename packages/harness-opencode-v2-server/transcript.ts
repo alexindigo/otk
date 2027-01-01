@@ -94,13 +94,19 @@ import {
 } from "./request-retention.ts";
 import {
   liveTurnSelection,
+  MAX_NEWEST_TURN_ROWS,
+  newestTurnRawLimit,
   type PrefetchInput,
   type PrefetchPage,
+  shouldExpandNewestTurnPage,
   type TranscriptFacts,
   type TranscriptInput,
   TranscriptReads,
 } from "./transcript-reads.ts";
-import { isTurnAnchorMessage } from "./turn-anchor.ts";
+import {
+  isTurnAnchorMessage,
+  syntheticSourceFromMetadata,
+} from "./turn-anchor.ts";
 import type {
   NativeHead,
   NativeHeadInput,
@@ -136,6 +142,12 @@ interface Baseline {
    * snapshot/facts reads so stale pre-await `metadata.openTurn` cannot
    * overwrite a newer live execution-end or turn-opening event. */
   openTurnRevision?: number;
+  /** Most recent assistant header for `openTurn` so live superseding turn
+   * anchors can settle its `runStatus` to `"done"` without a reload. */
+  lastTurnAssistant?: {
+    turnID: string;
+    message: Extract<Message, { role: "assistant" }>;
+  };
   contexts: Map<string, MessageContext>;
   questionWatch?: QuestionTurnWatch;
   /** Monotone API presentation frontier; events never scan acquired history. */
@@ -149,6 +161,57 @@ interface CursorPrefetch {
   session: string;
   controller: AbortController;
   promise: Promise<PrefetchPage | undefined>;
+}
+
+/** Resolve the native page read size for a transcript page request, preserving
+ * an expanded newest-turn window across `reuse` continuations so overflowed
+ * native prefixes are never skipped. */
+export function resolveNativePageLimit(
+  token?: Pick<Cursor, "reuse" | "nativeLimit">,
+): number {
+  return token?.reuse && token.nativeLimit &&
+      token.nativeLimit > MESSAGE_PAGE_SIZE
+    ? Math.min(token.nativeLimit, MAX_NEWEST_TURN_ROWS)
+    : MESSAGE_PAGE_SIZE;
+}
+
+/** Whether `candidate` is at least as recent as `existing` for the same open
+ * turn, preventing older-page reads or stale snapshots from regressing
+ * `lastTurnAssistant` to an earlier step. */
+export function shouldReplaceLastTurnAssistant(
+  existing: Extract<Message, { role: "assistant" }> | undefined,
+  candidate: Extract<Message, { role: "assistant" }>,
+): boolean {
+  if (!existing || existing.id === candidate.id) return true;
+  return compareMessages(candidate, existing) >= 0;
+}
+
+/** Build a header-only settled assistant upsert when a live subsequent turn
+ * anchor (`synthetic` `shell`/`subagent` or `user`) supersedes a completed
+ * assistant turn without an intervening `idle` record. */
+export function buildSettledTurnHeader(
+  lastAssistant: Extract<Message, { role: "assistant" }>,
+  previousTurnID: string,
+  settledAt: number,
+): Extract<Message, { role: "assistant" }> | undefined {
+  if (
+    lastAssistant.runStatus?.state === "done" ||
+    lastAssistant.runStatus?.state === "retrying"
+  ) return undefined;
+  if (
+    lastAssistant.time.completed === undefined &&
+    lastAssistant.terminal !== true
+  ) return undefined;
+  const turnID = lastAssistant.replyTo ?? previousTurnID;
+  return {
+    ...lastAssistant,
+    parts: [],
+    runStatus: {
+      turnID,
+      at: lastAssistant.time.completed ?? settledAt,
+      state: "done",
+    },
+  };
 }
 
 /** Whether an async facts/page snapshot's `metadata.openTurn` may still be
@@ -236,6 +299,8 @@ interface Cursor {
     exhausted: boolean;
   };
   reuse?: boolean;
+  /** Preserved expanded newest-turn native window size across `reuse` pages. */
+  nativeLimit?: number;
   snapshot?: true;
 }
 type ShellMessage = Extract<NativeMessage, { type: "shell" }>;
@@ -319,6 +384,7 @@ function decode(token: string): Cursor {
           "revision",
           "unanchored",
           "reuse",
+          "nativeLimit",
           "snapshot",
         ].includes(key)
       ) ||
@@ -328,6 +394,10 @@ function decode(token: string): Cursor {
       typeof v.source !== "string" || !v.source ||
       !Number.isSafeInteger(v.revision) || v.revision < 0 ||
       (v.reuse !== undefined && typeof v.reuse !== "boolean") ||
+      (v.nativeLimit !== undefined &&
+        (v.reuse !== true || !Number.isSafeInteger(v.nativeLimit) ||
+          v.nativeLimit <= MESSAGE_PAGE_SIZE ||
+          v.nativeLimit > MAX_NEWEST_TURN_ROWS)) ||
       (v.snapshot !== undefined && v.snapshot !== true) ||
       (v.retained !== undefined &&
         !cursorEdge(v.retained, true)) ||
@@ -339,7 +409,7 @@ function decode(token: string): Cursor {
         ) ||
         typeof v.unanchored.exhausted !== "boolean" ||
         !Array.isArray(v.unanchored.pending) ||
-        v.unanchored.pending.length > MESSAGE_PAGE_SIZE ||
+        v.unanchored.pending.length > MAX_NEWEST_TURN_ROWS ||
         v.unanchored.pending.some((id: unknown) =>
           typeof id !== "string" || !id
         ) ||
@@ -1417,6 +1487,63 @@ export class Transcript {
     if (!baseline) return;
     baseline.openTurn = openTurn;
     baseline.openTurnRevision = (baseline.openTurnRevision ?? 0) + 1;
+    if (
+      openTurn === undefined ||
+      baseline.lastTurnAssistant?.turnID !== openTurn
+    ) {
+      baseline.lastTurnAssistant = undefined;
+    }
+  }
+  #seedLastTurnAssistant(owner: Baseline, items: readonly Message[]): void {
+    const turnID = owner.openTurn;
+    if (!turnID) {
+      owner.lastTurnAssistant = undefined;
+      return;
+    }
+    const existing = owner.lastTurnAssistant?.turnID === turnID
+      ? owner.lastTurnAssistant.message
+      : undefined;
+    for (let i = items.length - 1; i >= 0; i--) {
+      const m = items[i];
+      if (m.role !== "assistant") continue;
+      if ((m.replyTo ?? m.id) !== turnID) continue;
+      if (!shouldReplaceLastTurnAssistant(existing, m)) return;
+      owner.lastTurnAssistant = { turnID, message: { ...m, parts: [] } };
+      return;
+    }
+  }
+  #settleSupersededOpenTurn(
+    id: string,
+    baseline: Baseline | undefined,
+    nextAnchorID: string,
+    settledAt: number,
+  ): void {
+    if (!baseline) return;
+    const previousTurn = baseline.openTurn;
+    const last = baseline.lastTurnAssistant;
+    baseline.lastTurnAssistant = undefined;
+    if (!previousTurn || previousTurn === nextAnchorID) return;
+    let deferredLive = false;
+    for (const live of this.#live.values()) {
+      if (live.session !== id) continue;
+      if ((live.context.replyTo ?? live.raw.id) !== previousTurn) continue;
+      live.context = { ...live.context, turnSettled: true };
+      const liveCtx = baseline.contexts.get(live.raw.id);
+      if (liveCtx) {
+        baseline.contexts.set(live.raw.id, { ...liveCtx, turnSettled: true });
+      }
+      if (last && live.raw.id === last.message.id) deferredLive = true;
+    }
+    if (deferredLive || !last || last.turnID !== previousTurn) return;
+    const settled = buildSettledTurnHeader(
+      last.message,
+      previousTurn,
+      settledAt,
+    );
+    if (!settled) return;
+    const ctx = baseline.contexts.get(settled.id);
+    if (ctx) baseline.contexts.set(settled.id, { ...ctx, turnSettled: true });
+    this.#publish(id, { op: "message.upsert", message: settled });
   }
   #acceptFacts(
     baseline: Baseline,
@@ -2502,13 +2629,15 @@ export class Transcript {
           "Messages changed. Refresh messages before continuing.",
         );
       }
-      const key = !snapshot && native
+      let pageLimit = resolveNativePageLimit(token);
+      const key = !snapshot && native && pageLimit === MESSAGE_PAGE_SIZE
         ? this.#key(id, owner, native)
         : undefined;
       let cached = key ? this.#cache?.get(key) : undefined;
       const work = key && !cached ? this.#prefetch.get(key) : undefined;
       if (work) cached = await this.#joinPrefetch(work, signal);
-      const page = cached?.page ??
+      const isNewestTurnRead = !token && !cutoff && !snapshot;
+      let page = cached?.page ??
         (cutoff && !token && !compatible
           ? await this.reader.before(
             id,
@@ -2518,13 +2647,69 @@ export class Transcript {
           )
           : await this.reader.page(
             id,
-            MESSAGE_PAGE_SIZE,
+            pageLimit,
             native,
             signal,
             undefined,
             foreground ? "foreground" : undefined,
           ));
       signal.throwIfAborted();
+      if (isNewestTurnRead && !cached && page.next) {
+        const toTurnRow = (m: NativeMessage) => ({
+          id: m.id,
+          type: m.type,
+          syntheticSource: m.type === "synthetic"
+            ? syntheticSourceFromMetadata(m.metadata)
+            : undefined,
+        });
+        if (shouldExpandNewestTurnPage(page.items.map(toTurnRow))) {
+          const extended = await this.reader.page(
+            id,
+            MAX_NEWEST_TURN_ROWS,
+            undefined,
+            signal,
+            undefined,
+            foreground ? "foreground" : undefined,
+          );
+          signal.throwIfAborted();
+          if (extended.items.length > page.items.length) {
+            const targetLimit = newestTurnRawLimit(
+              extended.items.map(toTurnRow),
+              MESSAGE_PAGE_SIZE,
+              MAX_NEWEST_TURN_ROWS,
+            );
+            if (targetLimit >= extended.items.length) {
+              page = extended;
+              pageLimit = Math.max(MESSAGE_PAGE_SIZE, extended.items.length);
+            } else if (await this.reader.supportsAnchoredPaging(id, signal)) {
+              signal.throwIfAborted();
+              const kept = extended.items.slice(-targetLimit);
+              page = {
+                items: kept,
+                next: nativeCursor(kept[0].id),
+              };
+              pageLimit = targetLimit;
+            } else {
+              signal.throwIfAborted();
+              page = await this.reader.page(
+                id,
+                targetLimit,
+                undefined,
+                signal,
+                undefined,
+                foreground ? "foreground" : undefined,
+              );
+              signal.throwIfAborted();
+              pageLimit = Math.max(MESSAGE_PAGE_SIZE, page.items.length);
+            }
+          }
+        }
+      }
+      const newestTurnExpanded = isNewestTurnRead &&
+        pageLimit > MESSAGE_PAGE_SIZE;
+      const retainedLimit = newestTurnExpanded
+        ? MAX_NEWEST_TURN_ROWS
+        : MESSAGE_PAGE_SIZE;
       // Source order and real-user anchoring are scalar metadata. Native control
       // rows are not fabricated prompts, even when they consume a page slot.
       const facts = cached?.facts ?? await this.#facts({
@@ -2627,7 +2812,7 @@ export class Transcript {
       // Each acquisition frontier belongs to its physical index. In particular,
       // interpolation below cannot certify either a native or a clock prefix.
       const sequenced = sequence
-        ? await this.requests.page(id, upper, MESSAGE_PAGE_SIZE + 1, "sequence")
+        ? await this.requests.page(id, upper, retainedLimit + 1, "sequence")
         : [];
       const unanchored = sequence
         ? token?.unanchored
@@ -2659,11 +2844,11 @@ export class Transcript {
             ...await this.requests.page(
               id,
               unanchored.before,
-              MESSAGE_PAGE_SIZE,
+              retainedLimit,
               "unanchored",
             ),
           ];
-          unanchored.exhausted = clockRows.length < MESSAGE_PAGE_SIZE;
+          unanchored.exhausted = clockRows.length < retainedLimit;
           const last = clockRows.at(-1);
           if (last) {
             unanchored.before = { created: last.time.created, id: last.id };
@@ -2676,7 +2861,7 @@ export class Transcript {
         : await this.requests.page(
           id,
           upper,
-          MESSAGE_PAGE_SIZE + 1,
+          retainedLimit + 1,
           "timeline",
         );
       if (!snapshot && sequence && facts.cutoffOrder !== undefined) {
@@ -2722,8 +2907,11 @@ export class Transcript {
       ].map((m) => [m.id, m])).values()].sort((a, b) =>
         compareEdge(a, edge(b))
       );
-      const overflow = candidates.length > MESSAGE_PAGE_SIZE;
-      const selected = candidates.slice(-MESSAGE_PAGE_SIZE);
+      const candidateLimit = newestTurnExpanded
+        ? Math.min(MAX_NEWEST_TURN_ROWS, Math.max(pageLimit, candidates.length))
+        : MESSAGE_PAGE_SIZE;
+      const overflow = candidates.length > candidateLimit;
+      const selected = candidates.slice(-candidateLimit);
       if (unanchored) {
         const consumed = new Set(selected.map((m) => m.id));
         unanchored.pending = unanchored.pending.filter((key) =>
@@ -2753,6 +2941,9 @@ export class Transcript {
           source: facts.source,
           revision,
           ...(reuse ? { reuse: true } : {}),
+          ...(reuse && pageLimit > MESSAGE_PAGE_SIZE
+            ? { nativeLimit: pageLimit }
+            : {}),
           ...(nextUpper ? { retained: nextUpper } : {}),
           ...(unanchored ? { unanchored } : {}),
           ...(snapshot ? { snapshot: true as const } : {}),
@@ -2938,6 +3129,7 @@ export class Transcript {
           )
         ) {
           owner.openTurn = facts.metadata.openTurn;
+          if (!token) this.#seedLastTurnAssistant(owner, items);
         }
         if (contract && questionTurns?.length) {
           (owner.questionWatch ??= new QuestionTurnWatch()).seed(
@@ -3096,6 +3288,7 @@ export class Transcript {
       owner.prompt = result.prompt && { ...result.prompt };
       owner.turnAnchor = latestTurnAnchor ?? owner.prompt?.id;
       owner.openTurn = latestOpenTurn;
+      if (!token) this.#seedLastTurnAssistant(owner, items);
       if (questionTurns?.length) {
         (owner.questionWatch ??= new QuestionTurnWatch()).seed(
           result.prompt?.id,
@@ -4129,6 +4322,12 @@ export class Transcript {
       }
       const baseline = this.#baselines.get(id);
       if (baseline && isTurnAnchorMessage(raw)) {
+        this.#settleSupersededOpenTurn(
+          id,
+          baseline,
+          raw.id,
+          millis(raw.time.created),
+        );
         baseline.turnAnchor = raw.id;
         this.#setLiveOpenTurn(baseline, raw.id);
       }
@@ -4416,6 +4615,12 @@ export class Transcript {
         message: restart ? { ...message, parts: [] } : message,
         ...(restart ? { restart: true } : {}),
       });
+      if (baseline && message.role === "assistant") {
+        baseline.lastTurnAssistant = {
+          turnID: context.replyTo ?? messageID,
+          message: { ...message, parts: [] },
+        };
+      }
       this.#questionEdge(id, context.replyTo);
       this.changed(id);
       return;
@@ -4658,6 +4863,17 @@ export class Transcript {
         );
         header.parts = [];
         this.#publish(id, { op: "message.upsert", message: header });
+        const baseline = this.#baselines.get(id);
+        const stepTurnID = live.context.replyTo ?? messageID;
+        if (
+          baseline && header.role === "assistant" &&
+          baseline.openTurn === stepTurnID
+        ) {
+          baseline.lastTurnAssistant = {
+            turnID: stepTurnID,
+            message: header,
+          };
+        }
         for (const part of boundaries) {
           this.#publish(id, { op: "part.upsert", messageID, part });
         }
@@ -4767,6 +4983,14 @@ export class Transcript {
     signal.throwIfAborted();
     const context = facts.contexts[raw.id];
     if (context) {
+      if (isTurnAnchorMessage(raw)) {
+        this.#settleSupersededOpenTurn(
+          id,
+          baseline,
+          raw.id,
+          millis(raw.time.created),
+        );
+      }
       this.#acceptFacts(baseline, facts, openTurnRevision);
       const message = await this.#mapWithHelperEdges(raw, id, context, signal);
       if (message) this.#publish(id, { op: "message.upsert", message });

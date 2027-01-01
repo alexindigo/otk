@@ -12,6 +12,7 @@ import {
   Finishes,
   Frecency,
   HeldTranscripts,
+  ImageRootGrantsStore,
   type OtkDb,
   PermissionStore,
   PlaceEpochsStore,
@@ -341,11 +342,12 @@ export async function startApplication(
       sign: (key, data, flags) => holder.sign(key, data, flags),
     });
     const permissionStore = new PermissionStore(store);
+    const imageRootGrants = new ImageRootGrantsStore(store);
     const inbox = new InboxFeature(
       {
         projects: new Projects(store),
         projectStatus: new ProjectStatusStore(store),
-        programs: new ProgramStore(store, signing),
+        programs: new ProgramStore(store, signing, undefined, imageRootGrants),
         signing: holder,
         signingPeers,
         tasks,
@@ -655,7 +657,7 @@ export async function startApplication(
         ),
       preservePromptBranch,
     );
-    registerPrompt(rpc, undefined, (id) => promptLedger.stopPending(id));
+    registerPrompt(rpc, undefined, promptLedger);
     registerStorageReconciliation(rpc, promptLedger.storageEvidence);
     sources.push(promptLedger);
     const plugins = new PluginFeature({
@@ -723,6 +725,14 @@ export async function startApplication(
         ((input, operation, request, custody) =>
           approvals.reply(input, operation, request, custody)),
       requestHandles,
+      approvals &&
+        ((input, operation) => {
+          approvals.unsettleManualStart(
+            input.sessionID,
+            input.requestID,
+            operation,
+          );
+        }),
     );
     registerQuestions(rpc, backend, requestHandles);
     registerForms(rpc, backend, requestHandles);
@@ -783,13 +793,18 @@ export async function startApplication(
       registerProviders(rpc, backend, terminals, new ProviderSignIns(store)),
     );
     const home = environment.HOME ?? "";
+    const programFor = (directory: string) =>
+      inbox.programs?.programForDirectory(principal(), directory);
+    const imageRoots = new ImageRoots({
+      templates: cfg.images.roots,
+      home,
+      identity: inbox.summaries.identity,
+      grants: imageRootGrants,
+      programFor,
+    });
     const files = new LocalFiles({
       home,
-      roots: new ImageRoots({
-        templates: cfg.images.roots,
-        home,
-        identity: inbox.summaries.identity,
-      }),
+      roots: imageRoots,
       deny: [
         cfg.state.path,
         ...protectedConfigPaths(cfg, environment),
@@ -799,6 +814,12 @@ export async function startApplication(
         [...instances.values()].flatMap((owner) =>
           owner.descriptor.protectedLocalPaths ?? []
         ),
+      containerHome: containers
+        ? (id) => {
+          const owner = ownership.get(id);
+          return owner ? containers.containerHomeMapping(owner) : undefined;
+        }
+        : undefined,
     });
     const fileReads = new ReadAdmission(undefined, cfg.images.concurrency);
     const fileDirectory = async (id: string, signal: AbortSignal) =>
@@ -824,7 +845,13 @@ export async function startApplication(
           Promise.resolve(null);
       },
     });
-    registerLocalFiles(rpc, files, inlineImages);
+    sources.push(
+      registerLocalFiles(rpc, files, inlineImages, {
+        roots: imageRoots,
+        grants: imageRootGrants,
+        programFor,
+      }),
+    );
     inbox.terminalDependencies(terminals.tracking);
     terminalSockets = new TerminalMux(
       terminals,

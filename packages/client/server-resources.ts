@@ -56,8 +56,10 @@ import {
   createInbox,
   createProjectDirectoryIndex,
   type InboxModel,
+  inboxPatchChangesRoster,
   projectHierarchy,
 } from "./inbox.ts";
+export { inboxPatchChangesRoster } from "./inbox.ts";
 import {
   cachedCapabilityDeclared,
   type CachedProject,
@@ -1140,6 +1142,11 @@ export function createServerResources(o: {
             }
           });
         }
+        void cache.loadCatalogs().then((loaded) => {
+          if (!stopped && loaded.length && cache!.principal === expected) {
+            catalogs.hydrateCached(id);
+          }
+        });
         void cache.loadRoster().then((roster) => {
           if (!stopped) void loadSessions(id, cache!);
           if (stopped || !roster || cache!.principal !== expected) return;
@@ -1348,7 +1355,7 @@ export function createServerResources(o: {
   };
   const persistRoster = (id: string) => {
     const model = inboxes.get(id);
-    if (!model?.state.ready) return;
+    if (!model?.state.ready && !model?.projectsConfirmed) return;
     const cache = localCaches.get(id);
     if (!cache?.principal) return;
     const projectLocations = id === LOCAL_SIDECAR
@@ -2149,7 +2156,7 @@ export function createServerResources(o: {
         }
       },
       inbox: () => inbox(id).state.inbox,
-      inboxReady: () => inbox(id).state.ready,
+      inboxReady: () => inbox(id).projectsConfirmed ?? inbox(id).state.ready,
       entities: () => inbox(id).entities,
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
     });
@@ -2218,6 +2225,7 @@ export function createServerResources(o: {
       const current = model;
       current.entities.stale(!attached(id));
       current.observeChanges((changes) => {
+        if (changes.projectAdmitted) persistRoster(id);
         if (changes.baseline || changes.entities) {
           if (attached(id)) {
             pendingEntityFreshness.delete(id);
@@ -2448,6 +2456,7 @@ export function createServerResources(o: {
     connection: (id) => sidecars.connection(id),
     catalogTarget,
     declares,
+    localCache,
     visibleProject: () => visible?.project,
     selection: () => selected,
   });
@@ -2508,6 +2517,9 @@ export function createServerResources(o: {
       formsRevisions.delete(id);
       fileFactOwners.get(id)?.reconnect();
     }
+    if (frame.t === "file.roots.changed") {
+      fileFactOwners.get(id)?.invalidateRoots();
+    }
     if (
       frame.t === "forms.pending" &&
       shouldApplyFormsPendingRevision(formsRevisions.get(id), frame.revision)
@@ -2559,6 +2571,14 @@ export function createServerResources(o: {
         listOwners.get(id)?.clearSeed?.();
         hydrators.get(id)?.reset();
         void loadSessions(id, cache);
+        const switchedPrincipal = frame.requests.principal;
+        void cache.loadCatalogs().then((loaded) => {
+          if (
+            !stopped && loaded.length && cache.principal === switchedPrincipal
+          ) {
+            catalogs.hydrateCached(id);
+          }
+        });
       }
       updateHistoryPending(id, frame);
       hydrators.get(id)?.setSettings(
@@ -2590,7 +2610,8 @@ export function createServerResources(o: {
     }
     if (
       frame.t === "inbox.snapshot" || frame.t === "inbox.summaries" ||
-      frame.t === "projects.order" || frame.t === "programs"
+      frame.t === "projects.order" || frame.t === "programs" ||
+      inboxPatchChangesRoster(frame)
     ) {
       persistRoster(id);
       if (frame.t === "inbox.snapshot") {
