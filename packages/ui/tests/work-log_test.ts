@@ -5,6 +5,7 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import {
+  projectQuestionTranscript,
   projectReplyTurnPath,
   type RetryEvidence,
   selectExecutionStoppingFailures,
@@ -15,6 +16,7 @@ import type { ExternalCall, Part } from "@otk/protocol";
 import type { PartPresentation } from "../registries/renderers.ts";
 import {
   createWorkModel,
+  projectSliceWorkInput,
   WORK_STRIP_MAX_SEGMENTS,
   workAttempts,
   workRuns,
@@ -732,4 +734,190 @@ Deno.test("workSegmentKey stays unique and stable across rebuilds even when thou
     second.segments.map(workSegmentKey),
     first.segments.map(workSegmentKey),
   );
+});
+
+Deno.test("projectSliceWorkInput filters parts and retryEvidence to slice segments", () => {
+  const partA: Part = {
+    id: "p-read",
+    kind: "tool",
+    call: {
+      tool: "read",
+      callID: "c-read",
+      status: "completed",
+      path: "a.ts",
+      loaded: [],
+      time: { start: 10, end: 20 },
+    },
+  };
+  const partB: Part = {
+    id: "p-read-b",
+    kind: "tool",
+    call: {
+      tool: "read",
+      callID: "c-read-b",
+      status: "completed",
+      path: "b.ts",
+      loaded: [],
+      time: { start: 30, end: 40 },
+    },
+  };
+  const evA: RetryEvidence = {
+    messageID: "m1",
+    number: 1,
+    cause: "retry a",
+    scheduled: true,
+    part: { id: "r1", kind: "external", name: "retry" },
+  };
+  const evB: RetryEvidence = {
+    messageID: "m2",
+    number: 2,
+    cause: "retry b",
+    scheduled: true,
+    part: { id: "r2", kind: "external", name: "retry" },
+  };
+  const reply: Pick<
+    TranscriptReply,
+    "message" | "retryEvidence" | "runStatus"
+  > = {
+    message: {
+      id: "m1",
+      sessionID: "s",
+      role: "assistant",
+      agent: "build",
+      model: { provider: "p", model: "m" },
+      time: { created: 1, completed: 50 },
+      tokens: {
+        input: 1,
+        output: 1,
+        reasoning: 0,
+        cache: { read: 0, write: 0 },
+      },
+      cost: 0,
+      interrupted: false,
+      parts: [partA, partB],
+    },
+    retryEvidence: [evA, evB],
+    runStatus: { turnID: "t", at: 50, state: "done" },
+  };
+  const input = projectSliceWorkInput(reply, [{
+    messageID: "m1",
+    parts: [partA],
+  }]);
+  assertEquals(input.parts, [partA]);
+  assertEquals(input.terminal, true);
+  assertEquals(input.retryEvidence, [evA]);
+  assertEquals(input.runStatus, reply.runStatus);
+});
+
+Deno.test("createWorkModel.sliceRuns projects per-slice question work without promoted question calls and caches by revision", () => {
+  const preTool: Part = {
+    id: "p-pre",
+    kind: "tool",
+    call: {
+      tool: "read",
+      callID: "c-pre",
+      status: "completed",
+      path: "spec.md",
+      loaded: [],
+      time: { start: 100, end: 200 },
+    },
+  };
+  const questionPart: Part = {
+    id: "p-q",
+    kind: "tool",
+    call: {
+      tool: "question",
+      callID: "c-q",
+      status: "completed",
+      time: { start: 210, end: 250 },
+      questions: [{ text: "Proceed?", options: [], answer: ["Yes"] }],
+    },
+  };
+  const postText: Part = {
+    id: "p-text",
+    kind: "text",
+    synthetic: false,
+    blocks: [{ b: "paragraph", inline: [{ i: "text", text: "Done." }] }],
+  };
+  const m1 = {
+    id: "m1",
+    sessionID: "s",
+    role: "assistant" as const,
+    replyTo: "u1",
+    agent: "build",
+    model: { provider: "p", model: "m" },
+    time: { created: 100, completed: 250 },
+    tokens: { input: 1, output: 1, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0,
+    interrupted: false,
+    parts: [preTool, questionPart],
+  };
+  const m2 = {
+    ...m1,
+    id: "m2",
+    time: { created: 260, completed: 300 },
+    parts: [postText],
+  };
+  let revision = 1;
+  let presentationVersion = 1;
+  const reply: TranscriptReply = {
+    key: "reply:u1",
+    firstID: "m1",
+    lastID: "m2",
+    messageIDs: ["m1", "m2"],
+    segments: [
+      { messageID: "m1", parts: m1.parts, time: m1.time },
+      { messageID: "m2", parts: m2.parts, time: m2.time },
+    ],
+    message: { ...m1, parts: [...m1.parts, ...m2.parts] },
+    revision,
+  };
+  const turns = projectQuestionTranscript(
+    reply,
+    [
+      { turnID: "u1", firstID: "m1", lastID: "m1", calls: ["c-q"] },
+      { turnID: "u1", firstID: "m2", lastID: "m2", calls: [] },
+    ],
+    { m1, m2 },
+  );
+  assertEquals(turns.length, 2);
+
+  const model = createWorkModel({
+    reply: (key) => key === reply.key ? { ...reply, revision } : undefined,
+    replyKeys: () => [reply.key],
+    presentationRevision: () => presentationVersion,
+    clock: { now: () => 500, retain: () => () => {} },
+    presentation: (part): PartPresentation =>
+      part.kind === "tool"
+        ? {
+          work: { start: part.call.time.start, end: part.call.time.end },
+          run: { label: `Call ${part.call.tool}` },
+        }
+        : unknownPartPresentation(part),
+  });
+
+  // Full turn-wide runs retain all tool calls (including pre-question and question).
+  assertEquals(
+    model.runs(reply.key)?.runs.flatMap((run) => run.partIDs),
+    ["p-pre", "p-q"],
+  );
+
+  // Slice 0 keeps pre-question work and excludes the promoted question call.
+  const slice0 = model.sliceRuns(reply.key, turns[0].segments)!;
+  assertEquals(slice0.runs.flatMap((run) => run.partIDs), ["p-pre"]);
+
+  // Slice 1 has zero stray runs (no slice 0 work, no promoted question call).
+  const slice1 = model.sliceRuns(reply.key, turns[1].segments)!;
+  assertEquals(slice1.runs, []);
+
+  // Cache returns identical instance while revision and presentationRevision hold.
+  assertStrictEquals(model.sliceRuns(reply.key, turns[0].segments), slice0);
+
+  // Bumping presentationRevision or reply revision invalidates the slice cache.
+  presentationVersion++;
+  const afterPresentation = model.sliceRuns(reply.key, turns[0].segments)!;
+  assertNotStrictEquals(afterPresentation, slice0);
+  revision++;
+  const afterRevision = model.sliceRuns(reply.key, turns[0].segments)!;
+  assertNotStrictEquals(afterRevision, afterPresentation);
 });

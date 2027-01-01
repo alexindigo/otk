@@ -7,7 +7,122 @@ import {
   sessionAncestors,
   type SessionMetadata,
 } from "@otk/protocol";
+import type { DigestSequence } from "./digest.ts";
 import { assertServingTurn } from "./serving-turn.ts";
+
+export type TurnResidency = "unleased" | "loading" | "resident";
+
+export interface TurnResidencyState {
+  state: TurnResidency;
+  snapshotRevision?: number;
+  snapshotPart?: number;
+  stagedTurns?: DigestIndexDelta["turns"]["upsert"];
+}
+
+export interface TurnResidencyTransition {
+  residency: TurnResidencyState;
+  turns: DigestIndexDelta["turns"]["upsert"];
+  removedStale: string[];
+}
+
+/** Advance turn-map residency and stage complete snapshot replays atomically. */
+export function applyTurnResidencyDelta(
+  current: TurnResidencyState,
+  existingTurns: Readonly<DigestIndexDelta["turns"]["upsert"]>,
+  revision: number,
+  deltaTurns: DigestIndexDelta["turns"],
+  sequence?: DigestSequence,
+): TurnResidencyTransition {
+  if (current.state === "unleased") {
+    return {
+      residency: current,
+      turns: existingTurns as DigestIndexDelta["turns"]["upsert"],
+      removedStale: [],
+    };
+  }
+  const hasUpsert = Object.keys(deltaTurns.upsert).length > 0;
+  const hasRemove = deltaTurns.remove.length > 0;
+  const mergeExisting = () => {
+    if (!hasUpsert && !hasRemove) {
+      return existingTurns as DigestIndexDelta["turns"]["upsert"];
+    }
+    const merged: DigestIndexDelta["turns"]["upsert"] = {
+      ...existingTurns,
+      ...structuredClone(deltaTurns.upsert),
+    };
+    for (const id of deltaTurns.remove) delete merged[id];
+    return merged;
+  };
+  if (!sequence?.snapshot) {
+    const residency: TurnResidencyState =
+      current.snapshotRevision !== undefined &&
+        revision > current.snapshotRevision
+        ? { state: current.state }
+        : current;
+    return { residency, turns: mergeExisting(), removedStale: [] };
+  }
+  if (sequence.part === 0) {
+    const staged: DigestIndexDelta["turns"]["upsert"] = structuredClone(
+      deltaTurns.upsert,
+    );
+    for (const id of deltaTurns.remove) delete staged[id];
+    if (sequence.last) {
+      const removedStale = Object.keys(existingTurns).filter(
+        (id) => !(id in staged),
+      );
+      return {
+        residency: { state: "resident" },
+        turns: staged,
+        removedStale,
+      };
+    }
+    return {
+      residency: {
+        state: current.state,
+        snapshotRevision: revision,
+        snapshotPart: 0,
+        stagedTurns: staged,
+      },
+      turns: mergeExisting(),
+      removedStale: [],
+    };
+  }
+  if (
+    current.snapshotRevision === revision &&
+    current.snapshotPart === sequence.part - 1
+  ) {
+    const staged: DigestIndexDelta["turns"]["upsert"] = {
+      ...(current.stagedTurns ?? {}),
+      ...structuredClone(deltaTurns.upsert),
+    };
+    for (const id of deltaTurns.remove) delete staged[id];
+    if (sequence.last) {
+      const removedStale = Object.keys(existingTurns).filter(
+        (id) => !(id in staged),
+      );
+      return {
+        residency: { state: "resident" },
+        turns: staged,
+        removedStale,
+      };
+    }
+    return {
+      residency: {
+        state: current.state,
+        snapshotRevision: revision,
+        snapshotPart: sequence.part,
+        stagedTurns: staged,
+      },
+      turns: mergeExisting(),
+      removedStale: [],
+    };
+  }
+  return {
+    residency: current,
+    turns: existingTurns as DigestIndexDelta["turns"]["upsert"],
+    removedStale: [],
+  };
+}
 
 type CatalogMerge = (
   entry: SessionMetadata,
@@ -28,7 +143,13 @@ function immutable<T extends object>(value: T): T {
 /** The adapter's index port excludes aggregate turn-loader, lease and transfer ownership. */
 export type SessionIndexView = Omit<
   SessionIndex,
-  "turnLoader" | "retainTurns" | "transferOwner"
+  | "turnLoader"
+  | "retainTurns"
+  | "transferOwner"
+  | "turnResidency"
+  | "activeTurnLeases"
+  | "incompleteTurnLeases"
+  | "reloadTurnLease"
 >;
 
 /** Authoritative metadata storage; the application may lend a scoped view. */
@@ -72,25 +193,83 @@ export class SessionIndex {
   }
   #entries = new Map<string, IndexEntry>();
   #children = new Map<string, Set<string>>();
-  #turnInterest = new Map<string, number>();
+  #turnLeases = new Map<
+    string,
+    {
+      count: number;
+      controller: AbortController;
+      residency: TurnResidencyState;
+    }
+  >();
   /** Set by an owner that keeps turn detail durably (the digest store). Then
    * unleased turn detail is not resident here: a lease loads it from the owner. */
-  turnLoader?: (id: string) => void;
+  turnLoader?: (id: string, signal: AbortSignal) => void;
+  #invalidateTurnLease(id: string): void {
+    const lease = this.#turnLeases.get(id);
+    if (!lease) return;
+    lease.controller.abort(
+      new DOMException("Turn lease invalidated", "AbortError"),
+    );
+    lease.controller = new AbortController();
+    lease.residency = { state: "loading" };
+  }
+  turnResidency(id: string): TurnResidency {
+    if (!this.turnLoader) return "resident";
+    const lease = this.#turnLeases.get(id);
+    if (!lease) return "unleased";
+    if (!this.#entries.has(id)) return "loading";
+    return lease.residency.state;
+  }
+  activeTurnLeases(): string[] {
+    return !this.turnLoader ? [] : [...this.#turnLeases.keys()];
+  }
+  incompleteTurnLeases(): string[] {
+    if (!this.turnLoader) return [];
+    const pending: string[] = [];
+    for (const [id, lease] of this.#turnLeases) {
+      if (!this.#entries.has(id) || lease.residency.state !== "resident") {
+        pending.push(id);
+      }
+    }
+    return pending;
+  }
+  reloadTurnLease(id: string): boolean {
+    if (!this.turnLoader) return false;
+    const lease = this.#turnLeases.get(id);
+    if (!lease) return false;
+    lease.controller.abort(
+      new DOMException("Turn lease reloaded", "AbortError"),
+    );
+    lease.controller = new AbortController();
+    lease.residency = { state: "loading" };
+    this.turnLoader(id, lease.controller.signal);
+    return true;
+  }
   /** Lease turn detail for one identity; released detail leaves the index. */
   retainTurns(id: string): () => void {
-    const count = this.#turnInterest.get(id) ?? 0;
-    this.#turnInterest.set(id, count + 1);
-    if (!count) this.turnLoader?.(id);
+    const existing = this.#turnLeases.get(id);
+    if (existing) {
+      existing.count++;
+    } else {
+      const lease = {
+        count: 1,
+        controller: new AbortController(),
+        residency: { state: "loading" } as TurnResidencyState,
+      };
+      this.#turnLeases.set(id, lease);
+      this.turnLoader?.(id, lease.controller.signal);
+    }
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      const remaining = (this.#turnInterest.get(id) ?? 1) - 1;
-      if (remaining > 0) {
-        this.#turnInterest.set(id, remaining);
-        return;
-      }
-      this.#turnInterest.delete(id);
+      const lease = this.#turnLeases.get(id);
+      if (!lease) return;
+      if (--lease.count > 0) return;
+      this.#turnLeases.delete(id);
+      lease.controller.abort(
+        new DOMException("Turn lease released", "AbortError"),
+      );
       const entry = this.#entries.get(id);
       if (!this.turnLoader || !entry) return;
       if (!Object.keys(entry.digest.turns).length) return;
@@ -99,9 +278,6 @@ export class SessionIndex {
         immutable({ ...entry, digest: { ...entry.digest, turns: {} } }),
       );
     };
-  }
-  #resident(id: string): boolean {
-    return !this.turnLoader || this.#turnInterest.has(id);
   }
   get(id: string): IndexEntry | undefined {
     const entry = this.#entries.get(id);
@@ -158,6 +334,9 @@ export class SessionIndex {
     this.#children.clear();
     for (const entry of this.#entries.values()) {
       this.#edge(entry.id, entry.parentID);
+    }
+    for (const id of previous.keys()) {
+      if (!this.#entries.has(id)) this.#invalidateTurnLease(id);
     }
     this.resetPublished([...this.#entries.values()], previous);
     for (const [id, entry] of this.#entries) {
@@ -265,16 +444,35 @@ export class SessionIndex {
       this.#topology(entry.id, entry.parentID);
     }
   }
-  applyDigest(delta: DigestIndexDelta): boolean {
+  applyDigest(delta: DigestIndexDelta, sequence?: DigestSequence): boolean {
     const entry = this.#entries.get(delta.id);
     if (!entry || delta.revision < entry.digest.revision) return false;
     const previous = entry;
-    const merge = this.#resident(delta.id) &&
-      (!!Object.keys(delta.turns.upsert).length || !!delta.turns.remove.length);
-    const turns = merge
-      ? { ...entry.digest.turns, ...structuredClone(delta.turns.upsert) }
-      : entry.digest.turns;
-    if (merge) { for (const id of delta.turns.remove) delete turns[id]; }
+    let turns = entry.digest.turns;
+    let removedStale: string[] = [];
+    if (this.turnLoader) {
+      const lease = this.#turnLeases.get(delta.id);
+      if (lease) {
+        const transition = applyTurnResidencyDelta(
+          lease.residency,
+          entry.digest.turns,
+          delta.revision,
+          delta.turns,
+          sequence,
+        );
+        lease.residency = transition.residency;
+        turns = transition.turns;
+        removedStale = transition.removedStale;
+      }
+    } else if (
+      Object.keys(delta.turns.upsert).length || delta.turns.remove.length
+    ) {
+      turns = {
+        ...entry.digest.turns,
+        ...structuredClone(delta.turns.upsert),
+      };
+      for (const id of delta.turns.remove) delete turns[id];
+    }
     const next: IndexEntry = {
       ...entry,
       digest: {
@@ -300,11 +498,20 @@ export class SessionIndex {
     else if (delta.helper) next.digest.helper = structuredClone(delta.helper);
     if (delta.deleted) next.deleted = structuredClone(delta.deleted);
     else delete next.deleted;
+    const publishedDelta = removedStale.length
+      ? {
+        ...delta,
+        turns: {
+          ...delta.turns,
+          remove: [...new Set([...delta.turns.remove, ...removedStale])],
+        },
+      }
+      : delta;
     this.#entries.set(delta.id, immutable(next));
     this.published(
       this.#entries.get(delta.id)!,
       previous,
-      immutable(structuredClone(delta)),
+      immutable(structuredClone(publishedDelta)),
     );
     for (const listener of this.#digestListeners) listener(delta.id);
     return true;
@@ -330,6 +537,7 @@ export class SessionIndex {
         digest: {
           ...previous.digest,
           revision: 0,
+          turns: {},
           ...(previous.digest.helper
             ? {
               helper: {
@@ -342,6 +550,7 @@ export class SessionIndex {
       });
       this.#entries.set(id, next);
       this.published(next, previous);
+      if (this.#turnLeases.has(id)) this.reloadTurnLease(id);
       transferred.push(id);
     }
     return transferred;
@@ -359,5 +568,6 @@ export class SessionIndex {
   private deleteEntry(id: string): void {
     this.#edge(id, this.#entries.get(id)?.parentID, true);
     this.#entries.delete(id);
+    this.#invalidateTurnLease(id);
   }
 }

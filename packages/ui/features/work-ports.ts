@@ -16,5 +16,10 @@ export interface WorkRead {
 
 export interface WorkSessionActions {
   runs(session: Selection, turn: string): WorkRuns | undefined;
+  sliceRuns?(
+    session: Selection,
+    turn: string,
+    segments: TranscriptReply["segments"],
+  ): WorkRuns | undefined;
   shows(session: Selection, turn: string): boolean;
 }

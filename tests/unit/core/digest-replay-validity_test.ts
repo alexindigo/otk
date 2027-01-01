@@ -15,6 +15,10 @@ import {
   usage as storedUsage,
   write,
 } from "../../../core/digest/storage.ts";
+import {
+  acceptDigestSequence,
+  hydrateLeaseKey,
+} from "../../../core/digest/bridge.ts";
 import type { FromWorker, ToWorker } from "../../../core/digest/protocol.ts";
 import { cfg } from "../../support/config.ts";
 import { tempDir, test } from "../../support/resources.ts";
@@ -188,15 +192,18 @@ test("digest recovery has the same absent-error shape in memory and on wire", ()
   }
 });
 
+const replayProvider = "opencode-v1";
+const replayMigrations = [digestMigrations, opencodeV1DigestMigrations];
+
 test("multipart cached replay under held credit and worker restart preserve each known unit", async () => {
   const root = await tempDir("digest-result-replay-");
   const db = new DigestDb(
     root,
-    [digestMigrations, opencodeV1DigestMigrations],
+    replayMigrations,
     { busyms: 100 },
   );
   const store = new DigestStore(db);
-  write(store, "opencode-v1", metadata, {
+  write(store, replayProvider, metadata, {
     summary: { state: "ready", revision: 9, total: usage, last: context },
     helper: {
       state: "ready",
@@ -377,5 +384,267 @@ test("multipart cached replay under held credit and worker restart preserve each
       );
       worker.terminate();
     }
+  }
+});
+
+test("hydrateLeaseKey separates metadata and turn-residency leases deterministically", () => {
+  const metadataKey = hydrateLeaseKey("metadata", true, ["b", "a", "a"], false);
+  const metadataDefault = hydrateLeaseKey("metadata", true, ["a", "b"], true);
+  const turnsKey = hydrateLeaseKey("turns", true, ["a", "b"], true);
+  assertEquals(
+    metadataKey,
+    hydrateLeaseKey("metadata", true, ["a", "b"], false),
+  );
+  assert(metadataKey !== metadataDefault);
+  assert(metadataDefault !== turnsKey);
+  assert(metadataKey !== turnsKey);
+});
+
+test("acceptDigestSequence accepts multi-part snapshots, interrupted restarts and rejects out-of-order or cross-mode parts", () => {
+  // Multi-part snapshot (parts 0, 1, 2) at revision 5.
+  const p0 = acceptDigestSequence(undefined, {
+    revision: 5,
+    part: 0,
+    last: false,
+    snapshot: true,
+  });
+  assertEquals(p0, { revision: 5, part: 0, last: false, snapshot: true });
+  const p1 = acceptDigestSequence(p0, {
+    revision: 5,
+    part: 1,
+    last: false,
+    snapshot: true,
+  });
+  assertEquals(p1, { revision: 5, part: 1, last: false, snapshot: true });
+  const p2 = acceptDigestSequence(p1, {
+    revision: 5,
+    part: 2,
+    last: true,
+    snapshot: true,
+  });
+  assertEquals(p2, { revision: 5, part: 2, last: true, snapshot: true });
+
+  // Same-revision snapshot restart at part 0 after interrupted non-last stream.
+  const restarted = acceptDigestSequence(
+    { revision: 5, part: 1, last: false, snapshot: false },
+    { revision: 5, part: 0, last: false, snapshot: true },
+  );
+  assertEquals(restarted, {
+    revision: 5,
+    part: 0,
+    last: false,
+    snapshot: true,
+  });
+
+  // Same-revision replay after previous.last === true starts cleanly at part 0.
+  assertEquals(
+    acceptDigestSequence(p2, {
+      revision: 5,
+      part: 0,
+      last: true,
+      snapshot: false,
+    }),
+    { revision: 5, part: 0, last: true, snapshot: false },
+  );
+
+  // Out-of-order part, stale revision, non-snapshot restart while !last, and cross-mode splicing are rejected.
+  assertEquals(
+    acceptDigestSequence(p0, {
+      revision: 5,
+      part: 2,
+      last: true,
+      snapshot: true,
+    }),
+    undefined,
+  );
+  assertEquals(
+    acceptDigestSequence(p2, {
+      revision: 4,
+      part: 0,
+      last: true,
+      snapshot: true,
+    }),
+    undefined,
+  );
+  assertEquals(
+    acceptDigestSequence(
+      { revision: 5, part: 0, last: false, snapshot: false },
+      { revision: 5, part: 0, last: true, snapshot: false },
+    ),
+    undefined,
+  );
+  assertEquals(
+    acceptDigestSequence(p0, {
+      revision: 5,
+      part: 1,
+      last: true,
+      snapshot: false,
+    }),
+    undefined,
+  );
+});
+
+test("worker hydrate settles DigestBatch before accepted and honors turns: false vs turns: true", async () => {
+  const root = await tempDir("digest-hydrate-settle-");
+  const db = new DigestDb(
+    root,
+    replayMigrations,
+    { busyms: 100 },
+  );
+  const store = new DigestStore(db);
+  write(store, replayProvider, metadata, {
+    summary: { state: "ready", revision: 9, total: usage, last: context },
+    turns: { upsert: { t1: usage, t2: usage }, remove: [] },
+    deleted: null,
+  });
+  await db.close();
+
+  const worker = new Worker(
+    new URL("../../../core/digest/worker.ts", import.meta.url).href,
+    { type: "module" },
+  );
+  const frames: FromWorker[] = [];
+  const run = crypto.randomUUID();
+  const send = (message: ToWorker) => worker.postMessage(message);
+  worker.onmessage = ({ data }: MessageEvent<FromWorker>) => {
+    if (data.t === "digests") {
+      for (const value of data.values) {
+        frames.push({ ...value, t: "digest", run: data.run, id: 0 });
+      }
+    } else {
+      frames.push(data);
+    }
+  };
+  try {
+    send({
+      t: "start",
+      run,
+      id: 1,
+      provider: replayProvider,
+      statePath: root,
+      since: 0,
+      native: {
+        harness: {
+          url: "http://127.0.0.1:1",
+          username: "",
+          password: "",
+          db: root + "/absent.db",
+          heartbeattimeout: 25,
+          reconnectmax: 30,
+          requestms: 100,
+        },
+        index: { days: 30 },
+        attachments: cfg().attachments,
+      },
+      policy: {
+        batch: 2,
+        slicems: 8,
+        cpu: 1,
+        memoryreserve: 1,
+        maxpending: 128,
+        idlems: 1,
+        parallel: 3,
+        background: false,
+        // Larger than 1 session so DigestBatch would hold a partial batch without settle().
+        publishrows: 10,
+        retryms: 10,
+        busyms: 100,
+      },
+    });
+    await waitFor(
+      () => frames.some((frame) => frame.t === "accepted" && frame.id === 1),
+      Boolean,
+    );
+    send({ t: "credit", run, id: 2, publications: 20 });
+
+    // 1. Metadata-only hydrate (turns: false): settles before accepted, omits turns and snapshot.
+    const metaStart = frames.length;
+    send({
+      t: "hydrate",
+      run,
+      id: 3,
+      sessions: [metadata.id],
+      retained: true,
+      turns: false,
+    });
+    await waitFor(
+      () => frames.some((frame) => frame.t === "accepted" && frame.id === 3),
+      Boolean,
+    );
+    const metaSlice = frames.slice(metaStart);
+    const metaDigestIdx = metaSlice.findIndex((f) => f.t === "digest");
+    const metaAcceptedIdx = metaSlice.findIndex((f) =>
+      f.t === "accepted" && f.id === 3
+    );
+    assert(
+      metaDigestIdx >= 0 && metaDigestIdx < metaAcceptedIdx,
+      "Metadata digest must flush before hydrate accepted",
+    );
+    const metaDigest = metaSlice[metaDigestIdx];
+    assert(metaDigest.t === "digest");
+    assertEquals(metaDigest.snapshot, undefined);
+    assertEquals(metaDigest.delta.turns, { upsert: {}, remove: [] });
+
+    // 2. Turn-residency hydrate (turns: true): settles before accepted and marks snapshot: true.
+    const turnsStart = frames.length;
+    send({
+      t: "hydrate",
+      run,
+      id: 4,
+      sessions: [metadata.id],
+      retained: true,
+      turns: true,
+    });
+    await waitFor(
+      () => frames.some((frame) => frame.t === "accepted" && frame.id === 4),
+      Boolean,
+    );
+    const turnsSlice = frames.slice(turnsStart);
+    const turnsDigestIdx = turnsSlice.findIndex((f) => f.t === "digest");
+    const turnsAcceptedIdx = turnsSlice.findIndex((f) =>
+      f.t === "accepted" && f.id === 4
+    );
+    assert(
+      turnsDigestIdx >= 0 && turnsDigestIdx < turnsAcceptedIdx,
+      "Turn snapshot digest must flush before hydrate accepted",
+    );
+    const turnsDigest = turnsSlice[turnsDigestIdx];
+    assert(turnsDigest.t === "digest");
+    assertEquals(turnsDigest.snapshot, true);
+    assertEquals(Object.keys(turnsDigest.delta.turns.upsert).sort(), [
+      "t1",
+      "t2",
+    ]);
+
+    // 3. Unretained hydrate with unavailable native falls back cleanly and settles before accepted.
+    const fallbackStart = frames.length;
+    send({
+      t: "hydrate",
+      run,
+      id: 5,
+      sessions: [metadata.id],
+      retained: false,
+      turns: false,
+    });
+    await waitFor(
+      () => frames.some((frame) => frame.t === "accepted" && frame.id === 5),
+      Boolean,
+    );
+    const fallbackSlice = frames.slice(fallbackStart);
+    const fallbackDigestIdx = fallbackSlice.findIndex((f) => f.t === "digest");
+    const fallbackAcceptedIdx = fallbackSlice.findIndex((f) =>
+      f.t === "accepted" && f.id === 5
+    );
+    assert(
+      fallbackDigestIdx >= 0 && fallbackDigestIdx < fallbackAcceptedIdx,
+      "Fallback hydrate digest must flush before accepted",
+    );
+  } finally {
+    send({ t: "stop", run, id: 6 });
+    await waitFor(
+      () => frames.some((frame) => frame.t === "stopped"),
+      Boolean,
+    );
+    worker.terminate();
   }
 });

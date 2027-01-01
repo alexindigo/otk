@@ -4,6 +4,7 @@ import type { Part, PublicFailure, RunStatus } from "@otk/protocol";
 import {
   isExecutionStoppingRunFailure,
   projectReplyTurnPath,
+  runLastSegmentOrdinal,
   selectExecutionStoppingFailures,
 } from "../turn-path.ts";
 import {
@@ -220,4 +221,52 @@ Deno.test("recovered native execution failures retain their full records in the 
   const path = projectReplyTurnPath({ ownerID: "a", runs: [run], ...context });
   assertEquals(path.before[0].executionState, "completed");
   assertEquals(path.before[0].records?.[0].part, native);
+});
+
+Deno.test("runLastSegmentOrdinal returns max ordinal across run parts or -1 when absent", () => {
+  const ordinals = new Map<string, number>([["a", 1], ["b", 4], ["c", 2]]);
+  assertEquals(
+    runLastSegmentOrdinal({ partIDs: ["a", "b", "c"] }, ordinals),
+    4,
+  );
+  assertEquals(runLastSegmentOrdinal({ partIDs: ["missing"] }, ordinals), -1);
+  assertEquals(runLastSegmentOrdinal({ partIDs: [] }, ordinals), -1);
+});
+
+Deno.test("selectExecutionStoppingFailures ignores out-of-slice runs and projectReplyTurnPath anchors recovery to replySegments", () => {
+  const slice0Segments = [{ messageID: "a", parts: [tool] }];
+  const slice1Segments = [{ messageID: "b", parts: [prose] }];
+  const fullSegments = [...slice0Segments, ...slice1Segments];
+  const nativeFailure = { ...failed, failure };
+
+  // A failed run from slice 0 whose parts are absent from slice 1 is never promoted on slice 1.
+  assertEquals(
+    selectExecutionStoppingFailures([nativeFailure], {
+      runStatus: status,
+      segments: slice1Segments,
+    }),
+    [],
+  );
+
+  // Against fullSegments, the slice 0 failure is recovered by slice 1 prose.
+  assertEquals(
+    selectExecutionStoppingFailures([nativeFailure], {
+      runStatus: status,
+      segments: fullSegments,
+    }),
+    [],
+  );
+
+  // Without replySegments, slice 0 alone would treat the failure as execution-stopping;
+  // passing replySegments keeps the recovered failure on slice 0's chronological spine.
+  const slice0Path = projectReplyTurnPath({
+    ownerID: "question-turn:a",
+    segments: slice0Segments,
+    replySegments: fullSegments,
+    runs: [nativeFailure],
+    runStatus: status,
+  });
+  assertEquals(slice0Path.before.length, 1);
+  assertEquals(slice0Path.before[0].kind, "error");
+  assertEquals(slice0Path.before[0].executionState, "completed");
 });

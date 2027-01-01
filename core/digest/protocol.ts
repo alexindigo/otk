@@ -55,6 +55,7 @@ export interface DigestWorkerValue {
   revision: number;
   part: number;
   last: boolean;
+  snapshot?: true;
   delta: DigestDelta;
 }
 export type ToWorker =
@@ -86,7 +87,7 @@ export type ToWorker =
       t: "projects.evidence";
       input: import("@otk/harness").ProjectEvidenceRequest;
     }
-    | { t: "hydrate"; sessions: string[]; retained?: boolean }
+    | { t: "hydrate"; sessions: string[]; retained?: boolean; turns?: boolean }
     | ProviderReadCommand
     | { t: "read.cancel" }
     | { t: "read.promote" }

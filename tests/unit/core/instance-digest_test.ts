@@ -454,3 +454,192 @@ test("socket baseline is ready before a cold inbox row gets background I/O", asy
     }
   }
 });
+
+test("turn-residency recovers across disjoint hydration, transferOwner, late add/evict, late admission and worker crash", async () => {
+  const root = await tempDir("instance-digest-residency-");
+  const host = {
+    id: "host",
+    kind: provider,
+    digestStatePath: join(root, "state-host"),
+  };
+  const other = {
+    id: "other",
+    kind: provider,
+    digestStatePath: join(root, "state-other"),
+  };
+  const late = {
+    id: "late",
+    kind: provider,
+    digestStatePath: join(root, "state-late"),
+  };
+  const lateKey = `${hostKey}_late`;
+  const admittedKey = `${hostKey}_admitted`;
+  const hostRow = entry(hostKey, "Host session");
+  const otherHostRow = entry(hostKey, "Transferred host session");
+  const lateRow = entry(lateKey, "Late instance session");
+  const admittedRow = entry(admittedKey, "Late admitted session");
+
+  await seed(host.digestStatePath, [{ row: hostRow, calls: 3 }]);
+  await seed(other.digestStatePath, [
+    { row: otherHostRow, calls: 9 },
+    { row: admittedRow, calls: 6 },
+  ]);
+  await seed(late.digestStatePath, [{ row: lateRow, calls: 4 }]);
+
+  const db = new OtkDb(host.digestStatePath, [sessionOwnersMigrations], {
+    busyms: 50,
+  });
+  resources().defer("residency ownership DB", () => db.close());
+  const diagnostic = () => {};
+  const build = (descriptor: typeof host) =>
+    new InstanceDigest(
+      descriptor,
+      {
+        provider,
+        native: {
+          serviceFile: join(root, "missing.json"),
+          db: join(root, "missing.db"),
+          requestms: 100,
+          attachments: cfg().attachments,
+        },
+        policy: { ...cfg().digest, retryms: 10 },
+      },
+      diagnostic,
+    );
+
+  const workerStarts = new Map<string, { id: number; instance?: string }>();
+  const readyInstances: string[] = [];
+  const failWorker = digestWorkerFault({
+    sent(command) {
+      if (command.t === "start") {
+        workerStarts.set(command.run, {
+          id: command.id,
+          instance: command.instance,
+        });
+      }
+    },
+    received(reply) {
+      const start = workerStarts.get(reply.run);
+      if (
+        reply.t === "accepted" && start && reply.id === start.id &&
+        start.instance
+      ) readyInstances.push(start.instance);
+    },
+  });
+
+  const primary = build(host);
+  const secondary = build(other);
+  const hydrateOptions: {
+    ids: readonly string[];
+    retained?: boolean;
+    options?: { turns?: boolean };
+  }[] = [];
+  const origHydrate = primary.bridge.hydrate.bind(primary.bridge);
+  primary.bridge.hydrate = (ids, signal, retained, options) => {
+    hydrateOptions.push({ ids: [...ids], retained, options });
+    return origHydrate(ids, signal, retained, options);
+  };
+
+  const noopHarness = () => harness(() => Promise.resolve());
+  const registry = new InstanceRegistry(host, noopHarness(), primary);
+  resources().defer("residency host", () => registry.default.stop());
+  const secondaryRuntime = registry.add(other, noopHarness(), secondary);
+  resources().defer("residency other", () => secondaryRuntime.stop());
+
+  const index = new IndexStore();
+  const owners = new OwnershipMap(new SessionOwners(db), diagnostic);
+  index.bindProjectOwners(owners, host.id);
+  const routed = bindInstanceDigests(registry, index, owners, diagnostic);
+  resources().defer("residency routed", () => routed.close());
+
+  const signal = new AbortController().signal;
+  assert(owners.scope(registry.default.publication()).claim(hostKey));
+  const turnsOf = (id: string) =>
+    derivedValue(index.get(id)?.digest.turns[turn])?.calls;
+
+  // Boundary 1 + disjoint hydration: concurrent inbox metadata hydration passes
+  // { turns: false } and cannot swallow retainTurns' loadTurns snapshot.
+  const releaseHost = index.retainTurns(hostKey);
+  try {
+    await routed.hydrate([hostKey], signal);
+    assert(
+      hydrateOptions.some((call) =>
+        call.ids.includes(hostKey) && call.options?.turns === false
+      ),
+      "Inbox metadata hydration must pass { turns: false }",
+    );
+    await waitFor(
+      () => [turnsOf(hostKey), index.turnResidency(hostKey)],
+      ([calls, state]) => calls === 3 && state === "resident",
+    );
+
+    // Boundary 5: worker crash/restart automatically reloads active turn leases
+    // via observeRecovery without any manual hydrate call.
+    const startsBeforeCrash = readyInstances.filter((id) =>
+      id === host.id
+    ).length;
+    failWorker(host.id);
+    await waitFor(
+      () => readyInstances.filter((id) => id === host.id).length,
+      (count) => count > startsBeforeCrash,
+    );
+    await waitFor(
+      () => [turnsOf(hostKey), index.turnResidency(hostKey)],
+      ([calls, state]) => calls === 3 && state === "resident",
+    );
+
+    // Boundary 2: ownership transfer evicts stale turns and reloads from new owner.
+    owners.transfer([hostKey], host.id, other.id);
+    await waitFor(
+      () => [turnsOf(hostKey), index.turnResidency(hostKey)],
+      ([calls, state]) => calls === 9 && state === "resident",
+    );
+  } finally {
+    releaseHost();
+  }
+
+  // Boundary 4: multi-instance lease acquired BEFORE ownership admission reloads
+  // automatically once ownership.observeAdmission fires.
+  const releaseAdmitted = index.retainTurns(admittedKey);
+  try {
+    assertEquals(index.turnResidency(admittedKey), "loading");
+    assertEquals(turnsOf(admittedKey), undefined);
+    assert(owners.scope(secondaryRuntime.publication()).claim(admittedKey));
+    await waitFor(
+      () => [turnsOf(admittedKey), index.turnResidency(admittedKey)],
+      ([calls, state]) => calls === 6 && state === "resident",
+    );
+  } finally {
+    releaseAdmitted();
+  }
+
+  // Boundary 3: lease acquired before late instance attaches, then evict -> re-add -> reload.
+  const releaseLate = index.retainTurns(lateKey);
+  try {
+    const lateDigest1 = build(late);
+    const lateRuntime1 = registry.add(late, noopHarness(), lateDigest1);
+    assert(owners.scope(lateRuntime1.publication()).claim(lateKey));
+    await waitFor(
+      () => [turnsOf(lateKey), index.turnResidency(lateKey)],
+      ([calls, state]) => calls === 4 && state === "resident",
+    );
+
+    // Evict the instance (dropping index entry and invalidating residency), then re-add.
+    index.evictInstance((id) => id === lateKey, late.id);
+    assertEquals(index.get(lateKey), undefined);
+    assertEquals(index.turnResidency(lateKey), "loading");
+    assert(index.incompleteTurnLeases().includes(lateKey));
+    registry.remove(late.id);
+    await lateRuntime1.stop();
+
+    const lateDigest2 = build(late);
+    const lateRuntime2 = registry.add(late, noopHarness(), lateDigest2);
+    resources().defer("residency late2", () => lateRuntime2.stop());
+    await waitFor(
+      () => [turnsOf(lateKey), index.turnResidency(lateKey)],
+      ([calls, state]) => calls === 4 && state === "resident",
+    );
+  } finally {
+    releaseLate();
+  }
+});

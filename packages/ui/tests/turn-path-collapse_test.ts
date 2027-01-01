@@ -1599,3 +1599,60 @@ Deno.test("2.412: fold row places footsteps+count left of +, summary badges righ
   // TurnPathFoldPin accepts and spreads tooltip() onto the + pin element.
   assertEquals(turnPathTsx.includes("{...tooltip(props.tooltip)}"), true);
 });
+
+Deno.test("questionSliceIsTailRun and questionSliceFooterProps gate tail metadata and preserve SolidJS getters", async () => {
+  const { questionSliceFooterProps, questionSliceIsTailRun } = await import(
+    "../components/turn-path-collapse.ts"
+  );
+
+  // Only the final slice of a tail reply is a tail run.
+  assertEquals(questionSliceIsTailRun(true, 0, 2), false);
+  assertEquals(questionSliceIsTailRun(true, 1, 2), true);
+  assertEquals(questionSliceIsTailRun(false, 0, 2), false);
+  assertEquals(questionSliceIsTailRun(false, 1, 2), false);
+
+  let workReads = 0;
+  let openReads = 0;
+  let currentWork = { id: "w1" };
+  let currentOpen = () => "open-1";
+  const replyFooter = {
+    get work() {
+      workReads++;
+      return currentWork;
+    },
+    get openRunWork() {
+      openReads++;
+      return currentOpen;
+    },
+    usage: { total: 10 },
+    summary: { state: "ready" as const },
+    runStatus: { state: "done" as const },
+    openUsage: () => () => {},
+    usageError: () => undefined,
+  };
+
+  // Slices 0..N-2 receive empty footer props without reading getters.
+  assertEquals(questionSliceFooterProps(replyFooter, true, 0, 2), {});
+  assertEquals(questionSliceFooterProps(replyFooter, false, 0, 2), {});
+  assertEquals([workReads, openReads], [0, 0]);
+
+  // Final slice of a tail reply receives the full replyFooter object untouched.
+  const tailFinal = questionSliceFooterProps(replyFooter, true, 1, 2);
+  assertEquals(tailFinal === replyFooter, true);
+  assertEquals([workReads, openReads], [0, 0]);
+
+  // Final slice of a non-tail split reply omits tail-only metadata and preserves getters lazily.
+  const nonTailFinal = questionSliceFooterProps(replyFooter, false, 1, 2);
+  assertEquals([workReads, openReads], [0, 0]);
+  assertEquals(Object.keys(nonTailFinal).sort(), ["openRunWork", "work"]);
+  assertEquals("usage" in nonTailFinal, false);
+  assertEquals("summary" in nonTailFinal, false);
+  assertEquals("runStatus" in nonTailFinal, false);
+  assertEquals(nonTailFinal.work, { id: "w1" });
+  assertEquals(nonTailFinal.openRunWork?.(), "open-1");
+  currentWork = { id: "w2" };
+  currentOpen = () => "open-2";
+  assertEquals(nonTailFinal.work, { id: "w2" });
+  assertEquals(nonTailFinal.openRunWork?.(), "open-2");
+  assertEquals([workReads, openReads], [2, 2]);
+});

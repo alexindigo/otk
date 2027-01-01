@@ -934,6 +934,13 @@ export default function SessionView(props: {
     const target = workTarget(turn);
     return target && props.work?.runs(target, turn);
   }
+  function replySliceWork(
+    turn: string,
+    segments: import("@otk/client").TranscriptReply["segments"],
+  ) {
+    const target = workTarget(turn);
+    return target && props.work?.sliceRuns?.(target, turn, segments);
+  }
   const controls = new Map<string, MessageControl>();
   function bindMessageControls(
     ids: readonly string[],
@@ -1833,6 +1840,14 @@ export default function SessionView(props: {
                                                       >
                                                         <QuestionTurnMessages
                                                           turns={questionTurns()}
+                                                          isTailRun={isTailRun()}
+                                                          fullSegments={reply()
+                                                            .segments}
+                                                          sliceWork={(turn) =>
+                                                            replySliceWork(
+                                                              key,
+                                                              turn.segments,
+                                                            )}
                                                           leadingOwner={reply()
                                                             .key}
                                                           leadingStops={turnPathCollapse()

@@ -76,7 +76,9 @@ export interface DigestPort extends ProviderReadPort {
     ids: readonly string[],
     signal: AbortSignal,
     retained?: boolean,
+    options?: { turns?: boolean },
   ): Promise<void>;
+  loadTurns?(id: string, signal: AbortSignal): Promise<void>;
   projects?(
     connection: number,
     signal: AbortSignal,
@@ -192,10 +194,16 @@ export interface DigestSink {
   ): Promise<TurnUsageSnapshot>;
   close(): void | Promise<void>;
 }
+export interface DigestSequence {
+  snapshot: boolean;
+  part: number;
+  last: boolean;
+}
 export interface DigestPublication {
   sessionID: string;
   revision: number;
   delta: DigestDelta;
+  sequence?: DigestSequence;
   /** A newly retained identity must be seeded before its first digest delta. */
   metadata?: SessionMetadata;
   /** Re-delivery of already committed state. The publication owner sends it

@@ -1406,7 +1406,9 @@ export function hostContractAdapter(
           options.startDigest && retainedSessions.length &&
           options.digest?.hydrate
         ) {
-          await options.digest.hydrate(retainedSessions, life.signal, true);
+          await options.digest.hydrate(retainedSessions, life.signal, true, {
+            turns: false,
+          });
           life.signal.throwIfAborted();
         }
         await contractResult(adapter.start({
@@ -1519,7 +1521,7 @@ export function hostContractAdapter(
       const owned = ids.filter(acceptsSession);
       if (!owned.length) return;
       if (options.digest?.hydrate) {
-        await options.digest.hydrate(owned, signal);
+        await options.digest.hydrate(owned, signal, false, { turns: false });
         signal.throwIfAborted();
         return;
       }

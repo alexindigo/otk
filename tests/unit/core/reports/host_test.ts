@@ -5227,3 +5227,59 @@ Deno.test("reconnecting with readerSetupChanged resets reader instead of marking
     await f.harness.core.stop();
   }
 });
+
+Deno.test("hosted metadata-only hydrations pass { turns: false } at startup and core.hydrate", async () => {
+  const calls: {
+    ids: readonly string[];
+    retained?: boolean;
+    options?: { turns?: boolean };
+  }[] = [];
+  const f = fixture(
+    undefined,
+    true,
+    environment,
+    {
+      "sessions.live": {
+        retainedInventory: true,
+        outcomes() {
+          return Promise.resolve({ items: [] });
+        },
+      },
+    },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      scope() {},
+      release() {},
+      hydrate(ids, _signal, retained, options) {
+        calls.push({ ids: [...ids], retained, options });
+        return Promise.resolve();
+      },
+    },
+    () => Promise.resolve(),
+  );
+  try {
+    await f.harness.core.start({
+      ...f.sink,
+      retainedSessions: [id],
+    });
+    assertEquals(calls.length, 1);
+    assertEquals(calls[0], {
+      ids: [id],
+      retained: true,
+      options: { turns: false },
+    });
+
+    await f.harness.core.hydrate!([child]);
+    assertEquals(calls.length, 2);
+    assertEquals(calls[1], {
+      ids: [child],
+      retained: false,
+      options: { turns: false },
+    });
+  } finally {
+    await f.harness.core.stop();
+  }
+});
