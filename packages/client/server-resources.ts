@@ -516,6 +516,10 @@ export interface ServerResources {
   entities(server: string): import("./entity-state.ts").EntityStateStore;
   syncDraftAttention?(origin?: EntityTransition["origin"]): void;
   draftSessionForProject?(project: ProjectSelection): string | undefined;
+  draftSessionsForProject?(project: ProjectSelection): readonly string[];
+  draftPendingForProject?(
+    project: ProjectSelection,
+  ): readonly PendingDraftLocation[];
   tabSnapshot(project: ProjectSelection): TabInput;
   syncTabs(
     project: ProjectSelection,
@@ -798,6 +802,7 @@ export function createServerResources(o: {
     unsentKeys(sidecarId: string): readonly string[];
     location(key: string): DraftSessionLocation | undefined;
     rememberLocation(key: string, location: DraftSessionLocation): void;
+    pruneLocations?(sidecarId: string, activeKeys: readonly string[]): void;
     pendingDrafts?(): readonly PendingDraftLocation[];
   };
   /** One release input for catalog warm-up. Until decision 30, acquisition is page-ready. */
@@ -2225,6 +2230,10 @@ export function createServerResources(o: {
     string,
     ReadonlyMap<string, readonly string[]>
   >();
+  const draftPendingByProject = new Map<
+    string,
+    ReadonlyMap<string, readonly PendingDraftLocation[]>
+  >();
   const syncDraftOverlay = (
     id: string,
     origin: EntityTransition["origin"] = "live",
@@ -2235,9 +2244,11 @@ export function createServerResources(o: {
     const directoryIndex = createProjectDirectoryIndex(
       snapshot?.summaries ?? {},
     );
+    const unsentKeys = o.draftAttention.unsentKeys(id);
+    o.draftAttention.pruneLocations?.(id, unsentKeys);
     const next = computeUnsentDraftOverlay({
       sidecarId: id,
-      unsentKeys: o.draftAttention.unsentKeys(id),
+      unsentKeys,
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
       baseEntities: snapshot?.entities,
       tasks: model?.allTasks?.() ?? snapshot?.tasks ?? [],
@@ -2258,6 +2269,7 @@ export function createServerResources(o: {
     const changed = diffOverlayKeys(draftOverlays.get(id), next.counts);
     draftOverlays.set(id, next.counts);
     draftSessionsByProject.set(id, next.byProject);
+    draftPendingByProject.set(id, next.pendingByProject);
     if (model && changed.length) {
       model.entities.observe(changed, origin);
     }
@@ -3593,6 +3605,18 @@ export function createServerResources(o: {
       );
       return draftSessionsByProject.get(project.sidecarId)?.get(resolved)?.[0];
     },
+    draftSessionsForProject(project) {
+      const resolved = projectOwner(project.sidecarId).resolve(
+        project.directory,
+      );
+      return draftSessionsByProject.get(project.sidecarId)?.get(resolved) ?? [];
+    },
+    draftPendingForProject(project) {
+      const resolved = projectOwner(project.sidecarId).resolve(
+        project.directory,
+      );
+      return draftPendingByProject.get(project.sidecarId)?.get(resolved) ?? [];
+    },
     projectMetadata: (p) => tabInput(p).entries as readonly MergedMetadata[],
     metadataEntry: (id, sessionID) => projectOwner(id).entry(sessionID),
     sessionTitle: (id, sessionID) =>
@@ -3818,6 +3842,7 @@ export function createServerResources(o: {
       inboxes.delete(id);
       draftOverlays.delete(id);
       draftSessionsByProject.delete(id);
+      draftPendingByProject.delete(id);
       approvalModels.get(id)?.stop();
       approvalModels.delete(id);
       settingOwners.get(id)?.stop();
@@ -4029,6 +4054,7 @@ export function createServerResources(o: {
       inboxes.clear();
       draftOverlays.clear();
       draftSessionsByProject.clear();
+      draftPendingByProject.clear();
       pendingEntityFreshness.clear();
       observers.clear();
       sidecars.stop();

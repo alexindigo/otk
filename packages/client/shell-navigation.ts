@@ -26,7 +26,17 @@ import type { InputGuard } from "./input-guard.ts";
 import { actionSuperseded } from "./commands.ts";
 import type { CollectionState } from "./collection-state.ts";
 import { RequestFailure } from "./failures.ts";
-import { type Draft, draftHasInput, type Drafts } from "./drafts.ts";
+import {
+  type Draft,
+  draftHasInput,
+  draftHasUnsentContent,
+  type Drafts,
+} from "./drafts.ts";
+import {
+  type DraftAttentionDestination,
+  type PendingDraftLocation,
+  resolveDraftAttentionDestination,
+} from "./draft-attention.ts";
 import type { LocalPromptRecord } from "./prompt-record.ts";
 import type { ReloadOwner } from "./reload.ts";
 import { sessionKey } from "./index.ts";
@@ -1806,6 +1816,50 @@ export function createShellNavigation(o: {
       fail(error);
     });
   }
+  const draftAttentionFor = (
+    target: ProjectSelection,
+  ): DraftAttentionDestination | undefined => {
+    const sessions = resources.draftSessionsForProject?.(target) ??
+      (() => {
+        const single = resources.draftSessionForProject?.(target);
+        return single ? [single] : undefined;
+      })();
+    const projectPending: PendingDraftLocation[] = [];
+    const sidecarPendingIDs = new Set<string>();
+    for (const pending of creations.values()) {
+      if (pending.row.target.sidecarId !== target.sidecarId) continue;
+      sidecarPendingIDs.add(pending.row.id);
+      if (presentation(pending.row.target).directory !== target.directory) {
+        continue;
+      }
+      const draftKey = sessionKey(
+        pending.row.target.sidecarId,
+        pending.row.id,
+      );
+      if (!draftHasUnsentContent(o.drafts.current(draftKey))) continue;
+      projectPending.push({
+        id: pending.row.id,
+        sidecarId: pending.row.target.sidecarId,
+        directory: pending.row.target.directory,
+        kind: pending.row.target.kind,
+        taskID: pending.row.target.kind === "task"
+          ? pending.row.target.taskID
+          : undefined,
+        phase: pending.row.phase,
+      });
+    }
+    for (const item of resources.draftPendingForProject?.(target) ?? []) {
+      sidecarPendingIDs.add(item.id);
+      if (!projectPending.some((existing) => existing.id === item.id)) {
+        projectPending.push(item);
+      }
+    }
+    return resolveDraftAttentionDestination(
+      sessions,
+      projectPending,
+      sidecarPendingIDs,
+    );
+  };
   const resolveProject = (
     input?: ProjectSelection,
     attention?: boolean,
@@ -1864,9 +1918,13 @@ export function createShellNavigation(o: {
       (resources.server(target.sidecarId)?.connectionVersion ?? 0) ===
         connection;
     let previewed = !!attempt.previewed;
+    const initialDraft = explicitAttention
+      ? draftAttentionFor(target)
+      : undefined;
     const preferred = explicitAttention
-      ? resources.draftSessionForProject?.(target) ??
-        lastLocation(target)?.sessionID
+      ? (initialDraft?.kind === "session"
+        ? initialDraft.sessionID
+        : undefined) ?? lastLocation(target)?.sessionID
       : lastLocation(target)?.sessionID;
     if (preferred && !explicitAttention) {
       const remembered = attempt.remembered = {
@@ -1932,15 +1990,29 @@ export function createShellNavigation(o: {
           attempt.outcome = "complete";
           store.update((draft) => delete draft.pendingSelection);
           finishDestination();
-          if (id) {
+          const draftFallback = !id && explicitAttention
+            ? draftAttentionFor(target)
+            : undefined;
+          const resolvedID = id ??
+            (draftFallback?.kind === "session"
+              ? draftFallback.sessionID
+              : undefined);
+          const pendingDraft = !resolvedID &&
+              draftFallback?.kind === "pending-draft"
+            ? findDraftByID(draftFallback.draftID)
+            : undefined;
+          if (resolvedID) {
             const replay = deferredView;
             const pending = pendingProject();
             const mode = pending && projectHash(pending) === projectHash(target)
               ? "replace"
               : "push";
-            capturedDestination = taskDestination;
+            capturedDestination = id ? taskDestination : undefined;
             try {
-              navigate({ sidecarId: target.sidecarId, sessionID: id }, mode);
+              navigate(
+                { sidecarId: target.sidecarId, sessionID: resolvedID },
+                mode,
+              );
             } finally {
               capturedDestination = undefined;
             }
@@ -1948,12 +2020,27 @@ export function createShellNavigation(o: {
               replay?.selected &&
               sameSessionIdentity(replay.selected, {
                 sidecarId: target.sidecarId,
-                sessionID: id,
+                sessionID: resolvedID,
               })
             ) {
               if (pendingRoute) deferredView = replay;
               else api.observeView(replay);
             }
+          } else if (pendingDraft && pendingDraft.row.phase === "draft") {
+            deferredView = undefined;
+            const pending = pendingProject();
+            const mode = pending && projectHash(pending) === projectHash(target)
+              ? "replace"
+              : "push";
+            navigation.open(
+              draftHash(
+                presentation(pendingDraft.row.target),
+                pendingDraft.row.id,
+              ),
+              mode,
+              { draft: true },
+            );
+            closeSettings();
           } else {
             deferredView = undefined;
             if (attempt.remembered || attempt.previewed) {

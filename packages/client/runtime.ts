@@ -222,6 +222,8 @@ export function createClientRuntime(
       unsentKeys: (id) => refs.drafts?.unsentKeys(id) ?? [],
       location: (key) => draftLocations.get(key),
       rememberLocation: (key, location) => draftLocations.set(key, location),
+      pruneLocations: (sidecarId, activeKeys) =>
+        draftLocations.prune(new Set(activeKeys), sessionKey(sidecarId, "")),
       pendingDrafts: () =>
         refs.navigation?.taskNavigation.allWaiting?.().map((item) => ({
           id: item.id,
@@ -363,6 +365,7 @@ export function createClientRuntime(
       area("localStorage"),
       `otk.held-sends.v1:${o.api.href}:`,
     ),
+    onDrop: (key) => draftLocations.delete(key),
     unavailable(file) {
       navigation.fail(
         new RequestFailure({

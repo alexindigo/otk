@@ -28,6 +28,7 @@ import {
   helperPreview,
   inboxProjects,
   projectDraftStripTab,
+  resolveDraftAttentionDestination,
   resolveDraftSessionLocation,
   sessionKey,
   taskBreadcrumbs,
@@ -789,4 +790,103 @@ Deno.test("DraftLocationStore integrates with ServerResources overlay for reload
     1,
   );
   assertEquals(overlay.byProject.get("/other-project"), ["s-unleased"]);
+});
+
+Deno.test("resolveDraftAttentionDestination separates real native sessions from pending client-side draft IDs", () => {
+  const pendingDraft = {
+    id: "draft-tab-1",
+    sidecarId: "local",
+    directory: "/p",
+    kind: "project" as const,
+    phase: "draft" as const,
+  };
+  const creatingDraft = {
+    id: "draft-tab-2",
+    sidecarId: "local",
+    directory: "/p",
+    kind: "project" as const,
+    phase: "creating" as const,
+  };
+
+  // Prefers real native session over pending draft tab.
+  assertEquals(
+    resolveDraftAttentionDestination(["s-real"], [pendingDraft]),
+    { kind: "session", sessionID: "s-real" },
+  );
+
+  // Filters out any pending draft ID even if mixed into draftSessions.
+  assertEquals(
+    resolveDraftAttentionDestination(
+      ["draft-tab-1", "s-real"],
+      [pendingDraft],
+    ),
+    { kind: "session", sessionID: "s-real" },
+  );
+
+  // Pending draft only -> returns tagged pending-draft target, never a native session.
+  assertEquals(
+    resolveDraftAttentionDestination(["draft-tab-1"], [pendingDraft]),
+    { kind: "pending-draft", draftID: "draft-tab-1" },
+  );
+  assertEquals(
+    resolveDraftAttentionDestination([], [pendingDraft]),
+    { kind: "pending-draft", draftID: "draft-tab-1" },
+  );
+
+  // Non-draft phase pending creation is excluded from both native session and pending-draft fallback.
+  assertEquals(
+    resolveDraftAttentionDestination(["draft-tab-2"], [creatingDraft]),
+    undefined,
+  );
+
+  // Explicit excludePendingIDs prevents pending IDs from leaking into session navigation.
+  assertEquals(
+    resolveDraftAttentionDestination(
+      ["draft-other"],
+      [],
+      new Set(["draft-other"]),
+    ),
+    undefined,
+  );
+
+  // computeUnsentDraftOverlay keeps byProject strictly real native sessions and puts pending drafts in pendingByProject.
+  const overlay = computeUnsentDraftOverlay({
+    sidecarId: "local",
+    unsentKeys: [
+      sessionKey("local", "draft-tab-1"),
+      sessionKey("local", "s-real"),
+    ],
+    entry: (id) => (id === "s-real" ? { directory: "/p" } : undefined),
+    resolveDirectory: (d) => d,
+    pendingDrafts: [pendingDraft],
+  });
+  assertEquals(overlay.byProject.get("/p"), ["s-real"]);
+  assertEquals(overlay.pendingByProject.get("/p")?.map((p) => p.id), [
+    "draft-tab-1",
+  ]);
+});
+
+Deno.test("createDraftLocationStore.prune and drafts.drop remove cleared draft locations", () => {
+  const store = createDraftLocationStore();
+  store.set("local/s1", { directory: "/p1", projectDirectory: "/p1" });
+  store.set("local/s2", { directory: "/p2", projectDirectory: "/p2" });
+  store.set("remote/s3", { directory: "/p3", projectDirectory: "/p3" });
+
+  // Pruning local/ removes cleared local/s2 while preserving active local/s1 and remote/s3.
+  assertEquals(store.prune(new Set(["local/s1"]), "local/"), true);
+  assertEquals(store.get("local/s1")?.directory, "/p1");
+  assertEquals(store.get("local/s2"), undefined);
+  assertEquals(store.get("remote/s3")?.directory, "/p3");
+  assertEquals(store.prune(new Set(["local/s1"]), "local/"), false);
+
+  // drafts.drop triggers onDrop so the in-memory DraftLocationStore deletes the key immediately.
+  const drafts = createDrafts(undefined, {
+    scope: "test-drop-prune",
+    unavailable: () => {},
+    onDrop: (key) => store.delete(key),
+  });
+  drafts.writer("local/s1")((d: Draft) => ({ ...d, input: "hello" }));
+  assertEquals(store.get("local/s1")?.directory, "/p1");
+  drafts.drop("local/s1");
+  assertEquals(store.get("local/s1"), undefined);
 });

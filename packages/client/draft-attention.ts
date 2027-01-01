@@ -43,6 +43,7 @@ export interface DraftLocationStore extends ReloadOwner {
   set(key: string, location: DraftSessionLocation): void;
   rehome(fromKey: string, toKey: string): boolean;
   delete(key: string): boolean;
+  prune(activeKeys: ReadonlySet<string>, prefix?: string): boolean;
 }
 
 function sameDraftLocation(
@@ -109,6 +110,17 @@ export function createDraftLocationStore(options?: {
     delete(key) {
       return entries.delete(key);
     },
+    prune(activeKeys, prefix = "") {
+      let removed = false;
+      for (const key of [...entries.keys()]) {
+        if (prefix && !key.startsWith(prefix)) continue;
+        if (!activeKeys.has(key)) {
+          entries.delete(key);
+          removed = true;
+        }
+      }
+      return removed;
+    },
     snapshot() {
       const active = options?.activeKeys
         ? new Set(options.activeKeys())
@@ -159,6 +171,7 @@ export interface ResolvedDraftSessionLocation {
   readonly location?: DraftSessionLocation;
   readonly projectDirectory?: string;
   readonly sessionID: string;
+  readonly pending?: PendingDraftLocation;
 }
 
 /** Resolve one unsent draft session to the deduplicated entity keys it affects. */
@@ -201,6 +214,7 @@ export function resolveDraftSessionLocation(
       keys: [...keySet],
       projectDirectory,
       sessionID: pending.id,
+      pending,
     };
   }
 
@@ -360,6 +374,43 @@ export interface UnsentDraftOverlayInput {
 export interface UnsentDraftOverlay {
   readonly counts: ReadonlyMap<string, number>;
   readonly byProject: ReadonlyMap<string, readonly string[]>;
+  readonly pendingByProject: ReadonlyMap<
+    string,
+    readonly PendingDraftLocation[]
+  >;
+}
+
+export type DraftAttentionDestination =
+  | { readonly kind: "session"; readonly sessionID: string }
+  | { readonly kind: "pending-draft"; readonly draftID: string };
+
+/** Pick the destination for a project's amber-lamp click when the server has
+ * no urgent session. Prefers real native sessions with unsent drafts and tags
+ * open client-side pending draft tabs separately so pending draft IDs never
+ * enter native session navigation. */
+export function resolveDraftAttentionDestination(
+  draftSessions: readonly string[] | undefined,
+  pendingDrafts?: readonly Pick<PendingDraftLocation, "id" | "phase">[],
+  excludePendingIDs?: ReadonlySet<string>,
+): DraftAttentionDestination | undefined {
+  const pendingIDs = new Set<string>(excludePendingIDs);
+  let firstPending: string | undefined;
+  for (const item of pendingDrafts ?? []) {
+    if (!item.id) continue;
+    pendingIDs.add(item.id);
+    if (!firstPending && item.phase === "draft") {
+      firstPending = item.id;
+    }
+  }
+  for (const sessionID of draftSessions ?? []) {
+    if (sessionID && !pendingIDs.has(sessionID)) {
+      return { kind: "session", sessionID };
+    }
+  }
+  if (firstPending) {
+    return { kind: "pending-draft", draftID: firstPending };
+  }
+  return undefined;
 }
 
 /** Aggregate per-entity unsent draft counts for one server. Counts only —
@@ -369,6 +420,7 @@ export function computeUnsentDraftOverlay(
 ): UnsentDraftOverlay {
   const counts = new Map<string, number>();
   const byProject = new Map<string, string[]>();
+  const pendingByProject = new Map<string, PendingDraftLocation[]>();
   const prefix = sessionKey(input.sidecarId, "");
   const pendingByID = new Map<string, PendingDraftLocation>();
   for (const item of input.pendingDrafts ?? []) {
@@ -399,12 +451,20 @@ export function computeUnsentDraftOverlay(
       counts.set(entity, (counts.get(entity) ?? 0) + 1);
     }
     if (resolved.projectDirectory) {
-      let list = byProject.get(resolved.projectDirectory);
-      if (!list) byProject.set(resolved.projectDirectory, list = []);
-      list.push(resolved.sessionID);
+      if (resolved.pending) {
+        let list = pendingByProject.get(resolved.projectDirectory);
+        if (!list) {
+          pendingByProject.set(resolved.projectDirectory, list = []);
+        }
+        list.push(resolved.pending);
+      } else {
+        let list = byProject.get(resolved.projectDirectory);
+        if (!list) byProject.set(resolved.projectDirectory, list = []);
+        list.push(resolved.sessionID);
+      }
     }
   }
-  return { counts, byProject };
+  return { counts, byProject, pendingByProject };
 }
 
 /** Return entity keys whose unsent draft count changed between two overlays. */

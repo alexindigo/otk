@@ -418,6 +418,7 @@ export function createDrafts(
     savePrompts?(records: readonly PromptRecord[]): void;
     /** Sends sealed for the wire, kept across tabs (addendum 6). */
     durablePrompts?: import("./prompt-record.ts").DurableSends;
+    onDrop?(key: string): void;
   },
 ): Drafts {
   const values = new Map<string, DraftOwner>();
@@ -766,6 +767,7 @@ export function createDrafts(
   const drop = (key: string) => {
     reverts.drop(key);
     prompts?.updateDraft(key, emptyDraft(), false);
+    attachments?.onDrop?.(key);
     if (values.delete(key)) changed();
   };
   function orphanPromptRecovery(row: LocalPromptRecord): DraftRecovery {
