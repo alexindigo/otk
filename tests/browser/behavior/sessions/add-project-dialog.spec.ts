@@ -125,3 +125,84 @@ test("sessions.add-project-name-creates-folder-from-template", {
   await expect(page.locator(`[data-project=${JSON.stringify(directory)}]`))
     .toBeVisible();
 });
+
+test(
+  "sessions.add-project-leading-underscore-into-program-persists-across-reload",
+  {
+    tag: ["@sessions", "@isolated"],
+  },
+  async ({ isolatedState: state, page }) => {
+    const parent = state.directory + "/projects";
+    const directory = parent + "/_distribution";
+    await state.product("projects.templates", {
+      templates: [`${parent}/{project}`],
+    });
+    await state.product("layout.patch", { leftCollapsed: false });
+    const existing = await state.product("projects.add", {
+      name: "seed-project",
+      create: true,
+    });
+    const created = await state.product("programs.create", {
+      name: "thrudhame",
+      projects: [existing.otkProjectID!],
+    });
+
+    await page.goto(state.url);
+    const programHeading = page.locator(
+      `[data-program=${JSON.stringify(created.id)}]`,
+    );
+    await expect(programHeading).toBeVisible();
+    const programGroup = programHeading.locator(
+      "xpath=ancestor::section[contains(@class, 'otk-program-group')][1]",
+    );
+    await programHeading.getByRole("button", {
+      name: "Add project to thrudhame",
+      exact: true,
+    }).click();
+    const dialog = page.getByRole("dialog", {
+      name: "Add project to thrudhame",
+      exact: true,
+    });
+    await expect(dialog).toBeVisible();
+    await dialog.getByRole("textbox", { name: "Project name" }).fill(
+      "_distribution",
+    );
+    await expect(dialog.getByText(directory, { exact: true })).toBeVisible();
+    await dialog.getByRole("button", { name: "Add project", exact: true })
+      .click();
+    await expect(dialog).toHaveCount(0);
+    expect((await stat(directory)).isDirectory()).toBe(true);
+
+    const rowInProgram = programGroup.locator(
+      `.otk-project-row[data-project=${JSON.stringify(directory)}]`,
+    );
+    await expect(rowInProgram).toBeVisible();
+    await expect(rowInProgram).toHaveAttribute("data-group", "active");
+    await expect(
+      page.locator(
+        `[data-program="other"]`,
+      ).locator(
+        "xpath=ancestor::section[contains(@class, 'otk-program-group')][1]",
+      ).locator(`.otk-project-row[data-project=${JSON.stringify(directory)}]`),
+    ).toHaveCount(0);
+    await expect(
+      page.locator(
+        `.otk-project-row[data-group="discovered"][data-project=${
+          JSON.stringify(directory)
+        }]`,
+      ),
+    ).toHaveCount(0);
+
+    await page.reload();
+    const reloadedGroup = page.locator(
+      `[data-program=${JSON.stringify(created.id)}]`,
+    ).locator(
+      "xpath=ancestor::section[contains(@class, 'otk-program-group')][1]",
+    );
+    await expect(
+      reloadedGroup.locator(
+        `.otk-project-row[data-project=${JSON.stringify(directory)}]`,
+      ),
+    ).toBeVisible();
+  },
+);

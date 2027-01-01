@@ -10,9 +10,12 @@ import {
   type ClientIndex,
   type ClientSidecars,
   createIndex,
+  createMemoryCacheStorage,
   createServerResources,
   createState,
   createTranscripts,
+  inboxPatchChangesRoster,
+  LocalCache,
   notificationBody,
   NotificationHub,
   NotificationTriggers,
@@ -2943,4 +2946,280 @@ Deno.test("server resource capability policies and RPC ports stay live and serve
     "approvals stop before sidecars",
   );
   assertEquals(f.order, ["sidecars.stop"]);
+});
+
+Deno.test("inboxPatchChangesRoster identifies roster-mutating inbox.patch frames only", () => {
+  assertEquals(
+    inboxPatchChangesRoster({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 0,
+      revision: 1,
+      ops: [{
+        op: "project.upsert",
+        project: {
+          directory: "/home/user/Projects/_distribution",
+          added: true,
+          inactive: false,
+          lastVisit: 100,
+        },
+      }],
+    }),
+    true,
+  );
+  assertEquals(
+    inboxPatchChangesRoster({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 1,
+      revision: 2,
+      ops: [{
+        op: "project.remove",
+        directory: "/home/user/Projects/_distribution",
+      }],
+    }),
+    true,
+  );
+  assertEquals(
+    inboxPatchChangesRoster({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 2,
+      revision: 3,
+      ops: [{
+        op: "discovery",
+        directories: ["/home/user/Projects/_distribution"],
+      }],
+    }),
+    true,
+  );
+  assertEquals(
+    inboxPatchChangesRoster({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 3,
+      revision: 4,
+      ops: [
+        projectEntity("/home/user/Projects/_distribution", "none"),
+        { op: "seen", sessionID: "s1", time: 10 },
+        { op: "finish", sessionID: "s1", time: 20 },
+      ],
+    }),
+    false,
+  );
+  assertEquals(
+    inboxPatchChangesRoster({
+      t: "inbox.summaries",
+      generation: "g1",
+      from: 0,
+      revision: 1,
+      summaries: [],
+    }),
+    false,
+  );
+});
+
+Deno.test("admitted 0-session project appears immediately in its program, persists to LocalCache on admit and inbox.patch, and survives reconnect welcome + inbox.lamps", async () => {
+  const dir = "/home/user/Projects/_distribution";
+  const patchedDir = "/home/user/Projects/_patched";
+  const storage = createMemoryCacheStorage();
+  const principalMap = new Map<string, string>();
+  const principalStore = {
+    getItem: (key: string) => principalMap.get(key) ?? null,
+    setItem: (key: string, value: string) => {
+      principalMap.set(key, value);
+    },
+  };
+  const store = createState<{ list: SidecarState[] }>({
+    list: [{
+      id: "local",
+      baseUrl: "http://127.0.0.1:1502",
+      label: "This server",
+      status: "connected",
+      harness: "connected",
+      capabilities: ["history", "models"],
+      connectionVersion: 1,
+    }],
+  });
+  const connection = new SidecarConnection("http://127.0.0.1:1502", {
+    status() {},
+    frame() {},
+  });
+  connection.rpc.call = (() => Promise.resolve(undefined)) as never;
+  connection.send = () => {};
+  const index = createIndex();
+  let receive!: (id: string, frame: ServerFrame) => void;
+  const sidecars: ClientSidecars = {
+    state: store.state,
+    subscribe: store.subscribe,
+    connection: () => connection,
+    start() {},
+    stop() {},
+    add: () => Promise.resolve("added"),
+    remove() {},
+  };
+  const resources = createServerResources({
+    index,
+    localCacheOptions: () => ({ storage, principalStore, now: () => 500 }),
+    sidecars: (listener) => {
+      receive = listener;
+      return sidecars;
+    },
+  });
+  const welcome = (): ServerFrame => ({
+    t: "welcome",
+    protocol: 17,
+    messages: fixtureMessagePolicy,
+    requests: { ...fixtureRequests(), principal: "alice" },
+    sidecar: {
+      version: "test",
+      build: "test",
+      instance: "test",
+      harness: { kind: "test", version: "test", url: "" },
+    },
+  });
+  const flush = async () => {
+    for (let i = 0; i < 6; i++) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  };
+  try {
+    receive("local", welcome());
+    receive("local", {
+      t: "projects.order",
+      revision: 1,
+      projects: [],
+    });
+    receive("local", {
+      t: "programs",
+      revision: 1,
+      auto: false,
+      programs: [{
+        id: "prog-thrudhame",
+        name: "thrudhame",
+        named: true,
+        origin: "user",
+      }],
+      members: {},
+    });
+    receive("local", {
+      t: "inbox.snapshot",
+      generation: "g1",
+      revision: 0,
+      inbox: {
+        projects: [],
+        tasks: [],
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+      },
+    });
+    await flush();
+
+    // Simulate projects.add + programs.assign updating order/programs + admitProject before any inbox.patch arrives.
+    receive("local", {
+      t: "projects.order",
+      revision: 2,
+      projects: [{ id: "otk-dist", directories: [dir] }],
+    });
+    receive("local", {
+      t: "programs",
+      revision: 2,
+      auto: false,
+      programs: [{
+        id: "prog-thrudhame",
+        name: "thrudhame",
+        named: true,
+        origin: "user",
+      }],
+      members: { "otk-dist": { program: "prog-thrudhame", by: "user" } },
+    });
+    resources.inbox("local").admitProject?.({
+      directory: dir,
+      added: true,
+      inactive: false,
+      lastVisit: 900,
+    });
+    const immediate = resources.projects(1000).find((row) =>
+      row.directory === dir
+    );
+    assert(
+      immediate,
+      "_distribution must appear immediately after admitProject",
+    );
+    assertEquals(immediate.program?.id, "prog-thrudhame");
+    assertEquals(immediate.section, "live");
+
+    await flush();
+    const reader = new LocalCache("http://127.0.0.1:1502", {
+      storage,
+      principalStore,
+      now: () => 500,
+    });
+    reader.setPrincipal("alice");
+    const rosterAfterAdmit = await reader.loadRoster();
+    assert(
+      rosterAfterAdmit?.projects.some((p) => p.directory === dir && p.added),
+      "admitProject must persist added project to LocalCache roster",
+    );
+
+    // An inbox.patch with project.upsert must also persist roster.projects to LocalCache.
+    receive("local", {
+      t: "inbox.patch",
+      generation: "g1",
+      from: 0,
+      revision: 1,
+      ops: [{
+        op: "project.upsert",
+        project: {
+          directory: patchedDir,
+          added: true,
+          inactive: false,
+          lastVisit: 950,
+        },
+      }],
+    });
+    await flush();
+    const readerAfterPatch = new LocalCache("http://127.0.0.1:1502", {
+      storage,
+      principalStore,
+      now: () => 500,
+    });
+    readerAfterPatch.setPrincipal("alice");
+    const rosterAfterPatch = await readerAfterPatch.loadRoster();
+    assert(
+      rosterAfterPatch?.projects.some((p) =>
+        p.directory === patchedDir && p.added
+      ),
+      "inbox.patch project.upsert must persist to LocalCache roster",
+    );
+
+    // Reconnect: welcome resets ready=false and inbox.lamps arrives before inbox.snapshot.
+    receive("local", welcome());
+    receive("local", {
+      t: "inbox.lamps",
+      generation: "g2",
+      epoch: 0,
+      entityRevision: 1,
+      entities: {
+        [entityKey("project", dir)]: presentedEntity(
+          "project",
+          dir,
+          "none",
+          false,
+        ),
+      },
+    });
+    const afterReconnect = resources.projects(1000).find((row) =>
+      row.directory === dir
+    );
+    assert(
+      afterReconnect,
+      "_distribution must stay visible across welcome + inbox.lamps before inbox.snapshot",
+    );
+    assertEquals(afterReconnect.program?.id, "prog-thrudhame");
+    assertEquals(afterReconnect.section, "live");
+  } finally {
+    resources.stop();
+  }
 });

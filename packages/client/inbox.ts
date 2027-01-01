@@ -394,7 +394,8 @@ export function inboxProjects(
     inbox.entities?.[entityKey("project", directory)];
   const statusFor = (directory: string) => stateFor(directory)?.state ?? "none";
   const tracked = [...records.values()].filter((project) =>
-    project.inactive || inbox.discovered?.includes(project.directory) ||
+    project.added || project.inactive ||
+    inbox.discovered?.includes(project.directory) ||
     (stateFor(project.directory)?.dependencies ?? 0) > 0 ||
     hasSessions(
       project.directory,
@@ -516,6 +517,8 @@ export interface InboxChanges {
   entities?: readonly string[];
   /** Known facts for sessions newly in the view, not new events. */
   admitted?: boolean;
+  /** True when a committed projects.add record was admitted locally. */
+  projectAdmitted?: boolean;
   projects: readonly string[];
   sessions: readonly string[];
   tasks: boolean;
@@ -524,6 +527,12 @@ export interface InboxChanges {
 export interface InboxModel {
   stop(): void;
   state: InboxState;
+  /** True once live server project records have been confirmed for this principal
+   * (via inbox.snapshot or a committed projects.add reply), surviving reconnect
+   * welcome frames until clearSeed/stop. */
+  readonly projectsConfirmed?: boolean;
+  /** Immediately admit a committed ProjectRecord returned by projects.add. */
+  admitProject?(project: ProjectRecord): void;
   /** Last accepted or retained task answer for this project. */
   projectTasks(directory: string): TaskRecord[] | undefined;
   /** True when `projectTasks(directory)` is serving cached or retained tasks
@@ -688,6 +697,15 @@ export function retainProjectTasks(
   for (const [scope, tasks] of live) {
     retained.set(index.resolve(scope), tasks);
   }
+}
+
+/** True when an inbox.patch frame mutates project membership or discovery roster. */
+export function inboxPatchChangesRoster(frame: ServerFrame): boolean {
+  return frame.t === "inbox.patch" &&
+    frame.ops.some((op) =>
+      op.op === "project.upsert" || op.op === "project.remove" ||
+      op.op === "discovery"
+    );
 }
 
 /** Selected-entity receipts carry the view epoch, not the directory epoch. */
@@ -901,6 +919,7 @@ export function createInbox(
     },
   };
   let generation: string | undefined, revision = -1, epoch = 0, alive = true;
+  let projectsConfirmed = false;
   let taskGeneration: string | undefined;
   let baselineTaskRevision = -1;
   // Generation-scoped task fence shared by baselines, patches and receipts.
@@ -1111,6 +1130,7 @@ export function createInbox(
       } else resolveTasks();
     } else resolveTasks();
     current.ready = true;
+    projectsConfirmed = true;
     if (ready && equal && scope === taskScope && !entityStates.isStale) return;
     advance();
     entityStates.observe("all", "historical");
@@ -1492,6 +1512,7 @@ export function createInbox(
     },
     clearSeed() {
       if (current.ready || generation !== undefined) return;
+      projectsConfirmed = false;
       retainedTaskAnswers.clear();
       retainedOpenedMarks.clear();
       taskAnswers.clear();
@@ -1586,12 +1607,33 @@ export function createInbox(
     invalidateProjectTasks,
     stop() {
       alive = false;
+      projectsConfirmed = false;
       listeners.clear();
       epoch++;
       recoveryController?.abort();
       recoveryController = undefined;
       recovering = undefined;
       entityStates.stop();
+    },
+    get projectsConfirmed() {
+      void clock.state.revision;
+      return projectsConfirmed;
+    },
+    admitProject(project: ProjectRecord) {
+      if (!alive) return;
+      const wasConfirmed = projectsConfirmed;
+      projectsConfirmed = true;
+      const changed = apply(current.inbox, { op: "project.upsert", project });
+      if (!changed && wasConfirmed) return;
+      advance();
+      publish({
+        baseline: false,
+        projects: [project.directory],
+        sessions: [],
+        tasks: false,
+        discovery: false,
+        projectAdmitted: true,
+      });
     },
     state,
     entities: entityStates,

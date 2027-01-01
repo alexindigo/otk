@@ -128,6 +128,7 @@ function AddProject(props: DialogProps<AddProjectDialogInput | undefined>) {
       if (!shell.mutateProgram) throw new Error("Programs are unavailable.");
       await shell.mutateProgram(id, "programs.assign", params);
     },
+    admit: (id, project) => shell.inbox(id).admitProject?.(project),
     open: shell.openProjectDraft ?? shell.openProject,
     openSession: (target) => {
       void commands.run("session.open", target);

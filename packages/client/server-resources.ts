@@ -56,8 +56,10 @@ import {
   createInbox,
   createProjectDirectoryIndex,
   type InboxModel,
+  inboxPatchChangesRoster,
   projectHierarchy,
 } from "./inbox.ts";
+export { inboxPatchChangesRoster } from "./inbox.ts";
 import {
   cachedCapabilityDeclared,
   type CachedProject,
@@ -1353,7 +1355,7 @@ export function createServerResources(o: {
   };
   const persistRoster = (id: string) => {
     const model = inboxes.get(id);
-    if (!model?.state.ready) return;
+    if (!model?.state.ready && !model?.projectsConfirmed) return;
     const cache = localCaches.get(id);
     if (!cache?.principal) return;
     const projectLocations = id === LOCAL_SIDECAR
@@ -2154,7 +2156,7 @@ export function createServerResources(o: {
         }
       },
       inbox: () => inbox(id).state.inbox,
-      inboxReady: () => inbox(id).state.ready,
+      inboxReady: () => inbox(id).projectsConfirmed ?? inbox(id).state.ready,
       entities: () => inbox(id).entities,
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
     });
@@ -2223,6 +2225,7 @@ export function createServerResources(o: {
       const current = model;
       current.entities.stale(!attached(id));
       current.observeChanges((changes) => {
+        if (changes.projectAdmitted) persistRoster(id);
         if (changes.baseline || changes.entities) {
           if (attached(id)) {
             pendingEntityFreshness.delete(id);
@@ -2607,7 +2610,8 @@ export function createServerResources(o: {
     }
     if (
       frame.t === "inbox.snapshot" || frame.t === "inbox.summaries" ||
-      frame.t === "projects.order" || frame.t === "programs"
+      frame.t === "projects.order" || frame.t === "programs" ||
+      inboxPatchChangesRoster(frame)
     ) {
       persistRoster(id);
       if (frame.t === "inbox.snapshot") {
