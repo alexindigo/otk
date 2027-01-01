@@ -6,6 +6,7 @@ import {
   createSignal,
   createUniqueId,
   type Element,
+  For,
   Show,
   useContext,
 } from "solid-js";
@@ -14,13 +15,19 @@ import {
   type ClientImageFailure,
   type ImageFactLease,
   imageFactsLine,
+  imageFolderDisplayPath,
+  imageFolderGrantChoices,
   imageReason,
   type ImageSource,
   imageSource,
   inlineImageUrl,
   pictureSource,
 } from "@otk/client";
-import type { InlineImageFact, TaskImageRef } from "@otk/protocol";
+import type {
+  ImageRootGrantScope,
+  InlineImageFact,
+  TaskImageRef,
+} from "@otk/protocol";
 import type { FileTarget } from "../features/file-paths.tsx";
 import { useContentIdentity } from "../features/transcript-context.tsx";
 import { useCommandPorts } from "../keyboard/context.tsx";
@@ -28,6 +35,10 @@ import ActionButton from "./ActionButton.tsx";
 import PathLink, { FilePathServices, PathContext } from "./PathLink.tsx";
 import { contextTarget } from "./context-target.ts";
 import ImageThumbnail from "./ImageThumbnail.tsx";
+import PickerTrigger from "./PickerTrigger.tsx";
+import { FolderIcon } from "./ChromeIcons.tsx";
+import Menu from "./surface/Menu.tsx";
+import MenuItem from "./surface/MenuItem.tsx";
 import { imageRead } from "../features/image-reads.ts";
 import type { ImageRead } from "@otk/client";
 
@@ -45,8 +56,24 @@ const unsupported: ClientImageFailure = {
   reason: "unsupported",
 };
 
+export interface AllowFolderMenu {
+  readonly folder: string;
+  readonly choices: readonly {
+    readonly scope: ImageRootGrantScope;
+    readonly label: string;
+    readonly tooltip: string;
+    readonly action: ActionControl;
+  }[];
+}
+
 export function Unavailable(
-  props: { alt: string; source: string; local?: LocalSource; fact: Failed },
+  props: {
+    alt: string;
+    source: string;
+    local?: LocalSource;
+    fact: Failed;
+    allowFolder?: AllowFolderMenu;
+  },
 ) {
   const reason = () =>
     props.fact.reason === "load-failed"
@@ -79,6 +106,38 @@ export function Unavailable(
           <code class="otk-inline-image-path">
             <PathLink mention={local().mention}>{props.source}</PathLink>
           </code>
+        )}
+      </Show>
+      <Show when={props.fact.reason === "outside" && props.allowFolder}>
+        {(allow) => (
+          <span class="otk-inline-image-actions">
+            <Menu
+              label="Allow folder"
+              title="Allow images from folder"
+              triggerLabel={`Allow folder for ${props.alt || "Image"}`}
+              trigger={
+                <PickerTrigger kind="list">
+                  <span>Allow folder</span>
+                </PickerTrigger>
+              }
+              triggerClass="otk-pill otk-inline-image-allow"
+              tooltip={`Allow folder - allow images from ${allow().folder} for a chosen scope.`}
+              dismissOnAction
+            >
+              <MenuItem kind="fact" icon={FolderIcon} label={allow().folder} />
+              <hr />
+              <For each={allow().choices}>
+                {(choice) => (
+                  <MenuItem
+                    kind="plain"
+                    label={choice.label}
+                    tooltip={choice.tooltip}
+                    action={choice.action}
+                  />
+                )}
+              </For>
+            </Menu>
+          </span>
         )}
       </Show>
     </span>
@@ -188,6 +247,52 @@ export default function InlineImage(
       },
     };
   };
+  const allowFolder = (): AllowFolderMenu | undefined => {
+    const current = fact();
+    const mention = local()?.mention;
+    const sessionID = identity.sessionID;
+    if (
+      current?.status !== "unavailable" || current.reason !== "outside" ||
+      !mention || !sessionID || !services
+    ) return undefined;
+    const folder = imageFolderDisplayPath(mention.path);
+    if (!folder) return undefined;
+    const scopeContext = services.imageScopeContext?.(
+      sidecarId(),
+      sessionID,
+      identity.directory,
+    ) ?? {};
+    return {
+      folder,
+      choices: imageFolderGrantChoices({ folder, ...scopeContext }).map((
+        choice,
+      ) => ({
+        scope: choice.scope,
+        label: choice.label,
+        tooltip: choice.tooltip,
+        action: commands.control(
+          "file.allowFolder",
+          {
+            sidecarId: sidecarId(),
+            sessionID,
+            path: mention.path,
+            scope: choice.scope,
+            programAvailable: choice.programAvailable,
+          },
+          {
+            target: {
+              label: folder,
+              sidecarId: sidecarId(),
+              sessionID,
+            },
+            shown: () => true,
+            unshown: "The folder could not be allowed.",
+            recovery: "Try allowing the folder again.",
+          },
+        ),
+      })),
+    };
+  };
   const openImage = (
     name: string,
     url: string,
@@ -257,6 +362,7 @@ export default function InlineImage(
                       source={props.src}
                       local={value()}
                       fact={unavailable()}
+                      allowFolder={allowFolder()}
                     />
                   )}
                 </Show>

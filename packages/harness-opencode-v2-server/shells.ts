@@ -352,13 +352,14 @@ export class V2Shells {
       ["ShellNotFoundError"],
     )) === true;
   }
-  /** Discover every asking session's shell before mutating; never stop another session's work. */
+  /** Interrupt immediately, then discover and terminate only this session's shells. */
   async interrupt(
     client: V2Client,
     id: string,
     operation?: ActionOperation,
   ): Promise<void> {
     const sessionID = ids.decode(id);
+    await interrupt(client, id, operation);
     const session = await client.read(
       (api) => api.session.get({ sessionID }),
       operation?.signal,
@@ -378,7 +379,6 @@ export class V2Shells {
       [...locations.values()],
       operation?.signal ?? client.signal,
     );
-    await interrupt(client, id, operation);
     for (const shell of rows) {
       if (shell.sessionID !== sessionID) continue;
       await this.#terminate(client, shell, operation);

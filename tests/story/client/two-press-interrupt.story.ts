@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Interrupting from the keyboard requires two presses inside one 5-second
  * window on the manual environment. While a reply runs and follow-ups wait in
- * the server outbox, the second press aborts the run and merges the unstarted
+ * the server outbox, the second press recalls and merges the unstarted
  * follow-ups into the open draft under its own identity, which survives a
  * reload; offline, Stop is refused with "Reconnect to stop".
  *
@@ -37,7 +37,7 @@ import { workspace } from "../kit/workspace.ts";
 const target: Selection = { sidecarId: "local", sessionID: "tstv1-stop" };
 const key = sessionKey(target.sidecarId, target.sessionID);
 
-Deno.test("two-press interrupt aborts, merges unstarted queue into open draft, and blocks offline", async () => {
+Deno.test("two-press interrupt recalls first, then aborts with no queue, and blocks offline", async () => {
   const environment = manualEnvironment({ now: 1_000 });
   const history = manualHistory();
   const host = new FakeHost({ now: environment.now });
@@ -106,7 +106,7 @@ Deno.test("two-press interrupt aborts, merges unstarted queue into open draft, a
   const armedStates: boolean[] = [];
   const confirmation = createInterruptConfirmation({
     environment,
-    interrupt: () => box.send("interrupt"),
+    interrupt: () => box.send("interrupt", { stopMode: "recall-first" }),
     armed: (value) => void armedStates.push(value),
   });
 
@@ -189,7 +189,7 @@ Deno.test("two-press interrupt aborts, merges unstarted queue into open draft, a
       confirmation.reset();
     }),
     step(
-      "queue two prompts, type a newer draft, and double-press interrupts and merges",
+      "queue two prompts, type a newer draft, and double-press recalls without interrupting",
       async () => {
         q1 = box.write(firstQueued);
         assertEquals(box.action.state.mode, "send");
@@ -215,13 +215,10 @@ Deno.test("two-press interrupt aborts, merges unstarted queue into open draft, a
         assertEquals(box.action.verdict("interrupt").available, true);
         await confirmation.press();
         environment.advance(4_999);
-        await outcome(confirmation.press(), "second press interrupts");
+        await outcome(confirmation.press(), "second press recalls");
         assertEquals(armedStates.at(-1), false);
-        assertEquals(host.callsTo("session.abort").length, 1);
-        assertEquals(host.callsTo("session.abort")[0].params, {
-          sessionID: target.sessionID,
-          recoverOutbox: true,
-        });
+        assertEquals(host.callsTo("session.abort").length, 0);
+        assertEquals(page.client.actions.activity(target).running, true);
         assertEquals([...withdrawn], [q1, q2]);
         assertEquals(box.text(), combined);
         assertEquals(
@@ -233,6 +230,17 @@ Deno.test("two-press interrupt aborts, merges unstarted queue into open draft, a
           { messageID: q1, state: { phase: "withdrawn", by: "recall" } },
           { messageID: q2, state: { phase: "withdrawn", by: "recall" } },
         ]);
+        await wait(
+          () => page.client.actions.activity(target).unstarted === 0,
+          "queue recalled",
+        );
+        await confirmation.press();
+        await outcome(confirmation.press(), "next double-press interrupts");
+        assertEquals(host.callsTo("session.abort").length, 1);
+        assertEquals(host.callsTo("session.abort")[0].params, {
+          sessionID: target.sessionID,
+          recoverOutbox: true,
+        });
         server.setRunning(target.sessionID, false);
         server.publish();
         await wait(

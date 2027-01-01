@@ -190,6 +190,10 @@ Deno.test("Stop keeps an unstarted prompt's input, never a started one", () => {
   };
   assertEquals(ledgerTransition({ phase: "admitted" }, stop), stopped);
   assertEquals(
+    ledgerTransition({ phase: "unknown", evidence: "no-receipt" }, stop),
+    stopped,
+  );
+  assertEquals(
     ledgerTransition({ phase: "accepted", evidence: "native-inbox" }, stop),
     stopped,
   );

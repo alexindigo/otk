@@ -8,6 +8,7 @@ import {
   type IndexMetadata,
   isAssistantTerminal,
   isAttentionOp,
+  type MessagePolicy,
   type Part,
   type TranscriptDelta,
 } from "@otk/protocol";
@@ -80,13 +81,86 @@ export interface PromptResponseRegistryOptions {
 }
 
 const DEFAULT_ARMED_TTL_MS = 30 * 60 * 1000;
-const DEFAULT_SETTLED_WATERMARK_TTL_MS = 10 * 60 * 1000;
+export const DEFAULT_SETTLED_WATERMARK_TTL_MS = 30 * 60 * 1000;
 const DEFAULT_MAX_ARMED_SESSIONS = 256;
+export const ARMED_ORDERED_MIN_OPS = 2048;
+export const ARMED_ORDERED_MIN_BYTES = 8 * 1024 * 1024;
 const DEFAULT_JOURNAL_MAX_OPS = 512;
 const DEFAULT_JOURNAL_MAX_BYTES = 2 * 1024 * 1024;
 const DEFAULT_JOURNAL_MAX_SESSIONS = 128;
 const DEFAULT_JOURNAL_MAX_TOTAL_BYTES = 16 * 1024 * 1024;
 const journalEncoder = new TextEncoder();
+
+/** Resolve the armed ordered background lane and journal op cap. Production
+ * configs (`replayops >= 128`) scale up to at least 2048 ops so long multi-step
+ * turns never overflow to `content.head`, while small test-injected policies
+ * (`replayops < 128`) retain their exact small-cap overflow bounds. */
+export function resolveOrderedLaneOps(
+  replayops: number,
+  explicit?: number,
+): number {
+  if (explicit !== undefined) return explicit;
+  return replayops >= 128
+    ? Math.max(replayops * 16, ARMED_ORDERED_MIN_OPS)
+    : replayops;
+}
+
+/** Resolve the armed ordered background lane and journal byte cap. Production
+ * configs (`replaybytes >= 4 MiB`) scale up to at least 8 MiB while small
+ * test-injected policies preserve exact small-cap overflow bounds. */
+export function resolveOrderedLaneBytes(
+  replaybytes: number,
+  explicit?: number,
+): number {
+  if (explicit !== undefined) return explicit;
+  return replaybytes >= 4 * 1024 * 1024
+    ? Math.max(replaybytes * 2, ARMED_ORDERED_MIN_BYTES)
+    : replaybytes;
+}
+
+/** Compute armed background outbox and journal budgets from `MessagePolicy`. */
+export function armedDeliveryLimits(
+  policy: Pick<MessagePolicy, "replayops" | "replaybytes">,
+): {
+  maxOrderedOps: number;
+  maxOrderedBytes: number;
+  journalMaxOps: number;
+  journalMaxBytes: number;
+} {
+  const maxOrderedOps = resolveOrderedLaneOps(policy.replayops);
+  const maxOrderedBytes = resolveOrderedLaneBytes(policy.replaybytes);
+  return {
+    maxOrderedOps,
+    maxOrderedBytes,
+    journalMaxOps: maxOrderedOps,
+    journalMaxBytes: maxOrderedBytes,
+  };
+}
+
+/** Optional in-place compaction key for UNCLOCKED ordered frames only.
+ * Clocked frames must NEVER use compaction so strict client `seq` contiguity
+ * is always preserved. */
+export function canCompactUnclockedOrdered(
+  event: ContentOp,
+): string | undefined {
+  if (event.op === "part.upsert") {
+    return `part.upsert:${event.messageID}:${event.part.id}`;
+  }
+  if (event.op === "message.upsert" && !event.restart) {
+    return `message.upsert:${event.message.id}`;
+  }
+  return undefined;
+}
+
+/** Derive honest delivery tier for fanout diagnostic receipts. */
+export function resolveDeliveryTier(
+  fullRecipients: number,
+  headRecipients: number,
+): "full" | "head" | undefined {
+  if (fullRecipients > 0) return "full";
+  if (headRecipients > 0) return "head";
+  return undefined;
+}
 
 /** Methods that submit a new prompt from a browser connection or outbox. */
 export function isPromptAdmissionMethod(method: string): boolean {
@@ -442,6 +516,28 @@ export function collapseLiveContentEvent(
     };
   }
   return event;
+}
+
+/** Collapse bridged gap events in causal order while preserving
+ * `CollapsedPartCache` invalidation semantics: each bridged event invalidates
+ * stale cache entries before collapsing, and the triggering live event's
+ * invalidation (plus re-collapsing if bulky) is re-applied afterward so an
+ * older bridged upsert can never resurrect a part removed or replaced by the
+ * live event. */
+export function collapseBridgedContentEvents(
+  sessionID: string,
+  bridged: readonly ClockedContent[],
+  liveEvent: ContentOp,
+  cache?: CollapsedPartSink,
+): ClockedContent[] {
+  const collapsed = bridged.map((missed) => {
+    invalidateStaleCollapsedParts(sessionID, missed.event, cache);
+    const next = collapseLiveContentEvent(sessionID, missed.event, cache);
+    return next === missed.event ? missed : { ...missed, event: next };
+  });
+  invalidateStaleCollapsedParts(sessionID, liveEvent, cache);
+  collapseLiveContentEvent(sessionID, liveEvent, cache);
+  return collapsed;
 }
 
 /** Pure delivery classification enforcing strict clock contiguity:

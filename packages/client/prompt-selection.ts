@@ -240,27 +240,33 @@ function markPendingChoice<T extends SelectionField<unknown>>(
     : choice;
 }
 
+/** Catalog/agent defaults apply only once the session selection is not pending. */
+export function shouldUseCatalogDefault(pending: boolean | undefined): boolean {
+  return !pending;
+}
+
 function projectSelection(
   draft: Readonly<Choices>,
   { context, agents, catalog }: PromptSelectionContext,
 ): PromptSelection {
-  const agent = resolve(
-    draft.agent,
-    context?.agent,
-    agents[0] && agentIdentity(agents[0]),
-  );
-  const option = agents.find((item) => agentIdentity(item) === agent.value);
   // A catalog can arrive before the session's selection. A pending read is
   // not evidence that this session uses the catalog or agent default.
   const pending = context?.pending;
+  const useDefault = shouldUseCatalogDefault(pending);
+  const agent = resolve(
+    draft.agent,
+    context?.agent,
+    useDefault ? agents[0] && agentIdentity(agents[0]) : undefined,
+  );
+  const option = agents.find((item) => agentIdentity(item) === agent.value);
   const catalogDefault = catalog?.defaultState === "unknown"
     ? undefined
     : catalog?.default;
   const model = resolve(
     draft.model,
     context?.model,
-    pending ? undefined : option?.model,
-    pending ? undefined : catalogDefault,
+    useDefault ? option?.model : undefined,
+    useDefault ? catalogDefault : undefined,
   );
   const { provider, info } = modelInfo(model.value, catalog);
   const valid = (value: string | undefined) =>

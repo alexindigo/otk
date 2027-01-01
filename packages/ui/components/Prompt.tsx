@@ -45,6 +45,7 @@ import {
   type DraftEdit,
   type DraftSelection,
   operationNotice,
+  type StopMode,
   submitComposerDraft,
 } from "@otk/client";
 import { contextTarget } from "./context-target.ts";
@@ -322,10 +323,12 @@ export default function Composer(
       session?.feedback?.clear();
     },
   });
-  const activate = (source: ComposerSource) =>
-    primary.activate(source).catch(ctx.fail);
+  const activate = (
+    source: ComposerSource,
+    options?: { stopMode?: StopMode },
+  ) => primary.activate(source, options).catch(ctx.fail);
   const interruption = createInterruptConfirmation({
-    interrupt: () => activate("interrupt"),
+    interrupt: () => activate("interrupt", { stopMode: "recall-first" }),
     armed: setArmed,
   });
   // Draft custody can publish without replacing the text. Only a replacement

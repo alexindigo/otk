@@ -4,6 +4,7 @@ import {
   createTranscriptInteraction,
   projectIntervalStops,
   projectTranscript,
+  type TurnPathCollapseState,
 } from "@otk/client";
 import { type Activity, DEFAULT_PREFS, type Message } from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
@@ -11,6 +12,7 @@ import {
   bridgeGapRun,
   collapseAdjacentGaps,
   projectRenderableTranscriptRows,
+  transcriptRowMeasurementKey,
 } from "../components/transcript-rows.ts";
 
 function record(
@@ -318,4 +320,110 @@ Deno.test("2.306: a failed or unchanged gap ends the run", async () => {
     return Promise.resolve();
   }, () => stuck);
   assertEquals(calls, ["gap:a"]);
+});
+
+Deno.test("2.453b: transcriptRowMeasurementKey invalidates on collapse, leadingWork, settledReplies, and fold changes", () => {
+  const emptyCollapse: TurnPathCollapseState = {
+    keys: [],
+    folds: new Map(),
+    members: new Map(),
+    compactedIntervals: new Set(),
+    settledReplies: new Set(),
+    leadingWork: new Map(),
+    leadingOwners: new Map(),
+  };
+  assertEquals(
+    transcriptRowMeasurementKey({
+      key: "gap:1",
+      isGap: true,
+      recordRevision: 3,
+      completionRevision: 2,
+      collapse: emptyCollapse,
+    }),
+    "gap:1",
+  );
+  const base = transcriptRowMeasurementKey({
+    key: "reply:a",
+    isGap: false,
+    recordRevision: 1,
+    completionRevision: 0,
+    collapse: emptyCollapse,
+  });
+  assertEquals(base, "reply:a:1:0:0:0");
+
+  const withCompletion = transcriptRowMeasurementKey({
+    key: "reply:a",
+    isGap: false,
+    recordRevision: 1,
+    completionRevision: 2,
+    collapse: emptyCollapse,
+  });
+  assertEquals(withCompletion, "reply:a:1:2:0:0");
+
+  const settledCollapse: TurnPathCollapseState = {
+    ...emptyCollapse,
+    settledReplies: new Set(["reply:a"]),
+  };
+  assertEquals(
+    transcriptRowMeasurementKey({
+      key: "reply:a",
+      isGap: false,
+      recordRevision: 1,
+      completionRevision: 0,
+      collapse: settledCollapse,
+    }),
+    "reply:a:1:0:1:0",
+  );
+
+  const leadingCollapse: TurnPathCollapseState = {
+    ...settledCollapse,
+    leadingWork: new Map([
+      ["reply:a", {
+        rowKeys: ["reply:work-1", "activity:1"],
+        stops: [{
+          id: "s1",
+          kind: "tool",
+          label: "Read",
+          preview: "",
+          occurrenceCount: 1,
+        }],
+      }],
+    ]),
+  };
+  assertEquals(
+    transcriptRowMeasurementKey({
+      key: "reply:a",
+      isGap: false,
+      recordRevision: 1,
+      completionRevision: 0,
+      collapse: leadingCollapse,
+    }),
+    "reply:a:1:0:1:2:1",
+  );
+
+  const foldKey = "silent-turns:reply:work-1";
+  const foldCollapse: TurnPathCollapseState = {
+    ...emptyCollapse,
+    folds: new Map([
+      [foldKey, {
+        key: foldKey,
+        turns: [],
+        actions: 4,
+        errors: 1,
+        badges: [],
+        stops: [],
+        rowKeys: ["reply:work-1", "reply:work-2"],
+      }],
+    ]),
+  };
+  assertEquals(
+    transcriptRowMeasurementKey({
+      key: foldKey,
+      isGap: false,
+      recordRevision: 0,
+      completionRevision: 0,
+      collapse: foldCollapse,
+    }),
+    "silent-turns:reply:work-1:fold:2:4:1",
+  );
 });

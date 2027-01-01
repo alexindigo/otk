@@ -639,6 +639,7 @@ export class V2Prompt {
           (api) =>
             api.session.inbox.cancel({ sessionID: native, inboxID: messageID }),
           operation,
+          INBOX_CANCEL_SETTLED_TAGS,
         );
         const remaining = await this.reader.inbox(id, signal);
         if (
@@ -664,3 +665,9 @@ export class V2Prompt {
     await Promise.allSettled([...this.#tails.values()]);
   }
 }
+
+export const INBOX_CANCEL_SETTLED_TAGS = [
+  "InboxConflictError",
+  "Session.InboxConflictError",
+  "ConflictError",
+] as const;

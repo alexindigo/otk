@@ -407,3 +407,9 @@ export const FootstepsIcon = (props: { class?: string }) => (
     <path d="M19.52 14h-4.04c-.348 0 -.678 -.179 -.823 -.496c-1.326 -2.904 -.774 -8.504 2.843 -8.504s4.17 5.6 2.843 8.504c-.145 .317 -.475 .496 -.824 .496" />
   </Icon>
 );
+
+export const FolderIcon = (props: { class?: string } = {}) => (
+  <Icon class={props.class}>
+    <path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+  </Icon>
+);

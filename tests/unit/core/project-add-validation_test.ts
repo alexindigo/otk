@@ -6,6 +6,8 @@ import {
   Finishes,
   finishesMigrations,
   OtkDb,
+  programsMigrations,
+  ProgramStore,
   Projects,
   projectsMigrations,
   ProjectTemplates,
@@ -19,6 +21,7 @@ import { test } from "../../support/resources.ts";
 import { fixture } from "../../support/config.ts";
 import { stub } from "./rpc_test.ts";
 import { InboxFeature } from "../../../core/features/inbox.ts";
+import { ProjectPrograms } from "../../../core/features/programs.ts";
 import * as projectScan from "../../../core/features/project-scan.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
@@ -356,5 +359,91 @@ test("projects.add creates by name or explicit opt-in and tracks the resolved di
     assertEquals(invalid.failure.code, "project.directory.invalid");
   } finally {
     await h.close();
+  }
+});
+
+test("leading-underscore project name _distribution validates, resolves, scans, adds, and assigns to a program", async () => {
+  const root = await fixture();
+  const projectsDir = join(root, "projects");
+  const template = join(projectsDir, "{project}");
+  assertEquals(
+    projectScan.validateProjectName("_distribution"),
+    "_distribution",
+  );
+  assertEquals(
+    projectScan.resolveProjectDirectoryFromTemplates("_distribution", [
+      template,
+    ]),
+    join(projectsDir, "_distribution"),
+  );
+
+  const db = new OtkDb(root, [
+    projectsMigrations,
+    programsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+    templates: new ProjectTemplates(db),
+  };
+  const inbox = new InboxFeature(
+    stores,
+    new IndexStore(),
+    "local",
+    () => Promise.resolve([]),
+  );
+  const programs = new ProjectPrograms(
+    new ProgramStore(db),
+    inbox.projectOrder.store,
+    { owner: () => undefined },
+  );
+  const rpc = new RpcRegistry(stub({}, []), db);
+  inbox.register(rpc);
+  programs.register(
+    rpc,
+    () => "local",
+    () => inbox.projectOrder.revision,
+    () => inbox.projectOrder.frame("local"),
+  );
+  try {
+    await rpc.dispatch("projects.templates", { templates: [template] });
+    const createdProgram = await rpc.dispatch("programs.create", {
+      name: "thrudhame",
+    }) as RpcResult<"programs.create">;
+    const added = await rpc.dispatch("projects.add", {
+      name: "_distribution",
+      create: true,
+    }) as RpcResult<"projects.add">;
+    const expectedDir = join(projectsDir, "_distribution");
+    assertEquals(added.directory, expectedDir);
+    assertEquals(added.added, true);
+    assertEquals(added.inactive, false);
+    assert(
+      typeof added.otkProjectID === "string" && added.otkProjectID.length > 0,
+    );
+    assert((await Deno.stat(expectedDir)).isDirectory);
+
+    const scanned = await projectScan.scanProjects([template]);
+    assert(scanned.includes(expectedDir));
+
+    await rpc.dispatch("programs.assign", {
+      project: added.otkProjectID,
+      program: createdProgram.id,
+    });
+    const programsFrame = programs.frame("local");
+    assertEquals(programsFrame.members[added.otkProjectID], {
+      program: createdProgram.id,
+      by: "user",
+    });
+  } finally {
+    programs.close();
+    inbox.close();
+    await db.close();
   }
 });

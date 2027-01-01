@@ -34,6 +34,7 @@ export type ImageFactLease = FactLease<InlineImageFact | ClientImageFailure>;
 export interface FileFacts {
   fact(sessionID: string, path: string): FactLease<FileFact>;
   invalidate(sessionID: string, path: string): void;
+  invalidateRoots(): void;
   image(sessionID: string, path: string): ImageFactLease;
   imageFailed(sessionID: string, path: string): void;
   reconnect(): void;
@@ -93,6 +94,16 @@ export function createFileFacts(
     supported: stat.supported,
     fact: stat.fact,
     invalidate: stat.invalidate,
+    invalidateRoots() {
+      stat.invalidateMatching((fact) =>
+        fact.status === "absent" ||
+        (fact.status === "file" && fact.preview === "none")
+      );
+      images.invalidateMatching((fact) =>
+        fact.status === "unavailable" &&
+        (fact.reason === "outside" || fact.reason === "missing")
+      );
+    },
     image: images.fact,
     imageFailed: images.failed,
     reconnect() {
@@ -294,6 +305,18 @@ function batchCache<
       inFlight.delete(key);
       publish(key, undefined, "pending");
       if (cells.has(key)) demand(key, sessionID, path);
+    },
+    invalidateMatching(matches: (fact: Fact | Failure) => boolean) {
+      for (const [key, entry] of cache) {
+        if (matches(entry.fact)) cache.delete(key);
+      }
+      for (const [key, cell] of cells) {
+        const current = cell.value.state.fact;
+        if (current !== undefined && !matches(current)) continue;
+        inFlight.delete(key);
+        publish(key, undefined, "pending");
+        demand(key, cell.sessionID, cell.path);
+      }
     },
     failed(sessionID: string, path: string) {
       const key = keyFor(sessionID, path);

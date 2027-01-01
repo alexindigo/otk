@@ -45,6 +45,7 @@ export interface ClientDirectoryCatalogs {
   ): DirectoryCatalogLease;
   receive(frame: ServerFrame): void;
   reconnect?(): void;
+  seedFromInitial?(): void;
   hasWatchFailure?(): boolean;
   stop(): void;
 }
@@ -83,6 +84,55 @@ export function staleCatalogValuesForRefresh(
     paths: catalog.paths,
     values: values as DirectoryCatalog["values"],
   };
+}
+
+const RETAINABLE_CHOICE_KINDS = [
+  "models",
+  "agents",
+  "commands",
+  "skills",
+] as const;
+
+/** Keep retained non-file choices while a transient snapshot header omits a
+ * supported kind before its chunks or explicit unavailability arrive. */
+export function preserveRetainedKindsOnSnapshot(
+  previous: DirectoryCatalog | undefined,
+  values: DirectoryCatalog["values"],
+  supportsChoice?: (kind: keyof DirectoryCatalogKinds) => boolean,
+): DirectoryCatalog["values"] {
+  if (!isRetainedStaleCatalog(previous)) return values;
+  let next: Record<string, CatalogValue<unknown>> | undefined;
+  for (const kind of RETAINABLE_CHOICE_KINDS) {
+    if (values[kind] !== undefined) continue;
+    const retained = previous!.values[kind];
+    if (retained?.value === undefined) continue;
+    if (!supportsChoice?.(kind)) continue;
+    next ??= { ...values };
+    next[kind] = {
+      state: "digesting",
+      revision: 0,
+      value: retained.value,
+    };
+  }
+  return (next ?? values) as DirectoryCatalog["values"];
+}
+
+/** Whether a live catalog update made models or agents ready with a new value. */
+export function hasReadyDisplayCatalogUpdate(
+  previous: DirectoryCatalog | undefined,
+  next: DirectoryCatalog | undefined,
+): boolean {
+  if (!next || isRetainedStaleCatalog(next)) return false;
+  for (const kind of ["models", "agents"] as const) {
+    const current = next.values[kind];
+    if (current?.state !== "ready" || current.value === undefined) continue;
+    const old = previous?.values[kind];
+    if (
+      old?.state !== "ready" || old.value !== current.value ||
+      old.revision !== current.revision
+    ) return true;
+  }
+  return false;
 }
 
 function completeCatalogValue(
@@ -382,6 +432,8 @@ export function createDirectoryCatalogs(o: {
   ): Promise<void>;
   codecs: CatalogCodecs;
   supportsChoice?(kind: keyof DirectoryCatalogKinds): boolean;
+  initialCatalog?(directory: string): DirectoryCatalog | undefined;
+  onCatalogReady?(directory: string, catalog: DirectoryCatalog): void;
   factory?: StateFactory;
   diagnostic?(cause: unknown): void;
   /** The directory's failure for one kind (or its watch) changed: the notice
@@ -488,6 +540,9 @@ export function createDirectoryCatalogs(o: {
       values: values as DirectoryCatalog["values"],
     };
     r.notify();
+    if (hasReadyDisplayCatalogUpdate(previous, r.current.catalog)) {
+      o.onCatalogReady?.(r.directory, r.current.catalog);
+    }
     return unsettled();
   };
   /** Ask until each kind has a value or a failure. While the watch is active,
@@ -719,8 +774,16 @@ export function createDirectoryCatalogs(o: {
         };
       }
     }
-    r.current.catalog = { ...catalog, values };
+    const mergedValues = preserveRetainedKindsOnSnapshot(
+      previous,
+      values,
+      o.supportsChoice,
+    );
+    r.current.catalog = { ...catalog, values: mergedValues };
     r.notify();
+    if (hasReadyDisplayCatalogUpdate(previous, r.current.catalog)) {
+      o.onCatalogReady?.(r.directory, r.current.catalog);
+    }
   };
   const stopFiles = (r: Resource) => {
     r.files?.controller.abort();
@@ -887,6 +950,9 @@ export function createDirectoryCatalogs(o: {
         },
       };
       r.notify();
+      if (hasReadyDisplayCatalogUpdate(catalog, r.current.catalog)) {
+        o.onCatalogReady?.(r.directory, r.current.catalog);
+      }
     } catch (cause) {
       r.staging.delete(frame.kind);
       o.diagnostic?.(cause);
@@ -900,7 +966,8 @@ export function createDirectoryCatalogs(o: {
       if (!r) {
         const store = (o.factory ?? createState)({ revision: 0 });
         const current: DirectoryCatalogState = {
-          catalog: retainedCatalogs.get(directory),
+          catalog: retainedCatalogs.get(directory) ??
+            o.initialCatalog?.(directory),
         };
         retainedCatalogs.delete(directory);
         const state: DirectoryCatalogState = {
@@ -1207,6 +1274,16 @@ export function createDirectoryCatalogs(o: {
       for (const r of resources.values()) {
         r.retired.clear();
         watch(r);
+        r.notify();
+      }
+    },
+    seedFromInitial() {
+      if (stopped || !o.initialCatalog) return;
+      for (const r of resources.values()) {
+        if (r.current.catalog !== undefined) continue;
+        const initial = o.initialCatalog(r.directory);
+        if (!initial) continue;
+        r.current.catalog = initial;
         r.notify();
       }
     },

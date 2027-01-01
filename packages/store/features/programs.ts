@@ -3,6 +3,7 @@ import type { OtkDb, StoreWrite } from "../db.ts";
 import type { FeatureMigrations } from "../migrations.ts";
 import { key, MetadataChanges, validateKey } from "./metadata.ts";
 import type { ComputeTargetsStore } from "./compute-targets.ts";
+import type { ImageRootGrantsStore } from "./image-roots.ts";
 import type { SigningStore } from "./signing.ts";
 
 export const programsMigrations: FeatureMigrations = {
@@ -193,6 +194,7 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
     readonly db: OtkDb,
     private readonly signing?: SigningStore,
     private readonly targets?: ComputeTargetsStore,
+    private readonly imageRoots?: ImageRootGrantsStore,
   ) {
     super(db);
     this.policies = new ExecutionPolicyStore(db);
@@ -323,6 +325,7 @@ export class ProgramStore extends MetadataChanges<{ user: string }> {
       );
       this.signing?.setPolicy({ kind: "program", id }, undefined, scope);
       this.targets?.revokeAllForScope({ kind: "program", id }, scope);
+      this.imageRoots?.revokeAllForScope("program", id, scope);
       if (!dismiss) this.#ranks(user, this.list(user).map((row) => row.id));
       this.changed({ user }, scope);
     }, tx);

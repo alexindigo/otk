@@ -99,6 +99,7 @@ Deno.test("V2 shell activity is per running identity, deduplicated and independe
 });
 Deno.test("V2 shell interruption discovers current and original locations, excludes unrelated work and fences each mutation", async () => {
   const owner = new V2Shells(), removed: string[] = [];
+  const order: string[] = [];
   owner.event({
     type: "shell.created",
     location: { directory: "/original" },
@@ -110,6 +111,7 @@ Deno.test("V2 shell interruption discovers current and original locations, exclu
     new AbortController().signal,
     (input, init) => {
       const url = new URL(String(input));
+      order.push(url.pathname);
       if (url.pathname === "/api/session/ses_owner") {
         return Promise.resolve(
           Response.json({ data: { location: { directory: "/current" } } }),
@@ -125,6 +127,7 @@ Deno.test("V2 shell interruption discovers current and original locations, exclu
                   : "sh_current",
               ),
               info("sh_unrelated", "ses_other"),
+              info("sh_child", "ses_child"),
             ],
           }),
         );
@@ -148,6 +151,8 @@ Deno.test("V2 shell interruption discovers current and original locations, exclu
     },
   } as unknown as ActionOperation);
   assertEquals(removed, ["sh_current", "sh_original"]);
+  assertEquals(order[0], "/api/session/ses_owner/interrupt");
+  assertEquals(order.includes("/api/session/ses_child/interrupt"), false);
   assertEquals(fences, 3);
   assertEquals(owner.busy("ses_other"), false);
 });

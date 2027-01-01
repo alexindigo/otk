@@ -15,6 +15,7 @@ import {
   commandProgress,
   confirmedSelections,
   createPromptLedgerView,
+  isUnstartedOutboxItem,
   runningCommands,
   selectionConfirmed,
   shouldCancelRetiredSend,
@@ -94,6 +95,7 @@ function fixture(
       resend: (id) => (calls.push(["resend", id]), done()),
       edit: (id) => calls.push(["edit", id]),
       sendLocalAgain: (id) => (calls.push(["again", id]), done()),
+      cancelLocal: (id) => (calls.push(["cancelLocal", id]), done()),
     },
   });
   const applySelection = (id: string, selection: PromptSelection) => {
@@ -127,6 +129,55 @@ function fixture(
     reconcileHead,
   };
 }
+
+Deno.test("unstarted IDs include in-flight and recallable native pending, never started or uncertain", () => {
+  const f = fixture();
+  const rows = [
+    item("admitted", { phase: "admitted" }),
+    item("waiting", { phase: "waiting", reason: "current-reply" }),
+    item("handed", { phase: "handed", evidence: "in-flight" }),
+    item("accepted", { phase: "accepted", evidence: "native-inbox" }, {
+      recallable: true,
+    }),
+    item("ack", { phase: "handed", evidence: "acknowledged" }),
+    item("owned", { phase: "accepted", evidence: "native-history" }),
+    item("unknown", { phase: "unknown", evidence: "no-receipt" }),
+    item("failed", { phase: "settled", result: "failed", reason: "no" }),
+  ];
+  try {
+    assertEquals(
+      rows.filter(isUnstartedOutboxItem).map((row) => row.messageID),
+      ["admitted", "waiting", "handed", "accepted"],
+    );
+    f.view.frame(rows);
+    assertEquals(f.view.unstarted(), [
+      "admitted",
+      "waiting",
+      "handed",
+      "accepted",
+    ]);
+  } finally {
+    f.view.stop();
+  }
+});
+
+Deno.test("local Sending Recall uses its cancellation port rather than Edit", async () => {
+  const row: LocalPromptRecord = {
+    messageID: "local",
+    session: "server/sess-1",
+    phase: "sending",
+    content: emptyDraft(),
+  };
+  const f = fixture(() => row);
+  try {
+    f.view.local(row);
+    f.view.run(row.messageID, "recall");
+    await Promise.resolve();
+    assertEquals(f.calls, [["cancelLocal", "local"]]);
+  } finally {
+    f.view.stop();
+  }
+});
 
 Deno.test("admitted choices stay visible until the native echo without becoming Send edits", () => {
   const { view, applySelection } = fixture();
@@ -237,7 +288,7 @@ Deno.test("Stop takes back only prompts that have not reached native", () => {
     item("unknown", { phase: "unknown", evidence: "no-receipt" }),
     item("failed", { phase: "settled", result: "failed", reason: "No" }),
   ]);
-  assertEquals(view.unstarted(), ["admitted", "held", "consent"]);
+  assertEquals(view.unstarted(), ["admitted", "held", "consent", "handing"]);
   view.frame([]);
   assertEquals(view.unstarted(), []);
   view.stop();

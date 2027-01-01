@@ -32,6 +32,7 @@ export function ledgerRecallable(
   facts: { idle: boolean; delivery: Pick<PromptDeliveryCapability, "recall"> },
 ): boolean {
   return ledgerLocal(state) ||
+    state.phase === "handed" && state.evidence === "in-flight" ||
     state.phase === "settled" && state.result === "failed" ||
     state.phase === "unknown" && state.evidence === "not-in-history" &&
       facts.idle ||

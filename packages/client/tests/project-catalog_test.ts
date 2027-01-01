@@ -93,3 +93,24 @@ Deno.test("catalog viewing records visits without activation; successful actions
     ["projects.visit", { directory: "/discovered", active: true }],
   ]);
 });
+
+Deno.test("inboxProjects retains 0-session added project even when absent from discovered", () => {
+  const dir = "/home/user/Projects/_distribution";
+  const inbox: InboxSnapshot = {
+    projects: [{
+      directory: dir,
+      added: true,
+      inactive: false,
+      lastVisit: 100,
+    }],
+    tasks: [],
+    seen: {},
+    finishes: {},
+    pathTemplates: [],
+    discovered: [],
+  };
+  const rows = inboxProjects([], inbox, 200);
+  assertEquals(rows.map((p) => [p.directory, p.source, p.section, p.added]), [
+    [dir, "tracked", "live", true],
+  ]);
+});
