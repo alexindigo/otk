@@ -154,7 +154,7 @@ Deno.test("ADB proxy loopback TCP integration filters live grants, tracking and 
     });
     assertEquals(await request(path, "host:list-forward"), {
       status: "OKAY",
-      payload: "A tcp:1 tcp:2\n",
+      payload: "",
     });
     assertEquals((await request(path, "host:kill")).status, "FAIL");
     assertEquals((await request(path, "host:transport:B")).status, "FAIL");
@@ -351,8 +351,6 @@ Deno.test("real native adb uses the scoped tport handshake when installed", asyn
   const proxy = await createAdbBrokerProxy({
     socketPath: path,
     resolveAllowedDevices: () => [{ serial: "A", adbPort: server.port }],
-    connectUpstream: () =>
-      Deno.connect({ hostname: "127.0.0.1", port: server.port }),
   });
   try {
     await t.step(

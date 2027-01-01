@@ -17,6 +17,7 @@ export function validateAdbTar(): TransformStream<Uint8Array, Uint8Array> {
   let pax = false;
   let paxBytes: Uint8Array[] = [];
   let paxSize = 0;
+  let pendingPath: string | undefined;
   function text(bytes: Uint8Array) {
     return new TextDecoder().decode(bytes).replace(/\0.*$/s, "");
   }
@@ -51,8 +52,10 @@ export function validateAdbTar(): TransformStream<Uint8Array, Uint8Array> {
                 );
                 const eq = record.indexOf("=");
                 const key = record.slice(0, eq), value = record.slice(eq + 1);
-                if (key === "path") tarPath(value);
-                else if (
+                if (key === "path") {
+                  tarPath(value);
+                  pendingPath = value;
+                } else if (
                   !["mtime", "atime", "ctime", "uid", "gid", "uname", "gname"]
                     .includes(key)
                 ) {
@@ -72,6 +75,9 @@ export function validateAdbTar(): TransformStream<Uint8Array, Uint8Array> {
         }
         tarPath(text(block.subarray(0, 100)));
         tarPath(text(block.subarray(345, 500)));
+        if (block.subarray(157, 257).some((byte) => byte !== 0)) {
+          invalidAdb("Tar link targets are not allowed");
+        }
         const type = block[156];
         if (![0, 48, 53, 120].includes(type)) {
           invalidAdb("Tar links and special files are not allowed");
@@ -80,6 +86,15 @@ export function validateAdbTar(): TransformStream<Uint8Array, Uint8Array> {
         if (!/^[0-7]+$/.test(sizeText)) invalidAdb("Invalid tar size");
         const size = parseInt(sizeText, 8);
         if (!Number.isSafeInteger(size)) invalidAdb("Invalid tar size");
+        const name = text(block.subarray(0, 100));
+        const prefix = text(block.subarray(345, 500));
+        const fullPath = pendingPath ?? (prefix ? `${prefix}/${name}` : name);
+        if (
+          (type === 53 ||
+            ((type === 0 || type === 48) && fullPath.endsWith("/"))) &&
+          size !== 0
+        ) invalidAdb("Tar directories cannot have payload");
+        if (type !== 120) pendingPath = undefined;
         remaining = Math.ceil(size / 512) * 512;
         pax = type === 120;
         paxSize = size;

@@ -23,7 +23,7 @@ export function defaultAdbCommandSpawner(
     args: [...args],
     clearEnv: true,
     env: {
-      PATH: "/usr/local/bin:/usr/bin:/bin",
+      PATH: Deno.env.get("PATH") || "/usr/local/bin:/usr/bin:/bin",
       HOME: Deno.env.get("HOME") ?? "",
     },
     stdin: options.stdin,

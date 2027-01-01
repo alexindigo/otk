@@ -40,6 +40,14 @@ import {
   validateTargetScope,
 } from "../../../core/features/targets.ts";
 import { createDigitalOceanProvider } from "@otk/target-digitalocean";
+import {
+  createAdbBrokerProxy,
+  encodeAdbFrame,
+  readAdbBytes,
+  readAdbFrame,
+  writeAdbBytes,
+} from "@otk/target-adb";
+import { closeFake, FakeAdbServer } from "../../support/fake-adb.ts";
 import { test } from "../../support/resources.ts";
 import { cfg, fixture } from "./support.ts";
 
@@ -139,6 +147,194 @@ function fakeProvider(
       : {}),
   };
 }
+
+test("authorization subscription closes idle ADB and owned forwards on uncoupled ProgramStore deactivation", async () => {
+  const db = new OtkDb(await fixture(), [
+    computeTargetsMigrations,
+    programsMigrations,
+  ], { busyms: 5000 });
+  const store = new ComputeTargetsStore(db);
+  // Deliberately no targets argument: deactivation must not depend on deleting grants.
+  const programs = new ProgramStore(db);
+  const server = new FakeAdbServer();
+  const root = await Deno.makeTempDir({ prefix: "adb-auth-" });
+  let scopeStops = 0;
+  const feature = new TargetsFeature(store, [fakeProvider()], {
+    scopeActive: (scope) =>
+      scope.kind !== "program" || programs.hasActive("local", scope.id),
+    listenScopeChanges(changed) {
+      const stop = programs.listen(() => changed());
+      return () => {
+        scopeStops++;
+        stop();
+      };
+    },
+  });
+  const clients: Deno.Conn[] = [];
+  const proxies: Awaited<ReturnType<typeof createAdbBrokerProxy>>[] = [];
+  let activeSubscriptions = 0;
+  try {
+    store.upsert({
+      id: "phone",
+      label: "Phone",
+      provider: "fake-vm",
+      config: { serial: "A", adbPort: server.port },
+      capabilities: {},
+    });
+    for (const deactivate of ["remove", "dismiss"] as const) {
+      const id = deactivate === "remove"
+        ? programs.create("local", "Build")
+        : programs.ensureAuto("local", "project");
+      const scope = { kind: "program", id } as const;
+      store.grant(scope, "phone");
+      await Promise.resolve();
+      const before = store.grants();
+      const snapshot = feature.snapshot();
+      let authorizationChanges = 0, frames = 0;
+      const stopAuthorization = feature.listenAuthorization(() =>
+        authorizationChanges++
+      );
+      const stopFrames = feature.listen(() => frames++);
+      const path = root + "/" + deactivate;
+      const proxy = await createAdbBrokerProxy({
+        socketPath: path,
+        resolveAllowedDevices: () =>
+          feature.targetsForScope(scope).map((target) => ({
+            serial: String(target.config.serial),
+            adbPort: Number(target.config.adbPort),
+          })),
+        subscribeGrants(changed) {
+          activeSubscriptions++;
+          const stop = feature.listenAuthorization(changed);
+          return () => {
+            activeSubscriptions--;
+            stop();
+          };
+        },
+      });
+      proxies.push(proxy);
+      const idle = await Deno.connect({ transport: "unix", path });
+      clients.push(idle);
+      await writeAdbBytes(idle, encodeAdbFrame("host:transport:A"));
+      assertEquals(
+        new TextDecoder().decode(await readAdbBytes(idle, 4)),
+        "OKAY",
+      );
+      await writeAdbBytes(idle, encodeAdbFrame("shell:idle"));
+      assertEquals(
+        new TextDecoder().decode(await readAdbBytes(idle, 4)),
+        "OKAY",
+      );
+      const forward = await Deno.connect({ transport: "unix", path });
+      clients.push(forward);
+      await writeAdbBytes(
+        forward,
+        encodeAdbFrame("host-serial:A:forward:tcp:0;tcp:7"),
+      );
+      assertEquals(
+        new TextDecoder().decode(await readAdbBytes(forward, 8)),
+        "OKAYOKAY",
+      );
+      const port = Number(await readAdbFrame(forward));
+      const stream = await Deno.connect({ hostname: "127.0.0.1", port });
+      clients.push(stream);
+      await writeAdbBytes(stream, new Uint8Array([42]));
+      assertEquals(await readAdbBytes(stream, 1), new Uint8Array([42]));
+      programs[deactivate]("local", id);
+      assertEquals(feature.targetsForScope(scope), []);
+      assertEquals(store.grants(), before);
+      assertEquals(await idle.read(new Uint8Array(1)), null);
+      assertEquals(await stream.read(new Uint8Array(1)), null);
+      await assertRejects(() => Deno.connect({ hostname: "127.0.0.1", port }));
+      assertEquals(feature.snapshot(), snapshot);
+      assertEquals(frames, 0);
+      assertEquals(authorizationChanges, 1);
+      stopAuthorization();
+      store.revoke(scope, "phone");
+      assertEquals(authorizationChanges, 1);
+      stopFrames();
+      await proxy.close(); // Same authorization unsubscribe owned by composition's lease.
+      assertEquals(activeSubscriptions, 0);
+    }
+    let changes = 0, hookStops = 0;
+    let scopeChanged = () => {};
+    const stop = feature.listenAuthorization(() => changes++);
+    const stopHooks = feature.addHooks({
+      listenScopeChanges(changed) {
+        scopeChanged = changed;
+        return () => hookStops++;
+      },
+    });
+    const before = changes;
+    scopeChanged();
+    assertEquals(changes, before + 1);
+    stopHooks();
+    stopHooks();
+    assertEquals(hookStops, 1);
+    const after = changes;
+    stop();
+    store.grant({ kind: "other", id: "other" }, "phone");
+    store.revoke({ kind: "other", id: "other" }, "phone");
+    assertEquals(changes, after);
+    let revocations = 0;
+    feature.listenAuthorization(() => revocations++);
+    store.grant({ kind: "other", id: "other" }, "phone");
+    store.revoke({ kind: "other", id: "other" }, "phone");
+    assertEquals(revocations, 2);
+    feature.close();
+    assertEquals(scopeStops, 1);
+    programs.create("local", "After close");
+    store.grant({ kind: "other", id: "other" }, "phone");
+    assertEquals(revocations, 2);
+  } finally {
+    clients.forEach(closeFake);
+    await Promise.all(proxies.map((proxy) => proxy.close()));
+    feature.close();
+    await server.close();
+    await db.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+test("authorization close joins every synchronous scope/store unsubscribe even if one fails", async () => {
+  const db = new OtkDb(await fixture(), [computeTargetsMigrations], {
+    busyms: 5000,
+  });
+  const store = new ComputeTargetsStore(db);
+  const listen = store.listen.bind(store);
+  let storeStops = 0, scopeStops = 0, otherStops = 0;
+  store.listen = (changed) => {
+    const stop = listen(changed);
+    return () => {
+      storeStops++;
+      stop();
+    };
+  };
+  const hook = {
+    listenScopeChanges: (_changed: () => void) => () => {
+      scopeStops++;
+      throw new Error("fixture unsubscribe failure");
+    },
+  };
+  const feature = new TargetsFeature(store, [], hook);
+  try {
+    const stop = feature.addHooks(hook);
+    assertEquals(feature.addHooks(hook), stop);
+    feature.addHooks({
+      listenScopeChanges: () => () => {
+        otherStops++;
+      },
+    });
+    assertThrows(() => feature.close(), AggregateError);
+    assertEquals([scopeStops, otherStops, storeStops], [1, 1, 1]);
+    feature.close();
+    stop();
+    assertEquals([scopeStops, otherStops, storeStops], [1, 1, 1]);
+  } finally {
+    feature.close();
+    await db.close();
+  }
+});
 
 test("target validation helpers enforce strict IDs, scopes, capability flags, security diffs, and provider intersection", () => {
   assertEquals(validateTargetID("vm-build.1"), "vm-build.1");

@@ -7,8 +7,12 @@ import {
   renderAdbCliWrapper,
   renderAdbLaunchShim,
 } from "../mod.ts";
-import { createAdbBrokerProxy } from "@otk/target-adb";
-import { FakeAdbServer } from "../../../tests/support/fake-adb.ts";
+import {
+  createAdbBrokerProxy,
+  readAdbFrame,
+  writeAdbBytes,
+} from "@otk/target-adb";
+import { closeFake, FakeAdbServer } from "../../../tests/support/fake-adb.ts";
 
 const decoder = new TextDecoder();
 
@@ -54,6 +58,64 @@ Deno.test("ADB shim delegates live, wrapper installs atomically, custom/symlink 
     await assertRejects(() => installTargets(root), Error, "existing file");
   } finally {
     await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("Python forward optional port framing accepts EOF but rejects partial frames without trailing FAIL", async () => {
+  const home = await Deno.makeTempDir({ prefix: "a-" });
+  const directory = await installTargets(home);
+  const listener = Deno.listen({
+    transport: "unix",
+    path: directory.adbSocketPath,
+  });
+  const python =
+    'import runpy,sys; d=runpy.run_path(sys.argv[1]); d["main"].__globals__["real_adb"]=lambda:None; sys.exit(d["main"](sys.argv[2:]))';
+  try {
+    for (const suffix of ["", "00041234", "00", "000412"]) {
+      const fixture = (async () => {
+        const conn = await listener.accept();
+        try {
+          assertEquals(
+            await readAdbFrame(conn),
+            "host-serial:A:forward:tcp:0;tcp:1",
+          );
+          await writeAdbBytes(
+            conn,
+            new TextEncoder().encode("OKAYOKAY" + suffix),
+          );
+        } finally {
+          closeFake(conn);
+        }
+      })();
+      const result = await new Deno.Command("python3", {
+        args: [
+          "-c",
+          python,
+          directory.adbCliPath,
+          "-s",
+          "A",
+          "forward",
+          "tcp:0",
+          "tcp:1",
+        ],
+        env: { HOME: home, TMPDIR: home },
+        stdin: "null",
+      }).output();
+      await fixture;
+      assertEquals(
+        result.code === 0,
+        suffix === "" || suffix === "00041234",
+        decoder.decode(result.stderr),
+      );
+      assertEquals(
+        decoder.decode(result.stdout),
+        suffix === "00041234" ? "1234\n" : "",
+      );
+      assert(!decoder.decode(result.stderr).includes("FAIL"));
+    }
+  } finally {
+    closeFake(listener);
+    await Deno.remove(home, { recursive: true });
   }
 });
 
@@ -138,9 +200,16 @@ Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync, insta
     );
     const uninstalled = await run(["uninstall", "-k", "org.example.test"]);
     assertEquals(uninstalled.code, 0, decoder.decode(uninstalled.stderr));
-    for (const name of ["forward", "reverse"]) {
+    const forward = await run(["forward", "tcp:0", "tcp:2"]);
+    assertEquals(forward.code, 0, decoder.decode(forward.stderr));
+    const localPort = decoder.decode(forward.stdout).trim();
+    assert(/^\d+$/.test(localPort));
+    for (const name of ["forward"]) {
       for (
-        const args of [["--list"], ["tcp:1", "tcp:2"], ["--remove", "tcp:1"]]
+        const args of [["--list"], [`tcp:${localPort}`, "tcp:2"], [
+          "--remove",
+          `tcp:${localPort}`,
+        ]]
       ) {
         const result = await run([name, ...args]);
         assertEquals(
@@ -155,6 +224,39 @@ Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync, insta
     }
     assertEquals((await run(["uninstall"])).code, 1);
     assertEquals((await run(["forward", "--remove-all"])).code, 1);
+    for (
+      const args of [["--list"], ["tcp:1", "tcp:2"], ["--remove", "tcp:1"]]
+    ) {
+      const result = await run(["reverse", ...args]);
+      assertEquals(result.code, 1);
+      assert(
+        decoder.decode(result.stderr).includes("Reverse forwarding is blocked"),
+      );
+    }
+    const rejectedEmulator = await run(["-e", "install", local]);
+    assertEquals(rejectedEmulator.code, 1);
+    assert(decoder.decode(rejectedEmulator.stderr).includes("use -s SERIAL"));
+    for (const command of ["shell", "exec-out"]) {
+      const result = await run([command, "pm list packages | grep foo"]);
+      assertEquals(result.code, 0, decoder.decode(result.stderr));
+      assert(server.requests.includes(
+        (command === "shell" ? "shell,v2,raw:" : "exec:") +
+          "pm list packages | grep foo",
+      ));
+    }
+    assertEquals((await run(["logcat", "-d", "tag with spaces"])).code, 0);
+    assert(server.requests.includes("exec:logcat -d 'tag with spaces'"));
+    await Deno.chmod(local, 0o6751);
+    for (const remote of ["/sdcard", "/sdcard/"]) {
+      const result = await run(["push", local, remote]);
+      assertEquals(result.code, 0, decoder.decode(result.stderr));
+      assert(server.syncRequests.includes("STAT:" + remote));
+      assertEquals(
+        decoder.decode(server.files.get("/sdcard/source")),
+        "apk bytes",
+      );
+      assertEquals(server.fileModes.get("/sdcard/source"), 0o100751);
+    }
   } finally {
     await proxy.close();
     await server.close();

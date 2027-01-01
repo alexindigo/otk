@@ -558,7 +558,7 @@ async function compose(
                   .filter((target) => target.provider === "adb-device")
                   .map((target) => validateAdbDeviceConfig(target.config)),
               subscribeGrants: (changed) =>
-                targetBroker.feature.listen(() => changed()),
+                targetBroker.feature.listenAuthorization(changed),
             });
             return {
               async close() {

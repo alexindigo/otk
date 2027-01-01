@@ -186,9 +186,14 @@ Deno.test("ADB provider exec streams exact stdout/stderr and remote exit; cancel
       stdin: "null",
     });
     const reader = child.stdout.getReader();
+    const abortKills: Deno.Signal[] = [];
     const abortProvider = createAdbDeviceProvider({
       spawn: () => ({
         ...child,
+        kill(signal = "SIGTERM") {
+          abortKills.push(signal);
+          child.kill(signal);
+        },
         stdout: new ReadableStream({
           start(c) {
             c.enqueue(new TextEncoder().encode("ready"));
@@ -203,13 +208,13 @@ Deno.test("ADB provider exec streams exact stdout/stderr and remote exit; cancel
     })[Symbol.asyncIterator]();
     assertEquals((await iterator.next()).value?.t, "stdout");
     abort.abort();
+    assert(abortKills.includes("SIGTERM"));
     const rest = await Array.fromAsync({
       [Symbol.asyncIterator]: () => iterator,
     });
     assert(rest.some((e) => e.t === "error" && e.code === "cancelled"));
     await reader.cancel();
     reader.releaseLock();
-    assert(local.kills.includes("SIGTERM"));
   } finally {
     await Deno.remove(root, { recursive: true });
   }

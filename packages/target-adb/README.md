@@ -17,6 +17,14 @@ authorization boundary; the modern handshake relays its eight raw transport-ID
 bytes. Ambiguous any/USB selection, transport-ID selection, local selection and
 daemon controls fail closed.
 
+Forwarding is broker-owned: numeric local `tcp:` endpoints bind only to
+`127.0.0.1` (including ephemeral port zero), and accepted connections select the
+granted serial before opening the validated device service. Native post-select
+and serial-qualified requests use the same ownership checks. Inventory, rebind
+and remove affect only this proxy's listeners, never shared-daemon forwards.
+Scope deactivation, grant revocation, endpoint changes and proxy close retire
+owned listeners and active streams automatically. Reverse forwarding is denied.
+
 Provider exec uses a nonce exit trailer and bounded pipe reads. Sync accepts
 regular files/directories and safe PAX metadata only, rejecting links and
 special files before extraction into a workspace-local staging directory. Pull

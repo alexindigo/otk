@@ -27,6 +27,7 @@ import select
 import shlex
 import shutil
 import socket
+import stat
 import struct
 import sys
 import uuid
@@ -49,8 +50,13 @@ def frame(conn, text):
     conn.sendall(("%04x" % len(data)).encode() + data)
 
 
-def payload(conn):
-    return exact(conn, int(exact(conn, 4), 16))
+def payload(conn, optional=False):
+    header = conn.recv(4) if optional else exact(conn, 4)
+    if optional:
+        if not header:
+            return None
+        header += exact(conn, 4 - len(header))
+    return exact(conn, int(header, 16))
 
 
 def okay(conn):
@@ -97,34 +103,88 @@ def copy_output(conn, output):
         output.flush()
 
 
+class ShellOutput:
+    """Incremental shell-v2 decoder; retain only a partial five-byte header."""
+    def __init__(self, stdout, stderr):
+        self.stdout, self.stderr = stdout, stderr
+        self.header = bytearray()
+        self.remaining = 0
+        self.kind = None
+        self.exit_code = None
+
+    def feed(self, data):
+        offset = 0
+        while offset < len(data):
+            if self.kind is None:
+                count = min(5 - len(self.header), len(data) - offset)
+                self.header.extend(data[offset:offset + count])
+                offset += count
+                if len(self.header) < 5:
+                    break
+                self.kind, self.remaining = struct.unpack("<BI", self.header)
+                self.header.clear()
+                self.exit_code = None
+            count = min(self.remaining, len(data) - offset)
+            chunk = data[offset:offset + count]
+            offset += count
+            self.remaining -= count
+            if self.kind == 3 and chunk and self.exit_code is None:
+                self.exit_code = chunk[0]
+            elif self.kind in (1, 2) and chunk:
+                output = self.stderr if self.kind == 2 else self.stdout
+                output.write(chunk)
+                output.flush()
+            if self.remaining == 0:
+                if self.kind == 3:
+                    return self.exit_code if self.exit_code is not None else 1
+                self.kind = None
+        return None
+
+
+def shell_exchange(conn, stdin, stdout, stderr):
+    conn.setblocking(False)
+    output = ShellOutput(stdout, stderr)
+    input_open = stdin is not None
+    pending = memoryview(b"" if input_open else struct.pack("<BI", 4, 0))
+    while True:
+        inputs = [conn]
+        if input_open and not pending:
+            inputs.append(stdin)
+        ready, writable, _ = select.select(inputs, [conn] if pending else [], [])
+        # Always drain output before attempting another bounded stdin write.
+        if conn in ready:
+            try:
+                data = conn.recv(65536)
+            except BlockingIOError:
+                data = None
+            if data == b"":
+                raise RuntimeError("ADB connection closed before shell exit")
+            if data:
+                code = output.feed(data)
+                if code is not None:
+                    return code
+        if input_open and stdin in ready:
+            data = os.read(stdin.fileno(), 65536)
+            pending = memoryview(struct.pack("<BI", 0 if data else 4, len(data)) + data)
+            if not data:
+                input_open = False
+        if pending and conn in writable:
+            try:
+                count = conn.send(pending)
+                pending = pending[count:]
+                if count == 0:
+                    input_open, pending = False, memoryview(b"")
+            except BlockingIOError:
+                pass
+            except BrokenPipeError:
+                # The remote may have exited without consuming stdin. Drain its output/exit.
+                input_open, pending = False, memoryview(b"")
+
+
 def shell(path, serial, command, interactive=False):
     with device(path, serial, "shell,v2,raw:" + command) as conn:
-        inputs = [conn]
-        if interactive:
-            inputs.append(sys.stdin.buffer)
-        else:
-            try:
-                conn.sendall(struct.pack("<BI", 4, 0))
-            except BrokenPipeError:
-                pass  # A command may exit before reading stdin; still consume its exit packet.
-        while True:
-            ready, _, _ = select.select(inputs, [], [])
-            if conn in ready:
-                kind, count = struct.unpack("<BI", exact(conn, 5))
-                data = exact(conn, count)
-                if kind == 3:
-                    return data[0] if data else 1
-                output = sys.stderr.buffer if kind == 2 else sys.stdout.buffer
-                output.write(data)
-                output.flush()
-            if interactive and sys.stdin.buffer in ready:
-                data = os.read(sys.stdin.fileno(), 65536)
-                try:
-                    conn.sendall(struct.pack("<BI", 0 if data else 4, len(data)) + data)
-                except BrokenPipeError:
-                    data = b""
-                if not data:
-                    inputs.remove(sys.stdin.buffer)
+        return shell_exchange(conn, sys.stdin.buffer if interactive else None,
+                              sys.stdout.buffer, sys.stderr.buffer)
 
 
 def sync_message(conn, kind, data):
@@ -139,15 +199,30 @@ def sync_result(conn):
         raise RuntimeError("Invalid ADB sync response")
 
 
+def sync_stat(conn, remote):
+    sync_message(conn, b"STAT", remote.encode())
+    kind = exact(conn, 4)
+    if kind == b"FAIL":
+        raise RuntimeError(exact(conn, struct.unpack("<I", exact(conn, 4))[0]).decode(errors="replace"))
+    if kind != b"STAT":
+        raise RuntimeError("Invalid ADB sync stat response")
+    mode, _, _ = struct.unpack("<III", exact(conn, 12))
+    return mode
+
+
 def push(path, serial, local, remote):
     with device(path, serial, "sync:") as conn, open(local, "rb") as source:
-        sync_message(conn, b"SEND", (remote + ",33206").encode())
+        if stat.S_ISDIR(sync_stat(conn, remote)):
+            remote = remote.rstrip("/") + "/" + os.path.basename(local)
+        info = os.fstat(source.fileno())
+        mode = (info.st_mode & 0o777) | 0o100000
+        sync_message(conn, b"SEND", (remote + "," + str(mode)).encode())
         while True:
             chunk = source.read(65536)
             if not chunk:
                 break
             sync_message(conn, b"DATA", chunk)
-        conn.sendall(b"DONE" + struct.pack("<I", int(os.stat(local).st_mtime) & 0xffffffff))
+        conn.sendall(b"DONE" + struct.pack("<I", int(info.st_mtime) & 0xffffffff))
         sync_result(conn)
     return 0
 
@@ -187,7 +262,7 @@ def install(path, serial, args):
         shell(path, serial, "rm -f " + shlex.quote(remote))
 
 
-def forwarding(path, serial, command, args):
+def forwarding(path, serial, args):
     if args == ["--list"]:
         subcommand = "list-forward"
     elif len(args) == 2 and args[0] == "--remove":
@@ -195,14 +270,13 @@ def forwarding(path, serial, command, args):
     elif len(args) == 2:
         subcommand = "forward:" + args[0] + ";" + args[1]
     else:
-        raise ValueError(command + " [--list | --remove ENDPOINT | LOCAL REMOTE]")
-    request = "reverse:" + subcommand if command == "reverse" else host_request(serial, subcommand)
-    conn = device(path, serial, request) if command == "reverse" else connect(path, request)
+        raise ValueError("forward [--list | --remove ENDPOINT | LOCAL REMOTE]")
+    conn = connect(path, host_request(serial, subcommand))
     with conn:
         if args != ["--list"]:
             okay(conn)
         if args == ["--list"] or subcommand.startswith("forward:"):
-            data = payload(conn)
+            data = payload(conn, optional=subcommand.startswith("forward:"))
             if data:
                 sys.stdout.buffer.write(data + (b"" if data.endswith(b"\\n") else b"\\n"))
     return 0
@@ -234,7 +308,9 @@ def parse_global_options(args):
                 raise ValueError("Transport-ID selection is not allowed by OTK; use -s SERIAL")
             serial = args[index + 1]
             index += 2
-        elif option in ("-d", "-e"):
+        elif option == "-e":
+            raise ValueError("Emulator selection is not allowed by OTK; use -s SERIAL")
+        elif option == "-d":
             index += 1
         elif option == "-a":
             raise ValueError("ADB server listen options are not allowed by OTK")
@@ -248,12 +324,14 @@ def parse_global_options(args):
 def main(args):
     path = os.path.expanduser("~/.local/share/otk-targets/adb.sock")
     if not args or args in (["--help"], ["help"]):
-        print("OTK scoped adb: devices [-l], [-s SERIAL] shell/exec-out/logcat/push/pull/install/uninstall/forward/reverse/get-state/wait-for-device")
+        print("OTK scoped adb: devices [-l], [-s SERIAL] shell/exec-out/logcat/push/pull/install/uninstall/forward/get-state/wait-for-device (reverse is blocked)")
         return 0
     if args == ["version"]:
         print("Android Debug Bridge - OTK scoped client v1")
         return 0
     serial, command_args = parse_global_options(args)
+    if command_args[0] == "reverse":
+        raise ValueError("Reverse forwarding is blocked by the OTK broker")
     if not os.path.exists(path):
         raise RuntimeError("OTK ADB broker is not attached")
     binary = real_adb()
@@ -279,10 +357,10 @@ def main(args):
                 okay(conn)
         return 0
     if command == "shell":
-        return shell(path, serial, " ".join(shlex.quote(a) for a in args), interactive=True)
+        return shell(path, serial, " ".join(args), interactive=True)
     if command in ("exec-out", "logcat"):
-        argv = (["logcat"] if command == "logcat" else []) + args
-        with device(path, serial, "exec:" + " ".join(shlex.quote(a) for a in argv)) as conn:
+        remote = " ".join(args) if command == "exec-out" else " ".join(["logcat"] + [shlex.quote(a) for a in args])
+        with device(path, serial, "exec:" + remote) as conn:
             return copy_output(conn, sys.stdout.buffer)
     if command == "push" and len(args) == 2:
         return push(path, serial, *args)
@@ -294,8 +372,8 @@ def main(args):
         if len(args) not in (1, 2) or (len(args) == 2 and args[0] != "-k"):
             raise ValueError("uninstall [-k] PACKAGE")
         return shell(path, serial, "pm uninstall " + " ".join(shlex.quote(a) for a in args))
-    if command in ("forward", "reverse"):
-        return forwarding(path, serial, command, args)
+    if command == "forward":
+        return forwarding(path, serial, args)
     raise ValueError("Unsupported ADB command: " + command)
 
 
