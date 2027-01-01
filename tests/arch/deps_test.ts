@@ -21,6 +21,7 @@ const allowed: Record<string, readonly string[]> = {
   contract: [],
   json: [],
   "target-contract": [],
+  "target-adb": ["target-contract"],
   "target-ssh-core": ["target-contract"],
   "target-ssh": ["target-contract", "target-ssh-core"],
   targets: [],
@@ -1051,6 +1052,7 @@ Deno.test("final application entries compose public kit modules and keep reflect
       "@otk/protocol",
       "@otk/signing", // Main injects the signing port; Docker has no signing-package edge.
       "@otk/targets",
+      "@otk/target-adb",
       "@otk/target-libvirt-local",
       "@otk/target-ssh",
       "@otk/target-proxmox-lxc",

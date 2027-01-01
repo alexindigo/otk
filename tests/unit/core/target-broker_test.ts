@@ -514,6 +514,14 @@ test("TargetBroker returns uniform 404 for missing/ungranted targets, redacts ra
 
     // Unavailable provider returns 503 without leaking provider kind; raw kind logged host-side.
     store.grant(scope, "vm-missing-prov");
+    assertEquals(
+      broker.grantedTargetsForScope(scope).map((target) => target.id),
+      ["vm-missing-prov"],
+    );
+    assertEquals(
+      broker.grantedTargetsForScope({ kind: "program", id: "other" }),
+      [],
+    );
     const unavailable = await answerTargetBrokerRequest(
       new Request("http://localhost/targets/vm-missing-prov/status"),
       caller,
@@ -532,6 +540,10 @@ test("TargetBroker returns uniform 404 for missing/ungranted targets, redacts ra
 
     // Grant vm-1 -> visible, host config hidden, disabled start still 403.
     store.grant(scope, "vm-1");
+    assertEquals(
+      broker.grantedTargetsForScope(scope).map((target) => target.id).sort(),
+      ["vm-1", "vm-missing-prov"],
+    );
     const listAfter = await answerTargetBrokerRequest(
       new Request("http://localhost/targets"),
       caller,

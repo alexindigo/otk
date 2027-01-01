@@ -4,6 +4,7 @@ import { sourceInventory } from "./analysis.ts";
 import { nodes, parse } from "./syntax.ts";
 
 export const TARGET_PROVIDER_KINDS = [
+  "adb-device",
   "libvirt-local",
   "ssh-target",
   "proxmox-lxc",

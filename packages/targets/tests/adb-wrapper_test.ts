@@ -1,0 +1,273 @@
+// SPDX-License-Identifier: LGPL-3.0-only
+import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  adbWrapperMarker,
+  installTargets,
+  isManagedAdbWrapper,
+  renderAdbCliWrapper,
+  renderAdbLaunchShim,
+} from "../mod.ts";
+import { createAdbBrokerProxy } from "@otk/target-adb";
+import { FakeAdbServer } from "../../../tests/support/fake-adb.ts";
+
+const decoder = new TextDecoder();
+
+Deno.test("ADB shim delegates live, wrapper installs atomically, custom/symlink conflicts are preserved", async () => {
+  const root = await Deno.makeTempDir({ prefix: "adb-" });
+  try {
+    const shim = root + "/adb";
+    await Deno.writeTextFile(shim, renderAdbLaunchShim(), { mode: 0o700 });
+    const missing = await new Deno.Command(shim, { env: { HOME: root } })
+      .output();
+    assertEquals(missing.code, 127);
+    const directory = await installTargets(root);
+    assertEquals(
+      directory.adbSocketPath,
+      root + "/.local/share/otk-targets/adb.sock",
+    );
+    assertEquals(
+      await Deno.readTextFile(directory.adbCliPath),
+      renderAdbCliWrapper(),
+    );
+    assertEquals((await Deno.lstat(directory.adbCliPath)).mode! & 0o777, 0o700);
+    assert(isManagedAdbWrapper(renderAdbCliWrapper()));
+    assert(!isManagedAdbWrapper("#!/bin/sh\ncustom"));
+    await Deno.writeTextFile(
+      directory.adbCliPath,
+      `#!/usr/bin/env python3\n${adbWrapperMarker}\nprint("old")\n`,
+    );
+    await installTargets(root);
+    assertEquals(
+      await Deno.readTextFile(directory.adbCliPath),
+      renderAdbCliWrapper(),
+    );
+    const version = await new Deno.Command(shim, {
+      args: ["version"],
+      env: { HOME: root },
+    }).output();
+    assertEquals(version.code, 0);
+    assert(decoder.decode(version.stdout).includes("OTK scoped"));
+    await Deno.writeTextFile(directory.adbCliPath, "#!/bin/sh\ncustom");
+    await assertRejects(() => installTargets(root), Error, "non-OTK");
+    await Deno.remove(directory.adbCliPath);
+    await Deno.symlink(root + "/user-file", directory.adbCliPath);
+    await assertRejects(() => installTargets(root), Error, "existing file");
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("standalone Python ADB fallback runs devices, shell, exec, sync, install and forwarding over the scoped proxy", async () => {
+  const home = await Deno.makeTempDir({ prefix: "a-" });
+  const directory = await installTargets(home);
+  const server = new FakeAdbServer();
+  const proxy = await createAdbBrokerProxy({
+    socketPath: directory.adbSocketPath,
+    validateDirectory: directory.validate,
+    resolveAllowedDevices: () => [{ serial: "A", adbPort: server.port }],
+  });
+  // Force the no-android-tools code path regardless of the test guest's installed packages.
+  const python =
+    'import runpy,sys; d=runpy.run_path(sys.argv[1]); d["main"].__globals__["real_adb"]=lambda:None; sys.exit(d["main"](sys.argv[2:]))';
+  const run = (args: string[]) =>
+    new Deno.Command("python3", {
+      args: ["-c", python, directory.adbCliPath, ...args],
+      clearEnv: true,
+      env: { HOME: home, PATH: "/usr/bin:/bin", TMPDIR: home },
+      stdin: "null",
+    }).output();
+  try {
+    const devices = await run(["devices", "-l"]);
+    assertEquals(devices.code, 0, decoder.decode(devices.stderr));
+    assert(decoder.decode(devices.stdout).includes("Pixel_10a"));
+    assert(!decoder.decode(devices.stdout).includes("Secret"));
+    for (
+      const flag of ["-H", "-P", "-L", "-Hhost", "-P5037", "-Ltcp:host:5037"]
+    ) assertEquals((await run([flag, "x", "devices"])).code, 1);
+    assertEquals((await run(["-s", "B", "get-state"])).code, 1);
+    assertEquals((await run(["kill-server"])).code, 1);
+    for (
+      const command of [
+        ["get-state"],
+        ["wait-for-device"],
+        ["shell", "echo", "hello"],
+        ["exec-out", "cat", "file"],
+        ["logcat", "-d"],
+      ]
+    ) {
+      const result = await run(command);
+      assertEquals(
+        result.code,
+        0,
+        `${command}: ${decoder.decode(result.stderr)}`,
+      );
+    }
+    const local = home + "/source";
+    await Deno.writeTextFile(local, "apk bytes");
+    const pushed = await run(["push", local, "/data/local/tmp/file"]);
+    assertEquals(pushed.code, 0, decoder.decode(pushed.stderr));
+    assertEquals(
+      decoder.decode(server.files.get("/data/local/tmp/file")),
+      "apk bytes",
+    );
+    const pulled = await run(["pull", "/data/local/tmp/file", home + "/dest"]);
+    assertEquals(pulled.code, 0, decoder.decode(pulled.stderr));
+    assertEquals(await Deno.readTextFile(home + "/dest"), "apk bytes");
+    await Deno.writeTextFile(home + "/dest", "keep me");
+    assertEquals((await run(["pull", "/missing", home + "/dest"])).code, 1);
+    assertEquals(await Deno.readTextFile(home + "/dest"), "keep me");
+    const installed = await run(["install", "-r", local]);
+    assertEquals(installed.code, 0, decoder.decode(installed.stderr));
+    assert(
+      server.shells.some((s) =>
+        s.startsWith("pm install -r /data/local/tmp/otk-install-")
+      ),
+    );
+    assert(
+      server.shells.some((s) =>
+        s.startsWith("rm -f /data/local/tmp/otk-install-")
+      ),
+    );
+    const beforeCleanup = server.shells.filter((s) =>
+      s.startsWith("rm -f ")
+    ).length;
+    assertEquals((await run(["install", home + "/missing.apk"])).code, 1);
+    assertEquals(
+      server.shells.filter((s) => s.startsWith("rm -f ")).length,
+      beforeCleanup + 1,
+    );
+    const uninstalled = await run(["uninstall", "-k", "org.example.test"]);
+    assertEquals(uninstalled.code, 0, decoder.decode(uninstalled.stderr));
+    for (const name of ["forward", "reverse"]) {
+      for (
+        const args of [["--list"], ["tcp:1", "tcp:2"], ["--remove", "tcp:1"]]
+      ) {
+        const result = await run([name, ...args]);
+        assertEquals(
+          result.code,
+          0,
+          `${name} ${args}: ${decoder.decode(result.stderr)}`,
+        );
+        if (name === "forward" && args[0] === "--list") {
+          assert(!decoder.decode(result.stdout).includes("B "));
+        }
+      }
+    }
+    assertEquals((await run(["uninstall"])).code, 1);
+    assertEquals((await run(["forward", "--remove-all"])).code, 1);
+  } finally {
+    await proxy.close();
+    await server.close();
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("Python ADB native delegation forces the Unix socket and removes server environment overrides", async () => {
+  const home = await Deno.makeTempDir({ prefix: "a-" });
+  try {
+    const directory = await installTargets(home);
+    await Deno.writeTextFile(directory.adbSocketPath, "");
+    const native = home + "/native";
+    await Deno.writeTextFile(
+      native,
+      '#!/usr/bin/python3\nimport os,sys,json\nprint(json.dumps({"args":sys.argv[1:],"override":os.getenv("ADB_SERVER_SOCKET")}))\n',
+      { mode: 0o700 },
+    );
+    const python =
+      'import runpy,sys; d=runpy.run_path(sys.argv[1]); d["main"].__globals__["real_adb"]=lambda:sys.argv[2]; d["main"](["devices"])';
+    const result = await new Deno.Command("python3", {
+      args: ["-c", python, directory.adbCliPath, native],
+      env: { HOME: home, ADB_SERVER_SOCKET: "tcp:unsafe:5037" },
+    }).output();
+    assertEquals(result.code, 0, decoder.decode(result.stderr));
+    assertEquals(JSON.parse(decoder.decode(result.stdout)), {
+      args: ["-L", "localfilesystem:" + directory.adbSocketPath, "devices"],
+      override: null,
+    });
+  } finally {
+    await Deno.remove(home, { recursive: true });
+  }
+});
+
+Deno.test("ADB global option validation stops at the subcommand in native and fallback routes", async () => {
+  const home = await Deno.makeTempDir({ prefix: "a-" });
+  const directory = await installTargets(home);
+  const server = new FakeAdbServer();
+  const proxy = await createAdbBrokerProxy({
+    socketPath: directory.adbSocketPath,
+    resolveAllowedDevices: () => [{ serial: "DEV1", adbPort: server.port }],
+  });
+  const native = home + "/native";
+  await Deno.writeTextFile(
+    native,
+    "#!/usr/bin/python3\nimport json,sys\nprint(json.dumps(sys.argv[1:]))\n",
+    { mode: 0o700 },
+  );
+  const python =
+    'import runpy,sys; d=runpy.run_path(sys.argv[1]); native=sys.argv[2]; d["main"].__globals__["real_adb"]=lambda:None if native=="fallback" else native; sys.exit(d["main"](sys.argv[3:]))';
+  const run = (route: string, args: string[]) =>
+    new Deno.Command("python3", {
+      args: ["-c", python, directory.adbCliPath, route, ...args],
+      clearEnv: true,
+      env: { HOME: home, PATH: "/usr/bin:/bin", TMPDIR: home },
+      stdin: "null",
+    }).output();
+  try {
+    for (const route of ["fallback", native]) {
+      for (
+        const args of [
+          ["-H", "1.2.3.4", "devices"],
+          ["-P", "5038", "devices"],
+          ["-L", "tcp:127.0.0.1:5037", "shell", "id"],
+          ["-s", "DEV1", "-H", "1.2.3.4", "shell", "id"],
+          ["-Hhost", "devices"],
+          ["-P5037", "devices"],
+          ["-Llocalfilesystem:other", "devices"],
+          ["--server", "other", "devices"],
+          ["--server-address=other", "devices"],
+          ["-t", "1", "shell", "id"],
+          ["-a", "devices"],
+        ]
+      ) {
+        const result = await run(route, args);
+        assert(
+          result.code !== 0,
+          `${route}: global override ${args} must be rejected`,
+        );
+      }
+      for (
+        const args of [
+          ["shell", "ls", "-L", "/data/local/tmp"],
+          ["shell", "df", "-H"],
+          ["-s", "DEV1", "shell", "curl", "-L", "https://example.com"],
+          ["shell", "ps", "-P"],
+          ["shell", "echo", "--server=remote-data"],
+          ["-d", "shell", "df", "-H"],
+        ]
+      ) {
+        const result = await run(route, args);
+        assertEquals(
+          result.code,
+          0,
+          `${route} ${args}: ${decoder.decode(result.stderr)}`,
+        );
+        if (route === native) {
+          assertEquals(JSON.parse(decoder.decode(result.stdout)), [
+            "-L",
+            "localfilesystem:" + directory.adbSocketPath,
+            ...args,
+          ]);
+        } else {
+          assertEquals(
+            server.shells.at(-1),
+            args.slice(args.indexOf("shell") + 1).join(" "),
+          );
+        }
+      }
+    }
+  } finally {
+    await proxy.close();
+    await server.close();
+    await Deno.remove(home, { recursive: true });
+  }
+});

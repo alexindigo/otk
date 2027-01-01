@@ -43,7 +43,11 @@ import {
   launchSshProgram,
   legacySigningEnvironment,
 } from "./signing.ts";
-import { type DockerTargets, launchTargetsProgram } from "./targets.ts";
+import {
+  type DockerTargets,
+  launchAdbProgram,
+  launchTargetsProgram,
+} from "./targets.ts";
 import { mergeGitConfig, renderGitConfigEnv } from "./git-config.ts";
 import {
   launchFingerprint,
@@ -1099,6 +1103,11 @@ export class DockerInstance {
           0o700,
         );
         mount(wrapper, launchTargetsProgram, "ro");
+        if (this.#ports.targets.adbWrapper) {
+          const adbWrapper = join(paths.control, "otk-adb");
+          await writePrivate(adbWrapper, this.#ports.targets.adbWrapper, 0o700);
+          mount(adbWrapper, launchAdbProgram, "ro");
+        }
       }
       if (releases?.claude) {
         mount(releases.claude, "/usr/local/bin/claude", "ro");

@@ -481,6 +481,12 @@ export function targetPresetResourceKey(
   const mgmt = managementEndpointNamespace(config);
   const mgmtPart = mgmt ? `mgmt=${mgmt}:` : "";
   if (mode === "static") {
+    const serial = nonEmptyConfigString(config, "serial");
+    if (serial) {
+      const host = nonEmptyConfigString(config, "adbHost") ?? "127.0.0.1";
+      const port = configInteger(config, "adbPort") ?? 5037;
+      return `${kind}:static:server=${host.toLowerCase()}:${port}:serial=${serial}`;
+    }
     const ctid = configInteger(config, "ctid");
     if (node && ctid !== undefined) {
       return `${kind}:static:${mgmtPart}node=${node.toLowerCase()}:ctid=${ctid}`;
