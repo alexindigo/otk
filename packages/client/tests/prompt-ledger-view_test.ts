@@ -5,11 +5,12 @@ import {
   assertNotStrictEquals,
   assertStrictEquals,
 } from "@std/assert";
-import type {
-  LedgerState,
-  OutboxItem,
-  PromptSelection,
-  UserMessage,
+import {
+  ledgerLabel,
+  type LedgerState,
+  type OutboxItem,
+  type PromptSelection,
+  type UserMessage,
 } from "@otk/protocol";
 import {
   commandProgress,
@@ -29,6 +30,12 @@ import {
   createPromptRecords,
   type LocalPromptRecord,
 } from "../prompt-record.ts";
+import {
+  createSessionActions,
+  isSessionOperationActive,
+} from "../session-actions.ts";
+import type { ServerResources } from "../server-resources.ts";
+import type { CurrentClient } from "../current.ts";
 
 function item(
   messageID: string,
@@ -1147,5 +1154,219 @@ Deno.test("2.389: retired outbox rows cancel orphaned PendingSends once a newer 
     );
   } finally {
     view.stop();
+  }
+});
+
+Deno.test("prompt-ledger-view reads dynamic transcript in view(), rebinds via syncTranscript(), and notifies on inbox.delivery changes", () => {
+  let attached: TranscriptOwner | undefined;
+  let idle = false;
+  const projection = createTranscriptProjection();
+  const listeners = new Set<() => void>();
+  const notifyTranscript = () => {
+    for (const listener of listeners) listener();
+  };
+  const liveTranscript = {
+    state: { headRevision: 0 },
+    projection,
+    send(value: import("../pending-send.ts").PendingSend) {
+      projection.send(value);
+      notifyTranscript();
+    },
+    cancelSend(messageID: string) {
+      projection.cancelSend(messageID);
+      notifyTranscript();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  } as unknown as TranscriptOwner;
+
+  const view = createPromptLedgerView({
+    target: { sidecarId: "s", sessionID: "tstv1-root" },
+    transcript: () => attached,
+    localRecord: () => undefined,
+    nativeRecall: () => true,
+    sessionIdle: () => idle,
+    ports: {
+      recall: () => Promise.resolve(),
+      check: () => Promise.resolve(),
+      consent: () => Promise.resolve(),
+      resend: () => Promise.resolve(),
+      edit: () => {},
+      sendLocalAgain: () => Promise.resolve(),
+    },
+  });
+  let notifications = 0;
+  const stopSub = view.subscribe(() => notifications++);
+  try {
+    // Frame arrives before transcript attaches.
+    view.frame([
+      item("m_1", { phase: "accepted", evidence: "native-inbox" }, {
+        intent: "queue",
+      }),
+    ]);
+    assertEquals(listeners.size, 0);
+
+    // Attach transcript dynamically; view() reads it without mutating binding (no subscribe side effect).
+    attached = liveTranscript;
+    projection.reset([{
+      id: "m_1",
+      sessionID: "tstv1-root",
+      role: "user",
+      inbox: { delivery: "steer" },
+      time: { created: 1 },
+      parts: [{ id: "p1", kind: "text", synthetic: false, blocks: [] }],
+    }]);
+    const revBeforeRead = view.revision;
+    const readView = view.view("m_1", "m_1");
+    assertEquals(readView?.label, "Steering at the next step");
+    assertEquals(view.revision, revBeforeRead);
+    assertEquals(listeners.size, 0);
+
+    // syncTranscript() binds cleanly outside reads and observes future delivery changes.
+    view.syncTranscript();
+    assertEquals(listeners.size, 1);
+    const notesBeforeChange = notifications;
+    projection.apply({
+      op: "message.upsert",
+      message: {
+        id: "m_1",
+        sessionID: "tstv1-root",
+        role: "user",
+        inbox: { delivery: "queue" },
+        time: { created: 1 },
+        parts: [{ id: "p1", kind: "text", synthetic: false, blocks: [] }],
+      },
+    });
+    notifyTranscript();
+    assert(notifications > notesBeforeChange);
+    assertEquals(
+      view.view("m_1", "m_1")?.label,
+      ledgerLabel({ phase: "accepted", evidence: "native-inbox" }, "queue"),
+    );
+
+    // Idle transition updates label to paused idle wording.
+    idle = true;
+    const idleView = view.view("m_1", "m_1");
+    assertEquals(idleView?.label, "Queued while session is idle");
+    assertEquals(idleView?.paused, true);
+  } finally {
+    stopSub();
+    view.stop();
+  }
+});
+
+Deno.test("isSessionOperationActive and session-actions resumingQueue / resumeQueue deduplicate and react to RequestTracker", async () => {
+  assertEquals(
+    isSessionOperationActive(
+      [{ state: { method: "session.resumeQueue", phase: "running" } }],
+      "session.resumeQueue",
+    ),
+    true,
+  );
+  assertEquals(
+    isSessionOperationActive(
+      [
+        { state: { method: "session.resumeQueue", phase: "succeeded" } },
+        { state: { method: "session.resumeQueue", phase: "failed" } },
+        { state: { method: "session.resumeQueue", phase: "released" } },
+      ],
+      "session.resumeQueue",
+    ),
+    false,
+  );
+
+  const target = { sidecarId: "local", sessionID: "tstv1-q" };
+  let operations: { state: { method: string; phase: string } }[] = [];
+  const reqListeners = new Set<() => void>();
+  const notifyRequests = () => {
+    for (const fn of reqListeners) fn();
+  };
+  let rpcCalls = 0;
+  const gate = Promise.withResolvers<{ outcome: "resumed" }>();
+  const sessionListeners = new Set<() => void>();
+  let syncedTranscript: TranscriptOwner | undefined;
+  const resources = {
+    sidecars: {
+      subscribe: () => () => {},
+      connection: () => ({
+        rpc: {
+          intent: () => "intent-1",
+          call(method: string) {
+            if (method === "session.resumeQueue") {
+              rpcCalls++;
+              return gate.promise;
+            }
+            return Promise.resolve(null);
+          },
+        },
+        requests: {
+          operations: () => operations,
+          subscribe(listener: () => void) {
+            reqListeners.add(listener);
+            return () => reqListeners.delete(listener);
+          },
+        },
+      }),
+    },
+    entry: () => ({ directory: "/repo" }),
+    inbox: () => ({
+      entities: new Map(),
+      act: (_path: string, run: () => Promise<unknown>) => run(),
+    }),
+    advertised: () => true,
+  } as unknown as ServerResources;
+  const actions = createSessionActions({
+    resources,
+    session: {
+      state: { selection: target, content: {} } as never,
+      transcripts: { get: () => syncedTranscript } as never,
+      subscribe(listener: (state: never) => void) {
+        const fn = () => listener(undefined as never);
+        sessionListeners.add(fn);
+        return () => {
+          sessionListeners.delete(fn);
+        };
+      },
+    },
+    current: {
+      context: () => ({ selection: target }),
+    } as unknown as CurrentClient,
+  });
+
+  try {
+    assertEquals(sessionListeners.size, 1);
+    assertEquals(actions.resumingQueue(target), false);
+
+    // Reload-restored / external RequestTracker operation turns resumingQueue true immediately.
+    operations = [{
+      state: { method: "session.resumeQueue", phase: "running" },
+    }];
+    notifyRequests();
+    assertEquals(actions.resumingQueue(target), true);
+    assertEquals(
+      await actions.resumeQueue(target),
+      { outcome: "already-running" },
+    );
+    assertEquals(rpcCalls, 0);
+
+    // Clear external operation, then verify local click deduplicates synchronously.
+    operations = [];
+    notifyRequests();
+    assertEquals(actions.resumingQueue(target), false);
+    const first = actions.resumeQueue(target);
+    assertEquals(actions.resumingQueue(target), true);
+    const second = actions.resumeQueue(target);
+    assertStrictEquals(first, second);
+    gate.resolve({ outcome: "resumed" });
+    assertEquals(await first, { outcome: "resumed" });
+    assertEquals(rpcCalls, 1);
+    assertEquals(actions.resumingQueue(target), false);
+    syncedTranscript = undefined;
+  } finally {
+    actions.dispose();
+    assertEquals(reqListeners.size, 0);
+    assertEquals(sessionListeners.size, 0);
   }
 });

@@ -192,7 +192,10 @@ import {
 } from "./commands/sessions.ts";
 import { registerAttentionCommands } from "./commands/attention.ts";
 import { registerApprovalCommands } from "./commands/approvals.ts";
-import { registerSessionActionCommands } from "./commands/session-actions.ts";
+import {
+  isResumeQueueAvailable,
+  registerSessionActionCommands,
+} from "./commands/session-actions.ts";
 import { bindDestinationRetry } from "./commands/destination-retry.ts";
 import { registerCodeBlockCommands } from "../features/code-blocks.tsx";
 import { registerFileCommands } from "../features/file-paths.tsx";
@@ -923,6 +926,27 @@ export default function Shell(
       pending.sessionID !== target.sessionID);
   };
   const info = createMemo(actions.info);
+  const resumeQueueAvailableFor = (target: Selection): boolean =>
+    isResumeQueueAvailable({
+      live: actions.eligibility(target).live,
+      connected: resources.connected(target.sidecarId),
+      advertised: resources.advertised(
+        target.sidecarId,
+        "sessionQueue",
+        target.sessionID,
+      ),
+      catalogReady: session.state.catalogReady !== false,
+      working: actions.working(target),
+      resuming: actions.resumingQueue(target),
+      reverted: !!session.state.content.revert,
+      child: !!info()?.parentID,
+      showingLive: branchHistory.viewingLive(),
+      deleted: session.state.view === "deleted" ||
+        session.transcript?.state.view === "deleted",
+      matchesCurrent: session.state.selection?.sidecarId === target.sidecarId &&
+        session.state.selection.sessionID === target.sessionID,
+      queuedInboxCount: session.transcript?.state.queuedInboxIDs.size ?? 0,
+    });
   let priorSavedCount = 0;
   onCleanup(branchHistory.subscribe(() => {
     const { target } = branchHistory.state;
@@ -931,6 +955,18 @@ export default function Shell(
     priorSavedCount = count;
     commands.contextChanged();
   }));
+  let priorResumeAvailable: boolean | undefined;
+  createEffect(
+    () => {
+      const target = session.state.selection;
+      return !!target && resumeQueueAvailableFor(target);
+    },
+    (available) => {
+      if (priorResumeAvailable === available) return;
+      priorResumeAvailable = available;
+      commands.contextChanged();
+    },
+  );
   const loadStatus = () =>
     transcriptStatus({
       loading: session.state.loading,
@@ -998,6 +1034,8 @@ export default function Shell(
       ),
     rename,
     working: actions.working,
+    resumeQueueAvailable: resumeQueueAvailableFor,
+    resumeQueue: actions.resumeQueue,
     helpers: (target) => Math.max(0, actions.familyEntries(target).length - 1),
     attention: (target) =>
       attentionCount(
@@ -2358,6 +2396,12 @@ export default function Shell(
                                               .entities,
                                             entityKey("session", t.sessionID),
                                           )
+                                          : false;
+                                      })()}
+                                      resumingQueue={(() => {
+                                        const t = liveTarget();
+                                        return t
+                                          ? actions.resumingQueue(t)
                                           : false;
                                       })()}
                                       onOpenChild={(id) =>

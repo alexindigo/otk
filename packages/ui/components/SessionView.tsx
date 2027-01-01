@@ -69,6 +69,7 @@ import ComposerNotice from "./ComposerNotice.tsx";
 import { StoppedExecutionNotice } from "./ExecutionNotice.tsx";
 import OperationFeedback from "./OperationFeedback.tsx";
 import DraftRecoveryNotice from "./DraftRecoveryNotice.tsx";
+import QueuedPromptNotice from "./QueuedPromptNotice.tsx";
 import PaneState from "./PaneState.tsx";
 import PaneHero from "./PaneHero.tsx";
 import { metaList } from "./ChromeMeta.tsx";
@@ -197,6 +198,7 @@ export default function SessionView(props: {
   branchHistory?: import("@otk/client").BranchHistory;
   strip?: import("@otk/client").RevertStrip;
   busy: boolean;
+  resumingQueue?: boolean;
   onOlder(): Promise<void>;
   onDraft(value: DraftChange): Draft;
   captureDraftWriter?: PromptProps["captureDraftWriter"];
@@ -778,13 +780,21 @@ export default function SessionView(props: {
   const permissionRecovery = createMemo(() =>
     sessionPorts.permissionRecovery?.()
   );
+  const queuedInboxCount = () =>
+    showingLive() && props.connected &&
+      !props.entry?.deleted &&
+      props.transcript?.state.view !== "deleted" &&
+      !props.busy && !props.revert && !props.info?.parentID
+      ? projection().queuedInboxIDs.size
+      : 0;
   const noticed = () =>
     !!failures().composerRecord ||
     !!permissionRecovery() ||
     !!props.draftRecoveries?.length ||
     rollbackPresentation().noticeRecovery ||
     !!props.branchHistory?.state.choice ||
-    !!rollbackPresentation().branchFeedback;
+    !!rollbackPresentation().branchFeedback ||
+    queuedInboxCount() > 0;
   // The slot's identity is its mounted lifetime, not each feedback publication.
   const notice = (takeover = false) => (
     <ComposerNotice>
@@ -825,6 +835,13 @@ export default function SessionView(props: {
           />
         )}
       </For>
+      <Show when={queuedInboxCount() > 0}>
+        <QueuedPromptNotice
+          count={queuedInboxCount()}
+          resuming={!!props.resumingQueue}
+          target={failureTarget()}
+        />
+      </Show>
     </ComposerNotice>
   );
   const composerNotice = () => notice();
@@ -1819,6 +1836,8 @@ export default function SessionView(props: {
                                                               .has(
                                                                 message().id,
                                                               )}
+                                                            sessionIdle={!props
+                                                              .busy}
                                                             control={(
                                                               control,
                                                             ) =>
