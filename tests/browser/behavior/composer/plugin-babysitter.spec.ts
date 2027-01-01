@@ -271,6 +271,7 @@ for (
 test("composer.babysitter-toggle-is-instant-durable-and-settings-owned", {
   tag: ["@composer", "@menus", "@attention", "@isolated"],
 }, async ({ isolatedState: state, page }) => {
+  test.setTimeout(120_000); // Native setup, two reloads and plugin settings.
   const { id } = await state.native<{ id: string }>("/session", "POST", {
     title: "Babysitter toggle",
   });
@@ -436,6 +437,7 @@ test(
     tag: ["@composer", "@attention", "@messages", "@isolated"],
   },
   async ({ isolatedState: state, page }) => {
+    test.setTimeout(120_000); // Native setup, multiple turns and two reloads.
     const { id } = await state.native<{ id: string }>("/session", "POST", {
       title: "Babysitter live transcript",
     });
@@ -480,7 +482,8 @@ test(
     await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
     await expect(baby(page)).not.toHaveClass(/\bis-unsettled\b/);
     const ping = page.locator('[data-message][data-role="user"]').filter({
-      hasText: "Why did you stop?",
+      hasText:
+        "Are you sure it's time to stop? Should we be working on something instead of completely stopping?",
     });
     await expect(ping).toHaveCount(0); // On while already idle never sends.
     await state.queue(["The requested work is finished."]);
@@ -491,10 +494,12 @@ test(
     try {
       await prompt(page, "Finish the requested work");
       await expect(ping).toHaveCount(1);
+      await expect(ping.locator(".otk-user-bubble")).toBeVisible();
       await expect(ping.getByText("Session Babysitter", { exact: true }))
         .toBeVisible();
       await page.reload();
       await expect(ping).toHaveCount(1);
+      await expect(ping.locator(".otk-user-bubble")).toBeVisible();
       await expect(ping.getByText("Session Babysitter", { exact: true }))
         .toBeVisible();
     } finally {
@@ -510,6 +515,19 @@ test(
       page.getByText("The babysitter follow-up is finished.", { exact: true }),
     ).toBeVisible();
     await expect(ping).toHaveCount(1); // The immediate next orange dot is quiet.
+    await expect.poll(() =>
+      frames.received.filter((frame) =>
+        frame.t === "session.outbox" && frame.sessionID === id
+      ).at(-1)?.items
+    ).toEqual([]);
+    await expect(ping.locator(".otk-user-bubble")).toBeVisible();
+    await expect(ping.getByText("Session Babysitter", { exact: true }))
+      .toBeVisible();
+    await page.reload();
+    await expect(ping).toHaveCount(1);
+    await expect(ping.locator(".otk-user-bubble")).toBeVisible();
+    await expect(ping.getByText("Session Babysitter", { exact: true }))
+      .toBeVisible();
     await promptBox(page).press("ArrowUp");
     await expectPrompt(page, "Finish the requested work");
     await promptBox(page).fill("");

@@ -14,6 +14,7 @@ import {
   isRealPrompt,
   reduceMessage,
   retainStreamMessage,
+  samePromptOrigin,
   storedHandoffDeferral,
 } from "@otk/protocol";
 import type { CoverageGap } from "./acquired-range.ts";
@@ -735,7 +736,7 @@ export function createTranscriptProjection(): TranscriptProjection {
       previous?.time.created === next?.time.created &&
       previous?.sourceOrder === next?.sourceOrder &&
       (previous?.role !== "user" || next?.role !== "user" ||
-        previous.origin === next.origin &&
+        samePromptOrigin(previous.origin, next.origin) &&
           !!previous.inbox === !!next.inbox) &&
       oldTurn === newTurn &&
       oldUnfinished === newUnfinished

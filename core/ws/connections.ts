@@ -57,7 +57,11 @@ import type { InstanceRuntime } from "../instances.ts";
 import type { SessionAdmission } from "../index/ownership.ts";
 import { layoutCommits } from "../features/layout-commits.ts";
 import type { HelperStartLabels } from "../features/helper-start-labels.ts";
-import type { CollapsedPartCache } from "../features/message-bodies.ts";
+import {
+  type CollapsedPartCache,
+  type DeliverBodiesOptions,
+  withEventOrigins,
+} from "../features/message-bodies.ts";
 import { ConnectionOutbox } from "./outbox.ts";
 import { InboxDelivery, type InboxWire } from "./inbox-delivery.ts";
 import {
@@ -226,6 +230,7 @@ export class Connections {
     readonly sources: readonly FrameSource[] = [],
     readonly diagnostics?: SectionObserver,
     readonly helperStartLabels?: HelperStartLabels,
+    readonly originsByMessageIDs?: DeliverBodiesOptions["originsByMessageIDs"],
     readonly collapsedParts?: CollapsedPartCache,
     readonly hasPendingPrompt?: (sessionID: string) => boolean,
   ) {
@@ -731,10 +736,13 @@ export class Connections {
     const labeled = this.helperStartLabels && delta.events.length
       ? this.helperStartLabels.events(this.#labelScope(sessionID), delta.events)
       : delta.events;
+    const events = this.originsByMessageIDs
+      ? withEventOrigins(labeled, this.originsByMessageIDs)
+      : labeled;
     return selectGapBridgeEvents({
       lastFullClock: cursor.lastFullClock,
       currentClock,
-      candidates: labeled,
+      candidates: events,
     });
   }
   notePromptActivity(
@@ -1574,6 +1582,13 @@ export class Connections {
                     resumeDelta.events,
                   )
                   : resumeDelta.events;
+                if (this.originsByMessageIDs) {
+                  const attributed = withEventOrigins(
+                    events,
+                    this.originsByMessageIDs,
+                  );
+                  if (attributed !== events) events = [...attributed];
+                }
                 if (c.contentHead && id !== c.view.selected) {
                   events = events.map((item) => {
                     const collapsed = collapseLiveContentEvent(id, item.event);

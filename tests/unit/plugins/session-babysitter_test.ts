@@ -75,7 +75,10 @@ function resolved(
 }
 
 Deno.test("babysitter constants and record baseline/reset are exact and immutable", () => {
-  assertEquals(PING_TEXT, "Why did you stop?");
+  assertEquals(
+    PING_TEXT,
+    "Are you sure it's time to stop? Should we be working on something instead of completely stopping?",
+  );
   assertEquals(COOLDOWN_MS, 1_800_000);
   assertEquals(armed(), {
     schemaVersion: 1,
