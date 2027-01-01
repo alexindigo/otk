@@ -16,6 +16,7 @@ import {
   type ProviderInstanceSelector,
   type ProviderIntegration,
   type ProviderLocation,
+  type ProviderQuotaSnapshot,
   type ProviderStart,
   randomID,
   requestFingerprint,
@@ -48,6 +49,117 @@ import {
   deliverLoopbackCallback,
   loopbackRedirectTarget,
 } from "./oauth-callback-relay.ts";
+
+export const DEFAULT_QUOTA_CACHE_TTL_MS = 5 * 60_000;
+
+export function retainStaleProviderQuotas(
+  next: ProviderQuotaSnapshot,
+  previous?: ProviderQuotaSnapshot,
+): ProviderQuotaSnapshot {
+  return {
+    observedAt: next.observedAt,
+    entries: next.entries.map((entry) => {
+      const prior = previous?.entries.find((row) =>
+        row.providerID === entry.providerID &&
+        (row.state === "ready" || row.state === "stale")
+      );
+      return prior && entry.state === "unavailable"
+        ? { ...prior, state: "stale", detail: "Stale - usage unavailable" }
+        : entry;
+    }),
+  };
+}
+
+/** Cache authority belongs to the instance generation, never a requesting view. */
+export function createProviderQuotaCache(now: () => number = Date.now) {
+  const entries = new Map<string, {
+    instance: string;
+    controller: AbortController;
+    value?: ProviderQuotaSnapshot;
+    checkedAt?: number;
+    pending?: Promise<ProviderQuotaSnapshot>;
+  }>();
+  function invalidate(instance?: string) {
+    for (const [key, entry] of entries) {
+      if (instance !== undefined && entry.instance !== instance) continue;
+      entry.controller.abort();
+      entries.delete(key);
+    }
+  }
+  function read(
+    instance: string,
+    generation: string | undefined,
+    refresh: boolean,
+    load: (signal: AbortSignal) => Promise<ProviderQuotaSnapshot>,
+  ): Promise<ProviderQuotaSnapshot> {
+    const key = `${instance}:${generation ?? ""}`;
+    // Only the current generation of an instance can retain authority.
+    for (const [other, entry] of entries) {
+      if (entry.instance === instance && other !== key) {
+        entry.controller.abort();
+        entries.delete(other);
+      }
+    }
+    let entry = entries.get(key);
+    if (!entry) {
+      entry = { instance, controller: new AbortController() };
+      entries.set(key, entry);
+    }
+    if (entry.pending) return entry.pending;
+    if (
+      !refresh && entry.value && entry.checkedAt !== undefined &&
+      now() - entry.checkedAt < DEFAULT_QUOTA_CACHE_TTL_MS
+    ) {
+      return Promise.resolve(entry.value);
+    }
+    const owned = entry;
+    owned.pending = Promise.resolve().then(async () => {
+      let value: ProviderQuotaSnapshot;
+      try {
+        value = await load(owned.controller.signal);
+      } catch {
+        owned.controller.signal.throwIfAborted();
+        value = {
+          observedAt: now(),
+          entries: (owned.value?.entries ?? []).map((row) => ({
+            providerID: row.providerID,
+            label: row.label,
+            state: "unavailable",
+            windows: [],
+            detail: "Usage unavailable",
+          })),
+        };
+      }
+      owned.controller.signal.throwIfAborted();
+      const next = retainStaleProviderQuotas(value, owned.value);
+      if (entries.get(key) === owned) {
+        owned.value = next;
+        owned.checkedAt = now();
+      }
+      return next;
+    }).finally(() => {
+      owned.pending = undefined;
+    });
+    return owned.pending;
+  }
+  return { read, invalidate };
+}
+
+async function waitProviderQuotas(
+  pending: Promise<ProviderQuotaSnapshot>,
+  signal?: AbortSignal,
+): Promise<ProviderQuotaSnapshot> {
+  if (!signal) return await pending;
+  signal.throwIfAborted();
+  const cancelled = Promise.withResolvers<never>();
+  const abort = () => cancelled.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([pending, cancelled.promise]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
 
 function instanceSelector(
   p: Record<string, unknown>,
@@ -377,6 +489,7 @@ export function registerProviders(
 ): FrameSource {
   const attempts = new Map<string, Attempt>();
   const starts = new Map<string, AbortController>();
+  const quotas = createProviderQuotaCache();
   async function hostInventory(
     location: ProviderLocation,
     signal?: AbortSignal,
@@ -476,6 +589,37 @@ export function registerProviders(
       return await inventory(target, id, p, ctx.execution?.signal);
     },
   });
+  rpc.register("providers.usage", {
+    legacyCapability: "providers",
+    params: (p) => ({ ...instanceSelector(p), refresh: p.refresh === true }),
+    execution: read(),
+    async handler(ctx, { instance, refresh }) {
+      const target = providerTarget(ctx, instance);
+      const generation = target.providerGeneration;
+      const id = target.sessionAdmission?.instanceID ?? instance ?? "host";
+      const port = capability(target, "providers");
+      const pending = quotas.read(
+        id,
+        generation,
+        refresh,
+        (signal) =>
+          port.usage
+            ? port.usage(signal)
+            : Promise.resolve({ observedAt: Date.now(), entries: [] }),
+      );
+      const value = await waitProviderQuotas(
+        ctx.execution?.wait?.(pending) ?? pending,
+        ctx.execution?.signal,
+      );
+      if (
+        target.sessionAdmission?.active() === false ||
+        target.providerGeneration !== generation
+      ) {
+        unavailable();
+      }
+      return value;
+    },
+  });
   rpc.register("providers.tools", {
     legacyCapability: "externalTools",
     params: instanceSelector,
@@ -529,6 +673,9 @@ export function registerProviders(
           },
         );
       }
+      quotas.invalidate(
+        target.sessionAdmission?.instanceID ?? selector.instance ?? "host",
+      );
       return null;
     },
   });
@@ -616,6 +763,7 @@ export function registerProviders(
       const instanceID = target.sessionAdmission?.instanceID ?? instance ??
         "host";
       const record = () => {
+        quotas.invalidate(instanceID);
         if (input.kind !== "tool") {
           history?.record(
             instanceID,
@@ -820,6 +968,7 @@ export function registerProviders(
         )
         : handle.complete(p.code, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(complete) : complete);
+      quotas.invalidate(target.sessionAdmission?.instanceID ?? "host");
       return null;
     },
   });
@@ -869,11 +1018,15 @@ export function registerProviders(
       check();
       const account = port.account(p, ctx.execution);
       await (ctx.execution?.wait ? ctx.execution.wait(account) : account);
+      quotas.invalidate(
+        target.sessionAdmission?.instanceID ?? instance ?? "host",
+      );
       return null;
     },
   });
   return {
     instanceConnection(instance, state) {
+      quotas.invalidate(instance);
       starts.get(instance)?.abort();
       if (state !== "connected") return;
       const controller = new AbortController();
@@ -892,6 +1045,7 @@ export function registerProviders(
     },
     listen: () => () => {},
     close() {
+      quotas.invalidate();
       for (const controller of starts.values()) controller.abort();
       starts.clear();
     },

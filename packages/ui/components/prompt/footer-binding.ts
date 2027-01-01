@@ -472,6 +472,12 @@ export function bindComposerFooter(
       get onOpenDrain() {
         return ctx.props.onOpenOwnerDrain;
       },
+      get ownerDetails() {
+        return ctx.props.ownerDetails;
+      },
+      get onManageProviders() {
+        return ctx.props.onManageOwnerProviders;
+      },
     } satisfies ComponentProps<typeof SettingsGroup>,
     get attach() {
       return withAttach && !ctx.collapsed() ? attach : undefined;

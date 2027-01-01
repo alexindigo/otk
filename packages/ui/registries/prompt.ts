@@ -20,6 +20,8 @@ export type { PromptCompletion, PromptSource } from "@otk/client";
 /** Consumer-owned prompt data and operations. Features never import a consumer. */
 export interface PromptProps {
   owner?: import("@otk/client").ExecutionIndicator;
+  ownerDetails?: import("@otk/client").OwnerDetails;
+  onManageOwnerProviders?(): void;
   onOpenOwnerDrain?(owner: import("@otk/client").ExecutionIndicator): void;
   sendingUnavailable?: string;
   /** Whether normal prompt sends can enter the durable Prompt Ledger while reconnecting. */

@@ -12,6 +12,38 @@ export interface ProviderAccountIdentity {
   org?: string;
 }
 
+export interface ProviderQuotaWindow {
+  id: string;
+  label: string;
+  usedPercent: number;
+  resetsAt?: number;
+  detail?: string;
+}
+export interface ProviderQuotaBudget {
+  id: string;
+  label: string;
+  spent: number;
+  limit: number;
+  currency?: string;
+  resetsAt?: number;
+  scope?: string;
+}
+export interface ProviderQuotaEntry {
+  providerID: string;
+  label: string;
+  state: "ready" | "unavailable" | "stale" | "expired" | "unsupported";
+  observedAt?: number;
+  plan?: string;
+  account?: ProviderAccountIdentity;
+  windows: readonly ProviderQuotaWindow[];
+  budgets?: readonly ProviderQuotaBudget[];
+  detail?: string;
+}
+export interface ProviderQuotaSnapshot {
+  observedAt: number;
+  entries: readonly ProviderQuotaEntry[];
+}
+
 function accountField(value: unknown): string | undefined {
   // deno-lint-ignore no-control-regex -- Display metadata excludes ASCII controls.
   if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) return;
@@ -187,6 +219,7 @@ export interface ProviderAttemptHandle {
   cancel(operation?: OperationContext): Promise<void>;
 }
 export interface ProvidersCapability {
+  usage?(signal?: AbortSignal): Promise<ProviderQuotaSnapshot>;
   /** Fixed launch specification; never accepts a command or cwd from the view. */
   signIn?(input: Extract<ProviderStart, { kind: "external" }>):
     | SignInTerminalLaunch
@@ -222,6 +255,10 @@ export interface ProvidersCapabilities {
   externalTools: ExternalToolsCapability;
 }
 export interface ProviderRpcMethods {
+  "providers.usage": {
+    params: ProviderInstanceSelector & { refresh?: boolean };
+    result: ProviderQuotaSnapshot;
+  };
   "providers.list": {
     params: ProviderLocation & ProviderInstanceSelector;
     result: ProviderIntegration[];
@@ -259,6 +296,11 @@ export interface ProviderRpcMethods {
 export const providerRequestMetadata: Readonly<
   Record<string, RequestMetadata>
 > = {
+  "providers.usage": {
+    kind: "read",
+    pending: "Loading provider usage",
+    presentation: "feature-owned",
+  },
   "providers.tools": {
     kind: "read",
     pending: "Loading tool sign-in status",
