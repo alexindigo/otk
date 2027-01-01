@@ -47,6 +47,7 @@ import type {
   ReaderReadInput,
   ReportPort,
   SessionFact,
+  SessionFailureFact,
   SessionID,
   SessionReads,
   Storage,
@@ -82,6 +83,7 @@ import {
   deliveryCoversTerminal,
   metadata,
   millis,
+  projectV2Metadata,
   reportedSession,
   reportedSessionDetails,
   reportedSessionRead,
@@ -271,13 +273,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           return { session: await this.readReportedSession(id, signal) };
         }
         if (purpose === "hydrate") {
-          const raw = await readSessionActivity(
-            this.stream.readClient,
-            ids.decode(id),
-            signal,
-            "background",
-          );
-          return { session: reportedSession(metadata(raw)) };
+          return { session: await this.#hydrateSession(id, signal) };
         }
         const { raw, value } = await this.#readSession(
           id,
@@ -484,10 +480,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.providers.tools?.retire();
           this.#lists.reset();
           for (const entry of this.#cache.entries()) {
-            this.#upsert({
-              ...entry,
-              activityAuthority: "stale",
-            });
+            this.#upsert(
+              {
+                ...entry,
+                activityAuthority: "stale",
+              },
+              undefined,
+              { withdrawCompletion: true },
+            );
           }
           this.#closeReportStream();
           config.report.status({ state: "reconnecting" });
@@ -811,7 +811,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
       observed: (raw) => {
         this.transcript.observe(raw);
         // Metadata actions publish terminal facts, never execution ownership.
-        this.#upsert(this.#metadata(raw, this.#running.has(raw.id)));
+        if (this.#activityCurrent) {
+          this.#upsert(this.#metadata(raw, this.#running.has(raw.id)));
+        } else {
+          this.#merge(metadata(raw));
+        }
       },
       removed: async (id, operation) => {
         const client = this.stream.client;
@@ -827,7 +831,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
             operation?.signal,
             "interactive",
           ),
-          this.#running.has(native),
+          this.#activityCurrent && this.#running.has(native),
         );
         const generation = this.#generation;
         await client.effect(
@@ -1304,58 +1308,214 @@ export class OpencodeV2ServerAdapter implements Adapter {
       },
     });
   }
-  #upsert(
+  #projectEntry(
     entry: NativeMetadata,
-    errors = this.#errors.snapshot(entry.id),
-  ): void {
-    if (!this.#run) return;
-    const previous = this.#cache.row(entry.id);
+    options?: {
+      liveActivity?: boolean;
+      withdrawCompletion?: boolean;
+      errors?: SessionFailureFact;
+      previous?: NativeMetadata;
+      authority?: NativeMetadata["activityAuthority"];
+      activeRun?: boolean;
+      activeStartedAt?: number;
+      preserveStaleStatus?: boolean;
+      recordTerminal?: boolean;
+    },
+  ): NativeMetadata {
+    const previous = options?.previous ?? this.#cache.row(entry.id);
+    const liveActivity = options?.liveActivity ?? this.#activityCurrent;
     const terminal = latestTerminal(
       this.#finished.get(entry.id),
       entry.activity,
     );
-    if (terminal.terminal) this.#finished.set(entry.id, terminal);
-    const nativeID = ids.decode(entry.id), run = this.#running.get(nativeID);
-    const terminalShells = this.#shells.terminals(nativeID);
-    const runID = run === undefined ? undefined : `execution:${run}`;
-    const startedAt = runID
-      ? [entry, this.#cache.row(entry.id)].map((row) =>
-        row?.activity?.work?.items?.find((item) => item.id === runID)?.startedAt
-      ).find((start) => start !== undefined)
-      : undefined;
-    entry = {
-      ...entry,
-      activity: {
-        ...terminal,
-        completion: this.#completion.get(entry.id),
-        work: {
-          keys: [
-            ...(runID ? [runID] : []),
-            ...this.#shells.keys(nativeID),
-          ],
-          fresh: this.#activityCurrent,
-          shellsComplete: this.#activityCurrent,
-          ...(terminalShells.length ? { terminalShells } : {}),
-          items: [
-            ...(runID
-              ? [{
-                id: runID,
-                kind: "execution" as const,
-                label: "Execution",
-                title: entry.title,
-                startedAt,
-              }]
-              : []),
-            ...this.#shells.items(nativeID),
-          ],
-        },
+    if (options?.recordTerminal && terminal.terminal) {
+      this.#finished.set(entry.id, terminal);
+    }
+    const nativeID = ids.decode(entry.id);
+    let work: NonNullable<NativeMetadata["activity"]>["work"] | undefined;
+    if (liveActivity) {
+      const run = this.#running.get(nativeID);
+      const terminalShells = this.#shells.terminals(nativeID);
+      const runID = run === undefined ? undefined : `execution:${run}`;
+      const startedAt = runID
+        ? [entry, previous].map((row) =>
+          row?.activity?.work?.items?.find((item) => item.id === runID)
+            ?.startedAt
+        ).find((start) => start !== undefined)
+        : undefined;
+      work = {
+        keys: [
+          ...(runID ? [runID] : []),
+          ...this.#shells.keys(nativeID),
+        ],
+        fresh: true,
+        shellsComplete: true,
+        ...(terminalShells.length ? { terminalShells } : {}),
+        items: [
+          ...(runID
+            ? [{
+              id: runID,
+              kind: "execution" as const,
+              label: "Execution",
+              title: entry.title,
+              startedAt,
+            }]
+            : []),
+          ...this.#shells.items(nativeID),
+        ],
+      };
+    } else if (options?.activeRun !== undefined) {
+      if (options.activeRun) {
+        const runID = options.activeStartedAt
+          ? `execution:${options.activeStartedAt}`
+          : `execution:${nativeID}`;
+        const startedAt = options.activeStartedAt ??
+          previous?.activity?.work?.items?.find((item) => item.id === runID)
+            ?.startedAt;
+        work = {
+          keys: [runID],
+          fresh: false,
+          shellsComplete: false,
+          items: [{
+            id: runID,
+            kind: "execution",
+            label: "Execution",
+            title: entry.title,
+            startedAt,
+          }],
+        };
+      } else {
+        work = {
+          keys: [],
+          fresh: false,
+          shellsComplete: false,
+          items: [],
+        };
+      }
+    } else {
+      const existing = entry.activity?.work ?? previous?.activity?.work;
+      if (existing) {
+        work = {
+          ...existing,
+          fresh: false,
+          shellsComplete: false,
+        };
+      }
+    }
+    const errors = options?.errors;
+    return projectV2Metadata(entry, previous, {
+      authority: options?.authority,
+      preserveStaleStatus: options?.preserveStaleStatus,
+      includeEmptyCompletion: liveActivity || !!options?.withdrawCompletion,
+      errors,
+      errorMessage: errors && sessionErrorMessage(errors),
+      terminal,
+      completion: this.#completion.get(entry.id),
+      work,
+    });
+  }
+  async #hydrateSession(
+    id: SessionID,
+    signal: AbortSignal,
+  ): Promise<SessionFact> {
+    const nativeID = ids.decode(id);
+    const generation = this.#generation;
+    const raw = await this.#readSessionScalar(
+      this.stream.readClient,
+      nativeID,
+      signal,
+      "control",
+    );
+    signal.throwIfAborted();
+    if (ids.encode(raw.id) !== id) {
+      throw new HarnessError(
+        "session",
+        "Session metadata does not match the requested session.",
+      );
+    }
+    let previous = this.#cache.row(id);
+    let liveActivity = this.#activityCurrent;
+    let activeRun: boolean | undefined;
+    let busy: boolean;
+    let authority: NativeMetadata["activityAuthority"] = "current";
+    if (liveActivity) {
+      activeRun = this.#running.has(nativeID);
+      busy = activeRun || this.#shells.busy(nativeID);
+    } else {
+      try {
+        const active = await this.stream.readClient.read(
+          (api) => api.session.active({ signal }),
+          signal,
+          "control",
+        );
+        signal.throwIfAborted();
+        previous = this.#cache.row(id);
+        if (this.#activityCurrent) {
+          liveActivity = true;
+          activeRun = this.#running.has(nativeID);
+          busy = activeRun || this.#shells.busy(nativeID);
+        } else {
+          activeRun = !!active[nativeID];
+          busy = activeRun;
+        }
+      } catch (error) {
+        signal.throwIfAborted();
+        this.diagnostic(error);
+        previous = this.#cache.row(id);
+        if (this.#activityCurrent) {
+          liveActivity = true;
+          activeRun = this.#running.has(nativeID);
+          busy = activeRun || this.#shells.busy(nativeID);
+          authority = "current";
+        } else {
+          activeRun = undefined;
+          busy = previous?.status === "busy" || previous?.status === "retry";
+          authority = "stale";
+        }
+      }
+    }
+    const entry = this.#projectEntry(
+      this.#metadata(raw, busy, liveActivity),
+      {
+        liveActivity,
+        errors: this.#errors.snapshot(id),
+        previous,
+        authority,
+        activeRun,
+        activeStartedAt: millis(raw.time.busy) || undefined,
+        preserveStaleStatus: true,
       },
-      attention: {
-        ...entry.attention,
-        errorState: errors,
-        error: sessionErrorMessage(errors),
-      },
-    };
+    );
+    const fact = reportedSession(entry);
+    if (
+      this.#run && generation === this.#generation &&
+      this.#errors.accepts(id)
+    ) {
+      this.#observeSessionLocation(id, raw.location);
+      this.#cache.remember(fact, entry);
+      if (
+        this.#activityCurrent && !this.#coverageReported.has(id) &&
+        this.#reportStream
+      ) {
+        this.#reportPendingCoverage(id);
+      }
+    }
+    return fact;
+  }
+  #upsert(
+    entry: NativeMetadata,
+    errors = this.#errors.snapshot(entry.id),
+    options?: { withdrawCompletion?: boolean },
+  ): void {
+    if (!this.#run) return;
+    const previous = this.#cache.row(entry.id);
+    entry = this.#projectEntry(entry, {
+      errors,
+      previous,
+      recordTerminal: true,
+      withdrawCompletion: options?.withdrawCompletion,
+    });
+    const terminal = entry.activity;
     this.#publishMetadata(entry);
     // A session admitted after bootstrap joins its location's known request
     // coverage; bootstrap batches report theirs once the inventory commits.
@@ -1363,7 +1523,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       this.#reportPendingCoverage(entry.id);
     }
     if (
-      entry.parentID && terminal.terminal &&
+      entry.parentID && terminal?.terminal &&
       !deliveryCoversTerminal(
         entry.parentID,
         terminal,
@@ -1547,10 +1707,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#upsert(
       {
         ...row,
-        status: this.#running.has(native) || this.#shells.busy(native)
-          ? "busy"
-          : this.#activityCurrent
-          ? "idle"
+        status: this.#activityCurrent
+          ? (this.#running.has(native) || this.#shells.busy(native)
+            ? "busy"
+            : "idle")
           : current?.status ?? row.status,
         retry: current?.retry,
         attention: {
@@ -1774,30 +1934,37 @@ export class OpencodeV2ServerAdapter implements Adapter {
       });
     }
   }
-  #metadata(raw: SessionFacts, busy: boolean): NativeMetadata {
-    busy ||= this.#shells.busy(raw.id);
+  #metadata(
+    raw: SessionFacts,
+    busy: boolean,
+    includeLiveActivity = this.#activityCurrent,
+  ): NativeMetadata {
+    if (includeLiveActivity) busy ||= this.#shells.busy(raw.id);
     const mapped = metadata(raw);
     return {
       ...mapped,
       status: busy ? "busy" : "idle",
-      activityAuthority: "current",
+      activityAuthority: includeLiveActivity ? "current" : "unknown",
       activity: {
         ...mapped.activity,
-        // The running token can be observation-time fallback. Only the native
-        // busy clock establishes this run's start for elapsed presentation.
-        work: {
-          keys: [],
-          fresh: false,
-          items: this.#running.has(raw.id)
-            ? [{
-              id: `execution:${this.#running.get(raw.id)}`,
-              kind: "execution",
-              label: "Execution",
-              title: mapped.title,
-              startedAt: millis(raw.time.busy) || undefined,
-            }]
-            : [],
-        },
+        // Omit work when !includeLiveActivity so Mode 3 falls back to previous.activity.work.
+        ...(includeLiveActivity
+          ? {
+            work: {
+              keys: [],
+              fresh: false,
+              items: this.#running.has(raw.id)
+                ? [{
+                  id: `execution:${this.#running.get(raw.id)}`,
+                  kind: "execution",
+                  label: "Execution",
+                  title: mapped.title,
+                  startedAt: millis(raw.time.busy) || undefined,
+                }]
+                : [],
+            },
+          }
+          : {}),
       },
       ...(busy && this.#cache.retry(mapped.id)
         ? { retry: this.#cache.retry(mapped.id) }
@@ -2053,8 +2220,27 @@ export class OpencodeV2ServerAdapter implements Adapter {
           if (!current()) return;
           this.#generation = generation;
           this.#reportStream ??= this.config.report.open({}).stream;
-          this.#activityCurrent = true;
+          const previousRunning = new Map(this.#running);
+          const sessionByID = new Map(
+            sessions.map((raw) => [raw.id, raw] as const),
+          );
+          for (const sid of [...this.#running.keys()]) {
+            if (!active[sid] || !this.#errors.accepts(ids.encode(sid))) {
+              this.#running.delete(sid);
+            }
+          }
+          for (const sid of Object.keys(active)) {
+            if (!active[sid] || !this.#errors.accepts(ids.encode(sid))) {
+              continue;
+            }
+            this.#running.set(
+              sid,
+              millis(sessionByID.get(sid)?.time.busy) ||
+                previousRunning.get(sid) || Date.now(),
+            );
+          }
           this.#shells.replace(shells);
+          this.#activityCurrent = true;
           for (const raw of sessions) {
             if (this.#errors.accepts(ids.encode(raw.id))) {
               this.#observeSessionLocation(ids.encode(raw.id), raw.location);
@@ -2092,15 +2278,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
               this.#publishSessionBatch(() => {
                 for (const raw of rows) {
                   if (!this.#errors.accepts(ids.encode(raw.id))) continue;
-                  const previous = this.#running.get(raw.id);
-                  if (active[raw.id]) {
-                    this.#running.set(
-                      raw.id,
-                      millis(raw.time.busy) || previous || Date.now(),
-                    );
-                  } else this.#running.delete(raw.id);
-                  const entry = this.#metadata(raw, !!active[raw.id]);
-                  const ended = previous !== undefined && !active[raw.id] &&
+                  const previous = previousRunning.get(raw.id);
+                  const busy = this.#running.has(raw.id);
+                  const entry = this.#metadata(raw, busy);
+                  const ended = previous !== undefined && !busy &&
                       millis(raw.time.idle) > previous
                     ? millis(raw.time.idle)
                     : undefined;
@@ -2113,18 +2294,32 @@ export class OpencodeV2ServerAdapter implements Adapter {
             return;
           }
           const hydratedIDs = new Set(sessions.map((session) => session.id));
+          const cachedBusy = [...this.#cache.entries()]
+            .filter((entry) => entry.status !== "idle")
+            .map((entry) => ids.decode(entry.id));
           for (
-            const sid of new Set([...this.#running.keys(), ...previousShells])
+            const sid of new Set([
+              ...Object.keys(active),
+              ...previousRunning.keys(),
+              ...this.#running.keys(),
+              ...previousShells,
+              ...this.#shells.sessions(),
+              ...cachedBusy,
+            ])
           ) {
-            if (!active[sid]) this.#running.delete(sid);
+            const qualified = ids.encode(sid);
+            if (!this.#errors.accepts(qualified)) {
+              this.#running.delete(sid);
+              continue;
+            }
             if (hydratedIDs.has(sid)) continue;
-            const previous = this.#cache.row(ids.encode(sid));
+            const previous = this.#cache.row(qualified);
             if (previous) {
+              const busy = this.#running.has(sid) || this.#shells.busy(sid);
               this.#upsert({
                 ...previous,
-                status: this.#running.has(sid) || this.#shells.busy(sid)
-                  ? "busy"
-                  : "idle",
+                status: busy ? "busy" : "idle",
+                ...(busy ? {} : { retry: undefined }),
                 activityAuthority: "current",
               });
             }

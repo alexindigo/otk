@@ -18,6 +18,16 @@ export function sessionErrorMessage(
     (active.length ? "An earlier request failed." : undefined);
 }
 
+/** True only when SessionErrors holds a real recorded revision or observation,
+ * never for a cold default `{ revision: 0, observations: [] }` snapshot. */
+export function hasFailureEvidence(
+  state: SessionFailureFact | undefined,
+): boolean {
+  return !!state &&
+    (state.revision > 0 || state.observations.length > 0 ||
+      state.currentRequestID !== undefined);
+}
+
 export interface ErrorRequest {
   id: string;
   sessionID: string;

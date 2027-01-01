@@ -8,6 +8,7 @@ import type {
   PromptSendInput,
   Registration,
   RetireResult,
+  SelectionFact,
   SessionCreateInput,
   SessionFact,
   SessionFailureFact,
@@ -97,6 +98,39 @@ type SessionState = HistoryRecord & {
   failureRevision: number;
 };
 
+export interface AcpSessionFactInput {
+  readonly value: SessionFact;
+  readonly failure?: SessionFailureFact;
+  readonly activeRun?: { readonly id: string; readonly startedAt?: number };
+  readonly lastTerminal?: AcpTerminal;
+  readonly selection?: SelectionFact;
+  readonly idle?: boolean;
+}
+
+/** Single SessionFact projection shared by live ACP reports and sessions.get. */
+export function acpSessionFact(input: AcpSessionFactInput): SessionFact {
+  const { value, failure, activeRun, lastTerminal, selection, idle = false } =
+    input;
+  const cause = activeRun || idle
+    ? undefined
+    : failure?.observations[0]?.message;
+  return {
+    ...value,
+    ...(selection === undefined ? {} : { selection }),
+    failure,
+    activity: acpActivityFact({
+      session: value.id,
+      state: activeRun ? "busy" : cause === undefined ? "idle" : "ended",
+      ...(cause === undefined ? {} : { cause, outcome: "error" }),
+      title: value.title,
+      runID: activeRun?.id,
+      startedAt: activeRun?.startedAt,
+      terminal: activeRun ? undefined : lastTerminal,
+    }),
+    activityAuthority: "current",
+  };
+}
+
 /** The agent speaks only ACP; publication is a one-way port. */
 export class AntigravityAdapter implements Adapter {
   readonly #records = new Map<SessionID, SessionState>();
@@ -165,11 +199,7 @@ export class AntigravityAdapter implements Adapter {
     get: async ({ id }, call) => {
       const record = await this.#record(id, call.signal);
       return {
-        session: {
-          ...record.value,
-          selection: selection(record.config),
-          failure: this.#currentFailure(record),
-        },
+        session: this.#sessionFact(record, { includeSelection: true }),
       };
     },
     list: (input, call) => this.#listSessions(input, call.signal),
@@ -1065,32 +1095,31 @@ export class AntigravityAdapter implements Adapter {
         : undefined);
   }
 
+  #sessionFact(
+    record: SessionState,
+    options?: { idle?: boolean; includeSelection?: boolean },
+  ): SessionFact {
+    return acpSessionFact({
+      value: record.value,
+      failure: this.#currentFailure(record),
+      activeRun: record.activeRun,
+      lastTerminal: record.lastTerminal,
+      selection: options?.includeSelection
+        ? selection(record.config)
+        : undefined,
+      idle: options?.idle,
+    });
+  }
+
   #publish(record: SessionState, liveAt?: number, idle = false) {
-    const stream = this.#stream, session = record.value.id;
+    const stream = this.#stream;
     if (!stream) return;
     if (liveAt !== undefined) {
       record.value.updated = Math.max(record.value.updated ?? 0, liveAt);
     }
-    const run = record.activeRun;
-    const cause = run || idle
-      ? undefined
-      : record.failure?.observations[0]?.message;
     this.context.report.sessions({
       stream,
-      upsert: [{
-        ...record.value,
-        failure: this.#currentFailure(record),
-        activity: acpActivityFact({
-          session,
-          state: run ? "busy" : cause === undefined ? "idle" : "ended",
-          ...(cause === undefined ? {} : { cause, outcome: "error" }),
-          title: record.value.title,
-          runID: run?.id,
-          startedAt: run?.startedAt,
-          terminal: run ? undefined : record.lastTerminal,
-        }),
-        activityAuthority: "current",
-      }],
+      upsert: [this.#sessionFact(record, { idle })],
     });
   }
 

@@ -3,6 +3,7 @@ import type { NativeSessionRead } from "./session-metadata.ts";
 import type { SessionListInput, SessionListResult } from "./session-lists.ts";
 import type {
   ContractFailure,
+  SessionFact,
   SessionID,
   SessionReads,
   SessionsListInput,
@@ -71,6 +72,7 @@ export function sessionReads(
   directory: Directory,
   transcript: Pick<Transcript, "session">,
   lists: SessionListReader,
+  hydrateSession?: (id: SessionID, signal: AbortSignal) => Promise<SessionFact>,
 ): SessionReads {
   return {
     async identities({ ids: wanted }, { signal }) {
@@ -85,7 +87,10 @@ export function sessionReads(
         }),
       };
     },
-    async get({ id }, { signal }) {
+    async get({ id, purpose }, { signal }) {
+      if (purpose === "hydrate" && hydrateSession) {
+        return { session: await hydrateSession(id, signal) };
+      }
       return { session: sessionReadFact(await transcript.session(id, signal)) };
     },
     async children({ id }, { signal }) {

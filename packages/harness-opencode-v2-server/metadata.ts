@@ -2,12 +2,18 @@
 import type { NativeMetadata } from "./native-metadata.ts";
 import type { NativeSessionView } from "./session-view.ts";
 import { latestTerminal, type TerminalEvidence } from "./terminal-evidence.ts";
-import type { ActivityFact, SessionFact, SessionID } from "@otk/contract";
+import type {
+  ActivityFact,
+  SessionFact,
+  SessionFailureFact,
+  SessionID,
+} from "@otk/contract";
 import type { OpenCodeClient } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { sessionRecency } from "./recency.ts";
 import { recordedCheckout } from "./project-topology.ts";
 import { terminalFailure } from "./request-failure.ts";
+import { hasFailureEvidence } from "./session-errors.ts";
 export type NativeSession =
   & Awaited<
     ReturnType<OpenCodeClient["session"]["get"]>
@@ -145,6 +151,63 @@ export function metadata(raw: SessionFacts): NativeMetadata {
       childPermissions: 0,
       childQuestions: 0,
     },
+  };
+}
+
+export interface V2MetadataProjection {
+  readonly authority?: NativeMetadata["activityAuthority"];
+  readonly preserveStaleStatus?: boolean;
+  readonly includeEmptyCompletion?: boolean;
+  readonly errors?: SessionFailureFact;
+  readonly errorMessage?: string;
+  readonly terminal?: TerminalEvidence;
+  readonly completion?: NonNullable<NativeMetadata["activity"]>["completion"];
+  readonly work?: NonNullable<NativeMetadata["activity"]>["work"];
+}
+
+/** Single V2 metadata/work/error projection shared by #upsert and #hydrateSession. */
+export function projectV2Metadata(
+  entry: NativeMetadata,
+  previous: NativeMetadata | undefined,
+  projection: V2MetadataProjection,
+): NativeMetadata {
+  const authority = projection.authority ?? entry.activityAuthority;
+  const stalePrevious = projection.preserveStaleStatus &&
+    authority === "stale" && previous;
+  const terminal = latestTerminal(
+    projection.terminal,
+    latestTerminal(previous?.activity, entry.activity),
+  );
+  const realFailure = hasFailureEvidence(projection.errors)
+    ? projection.errors
+    : undefined;
+  const attention = {
+    ...entry.attention,
+    ...(realFailure
+      ? {
+        errorState: realFailure,
+        error: projection.errorMessage,
+      }
+      : {}),
+  };
+  if (realFailure && projection.errorMessage === undefined) {
+    delete attention.error;
+  }
+  return {
+    ...entry,
+    timeUpdated: Math.max(entry.timeUpdated, previous?.timeUpdated ?? 0),
+    status: stalePrevious ? previous.status : entry.status,
+    retry: stalePrevious ? previous.retry : entry.retry,
+    activityAuthority: authority,
+    activity: {
+      ...terminal,
+      ...(projection.includeEmptyCompletion ||
+          projection.completion !== undefined
+        ? { completion: projection.completion }
+        : {}),
+      ...(projection.work === undefined ? {} : { work: projection.work }),
+    },
+    attention,
   };
 }
 
