@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import type { SessionID } from "@otk/contract";
+import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
 import { deliverySchema } from "../delivery.ts";
 import { deliveryCoversTerminal } from "../metadata.ts";
-import { OpencodeV2DigestSink } from "../digest.ts";
+import {
+  type DeliveryWork,
+  OpencodeV2DigestSink,
+  selectNextDeliveryStep,
+} from "../digest.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import { DeliveryObservations } from "../delivery-observations.ts";
 import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { openReaderStorage } from "../../../core/digest/reader-storage.ts";
+import type { NativeReadAdmission } from "../native-readiness.ts";
 
 Deno.test("deliveryCoversTerminal matches exact parent, receipt, terminal and runID", () => {
   const receipt = {
@@ -184,5 +190,374 @@ test("V2 A10 reader interleaves live DeliveryObservations before initial termina
     await records.close();
     store.close();
     await server.shutdown();
+  }
+});
+
+Deno.test("selectNextDeliveryStep drains O(1) witnesses across all parents before any history scan", () => {
+  assertEquals(selectNextDeliveryStep(new Map()), undefined);
+
+  const historyOnly: DeliveryWork = {
+    witnesses: new Map(),
+    refresh: true,
+    after: "scan",
+  };
+  const withWitness: DeliveryWork = {
+    witnesses: new Map([
+      [
+        JSON.stringify(["msg_w1", undefined]),
+        { witness: { id: "msg_w1" }, observations: ["obs-1"] },
+      ],
+    ]),
+    refresh: false,
+  };
+  const queue = new Map<string, DeliveryWork>([
+    ["opcv2-ses_a", historyOnly],
+    ["opcv2-ses_b", withWitness],
+  ]);
+
+  const first = selectNextDeliveryStep(queue);
+  assertEquals(first?.kind, "witness");
+  assertEquals(first?.parentID, "opcv2-ses_b");
+  if (first?.kind === "witness") {
+    assertEquals(first.entry.witness, { id: "msg_w1" });
+    assertEquals(first.entry.observations, ["obs-1"]);
+  }
+
+  withWitness.witnesses.clear();
+  const second = selectNextDeliveryStep(queue);
+  assertEquals(second?.kind, "history");
+  assertEquals(second?.parentID, "opcv2-ses_a");
+});
+
+async function openDeliverySinkFixture(
+  sqlSetup: string,
+  options: { admission?: NativeReadAdmission } = {},
+) {
+  const root = await tempDir("v2-delivery-supervision-");
+  const nativeFile = root + "/native.db";
+  const native = new DatabaseSync(nativeFile);
+  native.exec(`
+    CREATE TABLE project(id TEXT, worktree TEXT);
+    INSERT INTO project VALUES('p', '/repo');
+    CREATE TABLE session_v2(
+      id TEXT PRIMARY KEY,
+      project_id TEXT,
+      directory TEXT,
+      parent_id TEXT,
+      time_created INTEGER,
+      time_updated INTEGER,
+      time_idle INTEGER,
+      idle_outcome TEXT,
+      title TEXT
+    );
+    CREATE TABLE session_message(
+      id TEXT PRIMARY KEY,
+      session_id TEXT,
+      type TEXT,
+      seq INTEGER,
+      time_created INTEGER,
+      time_updated INTEGER,
+      data TEXT
+    );
+    CREATE TABLE session_part(
+      message_id TEXT,
+      session_id TEXT,
+      ordinal INTEGER,
+      type TEXT,
+      call_id TEXT,
+      data TEXT
+    );
+    ${sqlSetup}
+  `);
+  const store = new DatabaseSync(":memory:");
+  for (const migration of opencodeV2DigestMigrations.migrations) {
+    store.exec(await Deno.readTextFile(migration.sql));
+  }
+  const records = openReaderStorage(root);
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/project") {
+        return Response.json([{ id: "p", canonical: "/repo" }]);
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  const serviceFile = root + "/service.json";
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const sink = new OpencodeV2DigestSink(
+    {
+      serviceFile,
+      db: nativeFile,
+      requestms: 5000,
+      attachments: cfg().attachments,
+    },
+    cfg().digest,
+    {
+      sql: store,
+      transaction: (run) => run(),
+      read: () => undefined,
+      turn: () => undefined,
+      known: () => [],
+      write() {},
+      publish() {},
+      diagnostic() {},
+    },
+    {
+      records: records.storage,
+      ...(options.admission ? { admission: options.admission } : {}),
+    },
+  );
+  const observations = new DeliveryObservations(() => records.storage);
+  return {
+    native,
+    store,
+    records,
+    observations,
+    sink,
+    async close() {
+      sink.close();
+      await records.close();
+      native.close();
+      store.close();
+      await server.shutdown();
+    },
+  };
+}
+
+test("new witness for parent B is ingested, committed, emitted, and retired while parent A history scan is mid-flight", async () => {
+  const f = await openDeliverySinkFixture(`
+    INSERT INTO session_v2 VALUES
+      ('ses_parent_a','p','/repo',NULL,1,500,500,'succeeded','Parent A'),
+      ('ses_parent_b','p','/repo',NULL,2,500,500,'succeeded','Parent B'),
+      ('ses_child_b','p','/repo','ses_parent_b',3,450,450,'succeeded','Child B');
+    INSERT INTO session_message VALUES
+      ('msg_a1','ses_parent_a','assistant',1,100,100,'{}'),
+      ('msg_a2','ses_parent_a','assistant',2,200,200,'{}'),
+      ('msg_a3','ses_parent_a','assistant',3,300,300,'{}'),
+      ('msg_a4','ses_parent_a','assistant',4,400,400,'{}'),
+      ('msg_b_idle','ses_child_b','idle',1,450,450,'{"outcome":"succeeded"}'),
+      ('msg_b_receipt','ses_parent_b','synthetic',1,460,460,
+        '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child_b"}}');
+  `);
+  const signal = new AbortController().signal;
+  try {
+    // Queue a multi-page history scan for parent A (limit=1 takes 5+ steps).
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent_a" as SessionID,
+      refresh: true,
+    }, signal);
+    const step1 = await f.sink.readerDeliveryScan(1, signal, () => {});
+    assertEquals(step1.done, false);
+    assertEquals(
+      f.store.prepare(
+        "SELECT complete FROM opcv2_delivery_scan WHERE parent_id=?",
+      ).get("opcv2-ses_parent_a")?.complete,
+      0,
+      "parent A history scan must still be mid-flight",
+    );
+
+    // While parent A's history scan is active (#deliveryWork.size > 0), write a witness for parent B.
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent_b" as SessionID,
+      witness: { id: "msg_b_receipt" },
+    }, signal);
+
+    // Next step must immediately ingest parent B's witness, emit child B, and retire parent B's observation.
+    const step2 = await f.sink.readerDeliveryScan(10, signal, () => {});
+    const deliveredB = step2.report?.sessions?.find((s) =>
+      s.id === "opcv2-ses_child_b"
+    );
+    assertEquals(
+      deliveredB?.activity?.delivered?.receipt,
+      "msg_b_receipt",
+    );
+    assertEquals(
+      f.store.prepare(
+        "SELECT complete FROM opcv2_delivery_scan WHERE parent_id=?",
+      ).get("opcv2-ses_parent_a")?.complete,
+      0,
+      "parent A must still be mid-flight when parent B witness lands",
+    );
+    const remaining = await f.observations.pending(10, signal);
+    assertEquals(
+      remaining.map((r) => r.observation?.parentID),
+      ["opcv2-ses_parent_a" as SessionID],
+      "parent B witness observation must retire immediately without waiting for parent A",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("non-subagent user witness retires immediately without triggering history refresh, while unmatched witness stays durable until tail refresh finishes", async () => {
+  const f = await openDeliverySinkFixture(`
+    INSERT INTO session_v2 VALUES
+      ('ses_parent','p','/repo',NULL,1,200,200,'succeeded','Parent'),
+      ('ses_child_0','p','/repo','ses_parent',2,120,120,'succeeded','Child 0'),
+      ('ses_child','p','/repo','ses_parent',3,150,NULL,NULL,'Child');
+    INSERT INTO session_message VALUES
+      ('msg_child0_idle','ses_child_0','idle',1,120,120,'{"outcome":"succeeded"}'),
+      ('msg_a1','ses_parent','assistant',1,100,100,'{}'),
+      ('msg_a2','ses_parent','assistant',2,150,150,'{}'),
+      ('msg_user','ses_parent','user',3,180,180,'{"content":[{"type":"text","text":"normal prompt"}]}');
+  `);
+  const signal = new AbortController().signal;
+  try {
+    // Finish initial scan so opcv2_delivery_scan is complete=1 at seq=3.
+    for (let i = 0; i < 20; i++) {
+      const page = await f.sink.readerInitialScan(10, signal, () => {});
+      if (page.done) break;
+    }
+    const beforeScan = f.store.prepare(
+      "SELECT cursor, complete FROM opcv2_delivery_scan WHERE parent_id=?",
+    ).get("opcv2-ses_parent");
+    assertEquals(beforeScan, { cursor: "[3,9007199254740991]", complete: 1 });
+
+    // Append another normal user prompt and deliver its witness without updating opcv2_delivery_scan.
+    f.native.exec(`
+      INSERT INTO session_message VALUES
+        ('msg_user_2','ses_parent','user',4,210,210,'{"content":[{"type":"text","text":"another prompt"}]}');
+      UPDATE session_v2 SET time_updated=210 WHERE id='ses_parent';
+    `);
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent" as SessionID,
+      witness: { id: "msg_user_2" },
+    }, signal);
+
+    const step1 = await f.sink.readerDeliveryScan(10, signal, () => {});
+    assertEquals(step1.report?.sessions, []);
+    assertEquals(
+      await f.observations.pending(10, signal),
+      [],
+      "non-subagent user witness must retire immediately",
+    );
+    // Next poll sees no queued history refresh and finishes immediately; cursor did NOT move to seq=4.
+    const step2 = await f.sink.readerDeliveryScan(10, signal, () => {});
+    assertEquals(step2.done, true);
+    assertEquals(
+      f.store.prepare(
+        "SELECT cursor, complete FROM opcv2_delivery_scan WHERE parent_id=?",
+      ).get("opcv2-ses_parent"),
+      { cursor: "[3,9007199254740991]", complete: 1 },
+      "non-subagent user witness must not trigger a history refresh scan",
+    );
+
+    // An unmatched witness (message not yet committed) must stay durable and schedule a tail refresh.
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent" as SessionID,
+      witness: { id: "msg_late_receipt" },
+    }, signal);
+    const unmatchedStep = await f.sink.readerDeliveryScan(10, signal, () => {});
+    assertEquals(unmatchedStep.done, false);
+    assertEquals(
+      (await f.observations.pending(10, signal)).length,
+      1,
+      "unmatched witness observation must remain durable until fallback tail scan completes",
+    );
+
+    // Commit the child idle + late receipt, then drain fallback tail refresh.
+    f.native.exec(`
+      INSERT INTO session_message VALUES
+        ('msg_child_idle','ses_child','idle',1,250,250,'{"outcome":"succeeded"}'),
+        ('msg_late_receipt','ses_parent','synthetic',5,260,260,
+          '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child"}}');
+      UPDATE session_v2 SET time_idle=250, idle_outcome='succeeded', time_updated=250 WHERE id='ses_child';
+      UPDATE session_v2 SET time_updated=260 WHERE id='ses_parent';
+    `);
+    const emitted: import("@otk/contract").SessionFact[] = [];
+    for (let i = 0; i < 10; i++) {
+      const page = await f.sink.readerDeliveryScan(10, signal, () => {});
+      if (page.report?.sessions) emitted.push(...page.report.sessions);
+      if (page.done) break;
+    }
+    const delivered = emitted.find((s) =>
+      s.id === "opcv2-ses_child" &&
+      s.activity?.delivered?.receipt === "msg_late_receipt"
+    );
+    assert(delivered, "fallback tail scan must discover the late receipt");
+    assertEquals(await f.observations.pending(10, signal), []);
+  } finally {
+    await f.close();
+  }
+});
+
+test("readerDeliveryScan processes live witness promptly while 1-slot background admission gate is permanently parked", async () => {
+  let parkBackground = false;
+  let parkedCalls = 0;
+  const parkCleanup = new AbortController();
+  const admission: NativeReadAdmission = (signal, lane) => {
+    if (lane === "background" && parkBackground) {
+      parkedCalls++;
+      return new Promise<() => void>((_resolve, reject) => {
+        const abort = () => reject(signal.reason ?? new Error("parked"));
+        if (signal.aborted) abort();
+        else {
+          signal.addEventListener("abort", abort, { once: true });
+          parkCleanup.signal.addEventListener("abort", abort, { once: true });
+        }
+      });
+    }
+    return Promise.resolve(() => {});
+  };
+  const f = await openDeliverySinkFixture(
+    `
+    INSERT INTO session_v2 VALUES
+      ('ses_parent','p','/repo',NULL,1,200,200,'succeeded','Parent'),
+      ('ses_child','p','/repo','ses_parent',2,150,150,'succeeded','Child');
+    INSERT INTO session_message VALUES
+      ('msg_idle','ses_child','idle',1,150,150,'{"outcome":"succeeded"}');
+  `,
+    { admission },
+  );
+  const signal = new AbortController().signal;
+  try {
+    // Establish verified reader source via initial scan while background admission is open.
+    for (let i = 0; i < 20; i++) {
+      const page = await f.sink.readerInitialScan(10, signal, () => {});
+      if (page.done) break;
+    }
+    // Permanently park the 1-slot "background" native read admission gate.
+    parkBackground = true;
+
+    f.native.exec(`
+      INSERT INTO session_message VALUES
+        ('msg_live_receipt','ses_parent','synthetic',2,220,220,
+          '{"metadata":{"source":"subagent","state":"completed","childID":"ses_child"}}');
+      UPDATE session_v2 SET time_updated=220 WHERE id='ses_parent';
+    `);
+    await f.observations.remember({
+      parentID: "opcv2-ses_parent" as SessionID,
+      witness: { id: "msg_live_receipt" },
+    }, signal);
+
+    const step = await f.sink.readerDeliveryScan(10, signal, () => {});
+    const delivered = step.report?.sessions?.find((s) =>
+      s.id === "opcv2-ses_child"
+    );
+    assertEquals(
+      delivered?.activity?.delivered?.receipt,
+      "msg_live_receipt",
+    );
+    assertEquals(
+      parkedCalls,
+      0,
+      "readerDeliveryScan must not queue behind the background admission gate",
+    );
+    assertEquals(await f.observations.pending(10, signal), []);
+  } finally {
+    parkCleanup.abort();
+    await f.close();
   }
 });

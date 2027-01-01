@@ -4,10 +4,29 @@ import type { DeliveryWitness } from "./delivery.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 
 const prefix = "native.delivery.";
+let lastObservationMs = 0;
+let observationSeq = 0;
+
+/** Monotonic lexicographically sortable key preserving FIFO scan order while
+ * remaining globally unique across processes and same-millisecond bursts. */
+export function observationKey(now = Date.now()): string {
+  const ms = Math.max(0, Math.floor(now));
+  if (ms > lastObservationMs) {
+    lastObservationMs = ms;
+    observationSeq = 0;
+  } else {
+    observationSeq++;
+  }
+  return `${prefix}${String(lastObservationMs).padStart(16, "0")}-${
+    String(observationSeq).padStart(6, "0")
+  }-${crypto.randomUUID()}`;
+}
+
 export interface DeliveryObservation {
   parentID: SessionID;
   witness?: DeliveryWitness;
   refresh?: true;
+  full?: true;
 }
 
 export interface PendingDeliveryObservation {
@@ -19,6 +38,7 @@ function decodeObservation(value: unknown): DeliveryObservation | undefined {
   if (!value || typeof value !== "object" || !("parentID" in value)) return;
   if (typeof value.parentID !== "string" || !ids.is(value.parentID)) return;
   const refresh = "refresh" in value && value.refresh === true;
+  const full = "full" in value && value.full === true;
   const witness = "witness" in value ? value.witness : undefined;
   if (witness !== undefined) {
     if (
@@ -31,11 +51,13 @@ function decodeObservation(value: unknown): DeliveryObservation | undefined {
       parentID: value.parentID as SessionID,
       witness: { id: witness.id, ...(call === undefined ? {} : { call }) },
       ...(refresh && { refresh: true as const }),
+      ...(full && { full: true as const }),
     };
   }
   return {
     parentID: value.parentID as SessionID,
     ...(refresh && { refresh: true as const }),
+    ...(full && { full: true as const }),
   };
 }
 
@@ -52,20 +74,34 @@ export class DeliveryObservations {
     // Immutable keys let the reader retire its exact cut without consuming a
     // newer hint for the same parent or native message.
     await this.storage()?.put(
-      { key: prefix + crypto.randomUUID(), value: observation },
+      { key: observationKey(), value: observation },
       { signal },
     );
+  }
+
+  async pendingPage(
+    limit: number,
+    signal: AbortSignal,
+    cursor?: string,
+  ): Promise<{ items: PendingDeliveryObservation[]; cursor?: string }> {
+    signal.throwIfAborted();
+    const result = await this.storage()?.scan(
+      { prefix, ...(cursor !== undefined ? { cursor } : {}), limit },
+      { signal },
+    );
+    return {
+      items: result?.items.map(function observation({ key, value }) {
+        return { key, observation: decodeObservation(value) };
+      }) ?? [],
+      ...(result?.cursor !== undefined ? { cursor: result.cursor } : {}),
+    };
   }
 
   async pending(
     limit: number,
     signal: AbortSignal,
   ): Promise<PendingDeliveryObservation[]> {
-    signal.throwIfAborted();
-    const result = await this.storage()?.scan({ prefix, limit }, { signal });
-    return result?.items.map(function observation({ key, value }) {
-      return { key, observation: decodeObservation(value) };
-    }) ?? [];
+    return (await this.pendingPage(limit, signal)).items;
   }
 
   async retire(keys: readonly string[], signal: AbortSignal): Promise<void> {

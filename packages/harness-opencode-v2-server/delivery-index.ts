@@ -12,12 +12,66 @@ export interface DeliveryScan {
   updates: DeliveryScalar[];
   /** Stronger receipt evidence can rule out a previous join. */
   revalidated?: readonly string[];
+  /** True only when a witness lookup was inconclusive (row missing or child terminal not yet visible). */
+  unmatched?: true;
 }
 export interface DeliveryPage {
   updates: DeliveryScalar[];
   reset?: boolean;
   invalidated?: string[];
   after?: string;
+  unmatched?: true;
+}
+
+export interface DeliveryScanRow {
+  source: unknown;
+  revision: unknown;
+  cursor: unknown;
+  complete: unknown;
+}
+
+export interface DeliveryStepPlan {
+  mode: "replay" | "resume" | "tail" | "full";
+  cursor: string;
+  reset: boolean;
+  clearRows: boolean;
+}
+
+/** Decide whether DeliveryIndex.step replays cached rows, resumes an in-progress
+ * scan, advances incrementally from the saved tail cursor, or resets to seq 0. */
+export function decideDeliveryStep(
+  stored: DeliveryScanRow | undefined,
+  source: string,
+  revision: number,
+  input: { after?: string; refresh?: boolean; full?: boolean },
+): DeliveryStepPlan {
+  const sourceChanged = !!stored && stored.source !== source;
+  if (!stored || sourceChanged) {
+    return { mode: "full", cursor: "", reset: true, clearRows: sourceChanged };
+  }
+  if (input.after === undefined && input.full === true) {
+    return { mode: "full", cursor: "", reset: true, clearRows: false };
+  }
+  if (!stored.complete) {
+    return {
+      mode: "resume",
+      cursor: String(stored.cursor),
+      reset: false,
+      clearRows: false,
+    };
+  }
+  if (
+    input.after === undefined &&
+    (stored.revision !== revision || input.refresh === true)
+  ) {
+    return {
+      mode: "tail",
+      cursor: String(stored.cursor),
+      reset: true,
+      clearRows: false,
+    };
+  }
+  return { mode: "replay", cursor: "", reset: false, clearRows: false };
 }
 
 /** Rebuildable scalar index for receipts proved from V2's native storage. */
@@ -42,7 +96,7 @@ export class DeliveryIndex {
     page: DeliveryScan,
   ): DeliveryPage {
     if (!page.updates.length && !page.revalidated?.length) {
-      return { updates: [] };
+      return { updates: [], ...(page.unmatched ? { unmatched: true } : {}) };
     }
     const table = this.table;
     return this.transaction(() => {
@@ -66,7 +120,12 @@ export class DeliveryIndex {
     });
   }
   step(
-    input: { parentID: string; after?: string; refresh?: boolean },
+    input: {
+      parentID: string;
+      after?: string;
+      refresh?: boolean;
+      full?: boolean;
+    },
     source: string,
     revision: number,
     scan: (cursor: string) => DeliveryScan,
@@ -74,19 +133,16 @@ export class DeliveryIndex {
     const table = this.table;
     const stored = this.sql.prepare(
       `SELECT * FROM ${table}_scan WHERE parent_id=?`,
-    ).get(input.parentID);
-    // A credited scan owns its cursor until it reaches the tail. The parent's
-    // mutable revision is an invalidation for the next pass, not a generation
-    // change for the active pass. Otherwise a busy parent can starve discovery
-    // even though every requested page has successfully run.
-    const reset = !stored || stored.source !== source || !!stored.complete &&
-        input.after === undefined &&
-        (stored.revision !== revision || input.refresh);
-    const cursor = reset ? "" : String(stored.cursor);
-    if (reset || !stored.complete) {
-      const page = scan(cursor);
+    ).get(input.parentID) as DeliveryScanRow | undefined;
+    // A credited scan owns its cursor until it reaches the tail. Completed
+    // same-source scans advance incrementally from their saved tail cursor on
+    // revision changes or ordinary refresh, resetting to seq 0 only when
+    // unindexed, source-replaced, or explicitly asked for a full rescan.
+    const plan = decideDeliveryStep(stored, source, revision, input);
+    if (plan.mode !== "replay") {
+      const page = scan(plan.cursor);
       const invalidated = this.transaction(() => {
-        if (stored && stored.source !== source) {
+        if (plan.clearRows) {
           this.sql.prepare(`DELETE FROM ${table} WHERE parent_id=?`).run(
             input.parentID,
           );
@@ -97,7 +153,7 @@ export class DeliveryIndex {
         ).run(
           input.parentID,
           source,
-          reset ? revision : stored.revision,
+          plan.reset ? revision : Number(stored!.revision),
           page.cursor,
           Number(page.complete),
         );
@@ -105,7 +161,7 @@ export class DeliveryIndex {
       });
       return {
         updates: page.updates,
-        reset: !!reset,
+        reset: plan.reset,
         ...(invalidated.length ? { invalidated } : {}),
         after: "scan",
       };

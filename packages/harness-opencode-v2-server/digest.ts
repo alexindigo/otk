@@ -273,14 +273,48 @@ type TerminalScan = ReaderSource & {
   revokedAfter?: string;
   preferDelivery?: boolean;
 };
-type DeliveryWork = {
-  witnesses: Map<string, DeliveryWitness>;
+export interface WitnessWork {
+  witness: DeliveryWitness;
+  observations: string[];
+}
+export interface DeliveryWork {
+  witnesses: Map<string, WitnessWork>;
   refresh: boolean;
+  full?: boolean;
   observations?: string[];
   after?: string;
   retired?: true;
-  preferHistory?: boolean;
-};
+}
+export type SelectedDeliveryStep =
+  | {
+    kind: "witness";
+    parentID: string;
+    work: DeliveryWork;
+    key: string;
+    entry: WitnessWork;
+  }
+  | { kind: "history"; parentID: string; work: DeliveryWork };
+
+/** Drain O(1) witnesses across all parents before multi-page history scans. */
+export function selectNextDeliveryStep(
+  queue: ReadonlyMap<string, DeliveryWork>,
+): SelectedDeliveryStep | undefined {
+  for (const [parentID, work] of queue) {
+    const first = work.witnesses.entries().next();
+    if (!first.done) {
+      return {
+        kind: "witness",
+        parentID,
+        work,
+        key: first.value[0],
+        entry: first.value[1],
+      };
+    }
+  }
+  const next = queue.entries().next();
+  if (next.done) return undefined;
+  return { kind: "history", parentID: next.value[0], work: next.value[1] };
+}
 type ReaderDeliveryPage = DeliveryPage & { retiredParent?: string };
 /** The same worker/scheduler/native permission as V1; no second SQL owner. */
 export class OpencodeV2DigestSink {
@@ -302,6 +336,8 @@ export class OpencodeV2DigestSink {
   #terminalScan?: TerminalScan;
   #deliverySource?: ReaderSource;
   #deliveryWork = new Map<string, DeliveryWork>();
+  #loadedObservationKeys = new Set<string>();
+  #observationCursor?: string;
   readonly #deliveryObservations = new DeliveryObservations(
     () => this.readiness.records,
   );
@@ -419,6 +455,7 @@ export class OpencodeV2DigestSink {
       parentID: string;
       after?: string;
       refresh?: boolean;
+      full?: boolean;
       witness?: DeliveryWitness;
       retired?: true;
     },
@@ -473,37 +510,67 @@ export class OpencodeV2DigestSink {
     parentID: string,
     witnesses: readonly DeliveryWitness[],
     refresh: boolean,
+    full = false,
+    observationKey?: string,
   ): DeliveryWork {
-    const work = this.#deliveryWork.get(parentID) ?? {
+    const work: DeliveryWork = this.#deliveryWork.get(parentID) ?? {
       witnesses: new Map(),
       refresh: false,
     };
+    let attachToWork = witnesses.length === 0 || refresh || full;
     for (const witness of witnesses) {
       const key = JSON.stringify([witness.id, witness.call]);
-      if (
-        work.witnesses.has(key) || work.witnesses.size < this.policy.maxpending
-      ) {
-        work.witnesses.set(key, witness);
-      } else work.refresh = true;
+      const existing = work.witnesses.get(key);
+      if (existing) {
+        if (observationKey && !attachToWork) {
+          existing.observations.push(observationKey);
+        }
+      } else if (work.witnesses.size < this.policy.maxpending) {
+        work.witnesses.set(key, {
+          witness,
+          observations: observationKey && !attachToWork ? [observationKey] : [],
+        });
+      } else {
+        work.refresh = true;
+        attachToWork = true;
+      }
     }
     work.refresh ||= refresh;
+    if (full) work.full = true;
+    if (observationKey && attachToWork) {
+      (work.observations ??= []).push(observationKey);
+    }
     return work;
   }
 
   async #loadDeliveryObservations(
     limit: number,
     signal: AbortSignal,
-  ): Promise<boolean> {
-    if (this.#deliveryWork.size) return false;
-    const records = await this.#deliveryObservations.pending(limit, signal);
+  ): Promise<{ loaded: boolean; more: boolean }> {
+    const page = await this.#deliveryObservations.pendingPage(
+      limit,
+      signal,
+      this.#observationCursor,
+    );
     signal.throwIfAborted();
     const invalid: string[] = [];
-    for (const { key, observation } of records) {
-      if (!observation) invalid.push(key);
-      else this.#queueDeliveryObservation(key, observation);
+    let loaded = false;
+    for (const { key, observation } of page.items) {
+      if (!observation) {
+        invalid.push(key);
+        this.#loadedObservationKeys.delete(key);
+      } else if (!this.#loadedObservationKeys.has(key)) {
+        this.#loadedObservationKeys.add(key);
+        this.#queueDeliveryObservation(key, observation);
+        loaded = true;
+      }
     }
     await this.#deliveryObservations.retire(invalid, signal);
-    return records.length > 0;
+    this.#observationCursor = page.cursor;
+    return {
+      loaded: loaded || invalid.length > 0,
+      more: page.cursor !== undefined,
+    };
   }
 
   #queueDeliveryObservation(key: string, item: DeliveryObservation): void {
@@ -511,9 +578,30 @@ export class OpencodeV2DigestSink {
       item.parentID,
       item.witness ? [item.witness] : [],
       !!item.refresh,
+      !!item.full,
+      key,
     );
-    (work.observations ??= []).push(key);
     this.#deliveryWork.set(item.parentID, work);
+  }
+
+  async #retireObservationKeys(
+    keys: readonly string[],
+    signal: AbortSignal,
+  ): Promise<void> {
+    if (!keys.length) return;
+    await this.#deliveryObservations.retire(keys, signal);
+    for (const key of keys) this.#loadedObservationKeys.delete(key);
+  }
+
+  async #readRegistration(signal: AbortSignal): Promise<string> {
+    // Local ~180-byte registration read: keep turn I/O wait accounting and
+    // abort handling, but do not queue behind 1-slot HTTP background reads.
+    return await this.#readiness.run(
+      signal,
+      () => Deno.readTextFile(this.config.serviceFile),
+      "background",
+      false,
+    );
   }
 
   async #proveReaderSource(
@@ -522,10 +610,7 @@ export class OpencodeV2DigestSink {
     sourceChanged: () => void,
   ): Promise<void> {
     try {
-      const registration = await this.#io(
-        signal,
-        () => Deno.readTextFile(this.config.serviceFile),
-      );
+      const registration = await this.#readRegistration(signal);
       this.#check(signal, cut.connection);
       if (
         cut.native !== this.#native || cut.source !== this.#source ||
@@ -544,8 +629,11 @@ export class OpencodeV2DigestSink {
     signal: AbortSignal,
     sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
-    const loaded = await this.#loadDeliveryObservations(limit, signal);
-    if (!this.#deliveryWork.size) return { done: !loaded };
+    const { loaded, more } = await this.#loadDeliveryObservations(
+      limit,
+      signal,
+    );
+    if (!this.#deliveryWork.size) return { done: !loaded && !more };
     let cut = this.#deliverySource;
     if (cut) await this.#proveReaderSource(cut, signal, sourceChanged);
     else {
@@ -561,7 +649,13 @@ export class OpencodeV2DigestSink {
         registration: this.#registration!,
       };
     }
-    return await this.#scanDeliveryWork(cut, limit, signal, sourceChanged);
+    const result = await this.#scanDeliveryWork(
+      cut,
+      limit,
+      signal,
+      sourceChanged,
+    );
+    return more ? { ...result, done: false } : result;
   }
 
   async #scanDeliveryWork(
@@ -571,37 +665,54 @@ export class OpencodeV2DigestSink {
     sourceChanged: () => void,
   ): Promise<{ report?: ReaderReportInput; done: boolean }> {
     const { native } = cut;
-    const next = this.#deliveryWork.entries().next();
-    if (next.done) return { done: true };
-    const [parentID, work] = next.value;
-    const witness =
-      !work.preferHistory || (!work.refresh && work.after === undefined)
-        ? work.witnesses.entries().next().value
-        : undefined;
-    const refresh = !witness && work.after === undefined && work.refresh;
-    const page = this.#deliveryPage(native, {
-      parentID,
-      retired: work.retired,
-      ...(witness ? { witness: witness[1] } : { after: work.after, refresh }),
-    }, limit);
+    const selected = selectNextDeliveryStep(this.#deliveryWork);
+    if (!selected) return { done: this.#observationCursor === undefined };
+    const { parentID, work } = selected;
     this.#deliveryWork.delete(parentID);
-    work.preferHistory = !!witness;
-    if (witness) {
-      if (page.after === undefined) work.witnesses.delete(witness[0]);
-      if (!page.updates.length && !page.invalidated?.length) {
+    let page: ReaderDeliveryPage;
+    let retiredKeys: string[] = [];
+    if (selected.kind === "witness") {
+      page = this.#deliveryPage(native, {
+        parentID,
+        retired: work.retired,
+        witness: selected.entry.witness,
+      }, limit);
+      if (page.after === undefined) work.witnesses.delete(selected.key);
+      if (page.unmatched) {
         work.refresh = true;
+        if (selected.entry.observations.length) {
+          (work.observations ??= []).push(...selected.entry.observations);
+        }
+      } else if (page.after === undefined) {
+        retiredKeys = selected.entry.observations;
       }
+      const pending = work.witnesses.size || work.after !== undefined ||
+        work.refresh || work.full;
+      if (pending) this.#deliveryWork.set(parentID, work);
     } else {
-      if (refresh && (page.reset || page.after === undefined)) {
+      const refresh = work.after === undefined && work.refresh;
+      const full = work.after === undefined && !!work.full;
+      page = this.#deliveryPage(native, {
+        parentID,
+        retired: work.retired,
+        after: work.after,
+        refresh,
+        full,
+      }, limit);
+      if ((refresh || full) && (page.reset || page.after === undefined)) {
         work.refresh = false;
+        work.full = false;
       }
       work.after = page.after;
+      const pending = work.witnesses.size || work.after !== undefined ||
+        work.refresh || work.full;
+      if (pending) {
+        this.#deliveryWork.set(parentID, work);
+      } else if (work.observations?.length) {
+        retiredKeys = work.observations;
+      }
     }
-    const pending = work.witnesses.size || work.after !== undefined ||
-      work.refresh;
-    if (pending) {
-      this.#deliveryWork.set(parentID, work);
-    } else if (work.observations?.length) {
+    if (retiredKeys.length) {
       const affected = [
         ...new Set([
           ...page.updates.map(({ id }) => id),
@@ -611,11 +722,12 @@ export class OpencodeV2DigestSink {
       if (affected.length) {
         this.storage.transaction(() => this.#rememberRevocations(affected));
       }
-      await this.#deliveryObservations.retire(work.observations, signal);
+      await this.#retireObservationKeys(retiredKeys, signal);
       await this.#proveReaderSource(cut, signal, sourceChanged);
     }
     return {
-      done: this.#deliveryWork.size === 0 && !work.observations?.length,
+      done: this.#deliveryWork.size === 0 && retiredKeys.length === 0 &&
+        this.#observationCursor === undefined,
       report: { sessions: this.#deliveryFacts(native, page) },
     };
   }
@@ -916,6 +1028,8 @@ export class OpencodeV2DigestSink {
     this.#connection = value;
     this.#deliverySource = undefined;
     this.#deliveryWork.clear();
+    this.#loadedObservationKeys.clear();
+    this.#observationCursor = undefined;
     this.#transcripts.connection(value);
     this.#resetDiscovery();
     this.#lists.reset();
@@ -1687,9 +1801,19 @@ export class OpencodeV2DigestSink {
     metadata?: NativeMetadata,
   ): Promise<void> {
     if (connection === this.#connection) {
+      const existing = this.#deliveryWork.get(id);
+      const observations = [
+        ...(existing?.observations ?? []),
+        ...(existing
+          ? [...existing.witnesses.values()].flatMap((entry) =>
+            entry.observations
+          )
+          : []),
+      ];
       this.#deliveryWork.set(id, {
         witnesses: new Map(),
         refresh: true,
+        ...(observations.length ? { observations } : {}),
         retired: true,
       });
       this.storage.transaction(() => {

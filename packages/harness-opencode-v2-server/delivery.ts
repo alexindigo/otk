@@ -87,6 +87,22 @@ export function deliverySchema(
   return value;
 }
 
+/** A witness scan is inconclusive only if the target message was not yet in
+ * session_message, or it matched a subagent receipt whose child terminal could
+ * not yet be joined or revalidated. A committed non-subagent message (e.g. a
+ * normal user prompt) is conclusively not a delivery and needs no refresh. */
+export function witnessNeedsRefresh(input: {
+  keysFound: number;
+  receiptsFound: number;
+  updatesFound: number;
+  revalidatedFound: number;
+}): boolean {
+  if (input.keysFound === 0) return true;
+  return input.receiptsFound > 0 &&
+    input.updatesFound === 0 &&
+    input.revalidatedFound === 0;
+}
+
 /** Bounded native keyset; split and legacy-inline calls share the same codec.
  * Only scalar metadata leaves SQL; no tool output or synthetic text is read. */
 export function scanDeliveries(
@@ -108,7 +124,14 @@ export function scanDeliveries(
         ordinal === Number.MAX_SAFE_INTEGER ? ">" : ">="
       }? ORDER BY seq LIMIT ?`,
     ).all(parent, seq, limit);
-  if (!keys.length) return { updates: [], complete: true, cursor };
+  if (!keys.length) {
+    return {
+      updates: [],
+      complete: true,
+      cursor,
+      ...(witness ? { unmatched: true as const } : {}),
+    };
+  }
   const upper = Number(keys.at(-1)!.seq);
   const { split, receiptBound: hasEventBound } = deliverySchema(db);
   // Promotion creates the parent message after enqueue, potentially after a
@@ -192,9 +215,16 @@ export function scanDeliveries(
     });
   }
   const last = rows.at(-1);
+  const unmatched = witness && witnessNeedsRefresh({
+    keysFound: keys.length,
+    receiptsFound: receipts.length,
+    updatesFound: updates.length,
+    revalidatedFound: revalidated.length,
+  });
   return {
     updates,
     ...(revalidated.length ? { revalidated } : {}),
+    ...(unmatched ? { unmatched: true as const } : {}),
     complete: keys.length < limit && rows.length < limit,
     cursor: rows.length === limit && last
       ? JSON.stringify([last.seq, last.ordinal])

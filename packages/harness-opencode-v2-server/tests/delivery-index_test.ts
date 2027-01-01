@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { deliveryContract } from "../../../tests/support/delivery-contract.ts";
-import { deliveryReceipt, scanDeliveries } from "../delivery.ts";
+import {
+  deliveryReceipt,
+  scanDeliveries,
+  witnessNeedsRefresh,
+} from "../delivery.ts";
 import { opencodeV2DigestMigrations } from "../digest-migrations.ts";
 import { assert, assertEquals } from "@std/assert";
 import { DatabaseSync } from "node:sqlite";
-import { DeliveryIndex } from "../delivery-index.ts";
+import { decideDeliveryStep, DeliveryIndex } from "../delivery-index.ts";
 deliveryContract(
   2,
   scanDeliveries,
@@ -329,5 +333,325 @@ Deno.test("V2 delivery scan ignores trailing empty idle when receipt lands betwe
     }
   } finally {
     native.close();
+  }
+});
+
+Deno.test("decideDeliveryStep advances completed scans incrementally and reserves full resets for unindexed, source change, or explicit full", () => {
+  const completed = {
+    source: "src-1",
+    revision: 10,
+    cursor: "[200,9007199254740991]",
+    complete: 1,
+  };
+  const inProgress = {
+    source: "src-1",
+    revision: 10,
+    cursor: "[64,9007199254740991]",
+    complete: 0,
+  };
+  assertEquals(decideDeliveryStep(undefined, "src-1", 10, {}), {
+    mode: "full",
+    cursor: "",
+    reset: true,
+    clearRows: false,
+  });
+  assertEquals(decideDeliveryStep(completed, "src-2", 10, {}), {
+    mode: "full",
+    cursor: "",
+    reset: true,
+    clearRows: true,
+  });
+  assertEquals(
+    decideDeliveryStep(completed, "src-1", 10, { refresh: true, full: true }),
+    {
+      mode: "full",
+      cursor: "",
+      reset: true,
+      clearRows: false,
+    },
+  );
+  assertEquals(
+    decideDeliveryStep(inProgress, "src-1", 11, { refresh: true }),
+    {
+      mode: "resume",
+      cursor: "[64,9007199254740991]",
+      reset: false,
+      clearRows: false,
+    },
+  );
+  assertEquals(decideDeliveryStep(completed, "src-1", 11, {}), {
+    mode: "tail",
+    cursor: "[200,9007199254740991]",
+    reset: true,
+    clearRows: false,
+  });
+  assertEquals(decideDeliveryStep(completed, "src-1", 10, { refresh: true }), {
+    mode: "tail",
+    cursor: "[200,9007199254740991]",
+    reset: true,
+    clearRows: false,
+  });
+  assertEquals(decideDeliveryStep(completed, "src-1", 10, {}), {
+    mode: "replay",
+    cursor: "",
+    reset: false,
+    clearRows: false,
+  });
+  assertEquals(
+    decideDeliveryStep(completed, "src-1", 11, {
+      after: "scan",
+      refresh: true,
+      full: true,
+    }),
+    {
+      mode: "replay",
+      cursor: "",
+      reset: false,
+      clearRows: false,
+    },
+  );
+});
+
+Deno.test("completed parent with 200+ messages scans only the new tail page on revision change or refresh, and resets to seq 0 on full: true", () => {
+  const native = new DatabaseSync(":memory:");
+  const digest = new DatabaseSync(":memory:");
+  try {
+    for (const migration of opencodeV2DigestMigrations.migrations) {
+      digest.exec(Deno.readTextFileSync(migration.sql));
+    }
+    native.exec(`
+      CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT);
+      CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT);
+      CREATE UNIQUE INDEX message_seq ON session_message(session_id, seq);
+      CREATE TABLE session_part(session_id TEXT, message_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+      INSERT INTO session_v2 VALUES ('parent',NULL),('child_old','parent'),('child_new','parent');
+      INSERT INTO session_message VALUES
+        ('idle_old','child_old',1,'idle',100,'{"outcome":"succeeded"}'),
+        ('idle_new','child_new',1,'idle',300,'{"outcome":"succeeded"}');
+    `);
+    const insert = native.prepare(
+      "INSERT INTO session_message VALUES (?,?,?,?,?,?)",
+    );
+    insert.run(
+      "receipt_old",
+      "parent",
+      1,
+      "synthetic",
+      110,
+      JSON.stringify({
+        metadata: {
+          source: "subagent",
+          childID: "child_old",
+          state: "completed",
+        },
+      }),
+    );
+    for (let seq = 2; seq <= 205; seq++) {
+      insert.run(`msg_${seq}`, "parent", seq, "assistant", 110 + seq, "{}");
+    }
+    const parentID = "opcv2-parent";
+    const index = new DeliveryIndex(
+      digest,
+      "opcv2_delivery",
+      (run) => run(),
+      16,
+    );
+    // Initial full backfill reaches complete=1 at seq=205.
+    let after: string | undefined;
+    do {
+      const page = index.step(
+        { parentID, after },
+        "source-1",
+        1,
+        (cursor) => scanDeliveries(native, parentID, cursor, 16),
+      );
+      after = page.after;
+    } while (after !== undefined);
+    const saved = digest.prepare(
+      "SELECT cursor, complete FROM opcv2_delivery_scan WHERE parent_id=?",
+    ).get(parentID);
+    assertEquals(saved, { cursor: "[205,9007199254740991]", complete: 1 });
+
+    // Append 1 new delivery receipt at seq=206.
+    insert.run(
+      "receipt_new",
+      "parent",
+      206,
+      "synthetic",
+      320,
+      JSON.stringify({
+        metadata: {
+          source: "subagent",
+          childID: "child_new",
+          state: "completed",
+        },
+      }),
+    );
+
+    const cursorsOnRevision: string[] = [];
+    const tailPage = index.step(
+      { parentID },
+      "source-1",
+      2,
+      (cursor) => {
+        cursorsOnRevision.push(cursor);
+        return scanDeliveries(native, parentID, cursor, 16);
+      },
+    );
+    assertEquals(cursorsOnRevision, ["[205,9007199254740991]"]);
+    assertEquals(tailPage.reset, true);
+    assertEquals(tailPage.updates.map((u) => u.id), ["opcv2-child_new"]);
+    assertEquals(
+      digest.prepare(
+        "SELECT cursor, complete FROM opcv2_delivery_scan WHERE parent_id=?",
+      ).get(parentID),
+      { cursor: "[206,9007199254740991]", complete: 1 },
+    );
+
+    // Ordinary refresh: true also scans only from the saved tail cursor.
+    const cursorsOnRefresh: string[] = [];
+    const refreshPage = index.step(
+      { parentID, refresh: true },
+      "source-1",
+      2,
+      (cursor) => {
+        cursorsOnRefresh.push(cursor);
+        return scanDeliveries(native, parentID, cursor, 16);
+      },
+    );
+    assertEquals(cursorsOnRefresh, ["[206,9007199254740991]"]);
+    assertEquals(refreshPage.updates, []);
+
+    // Explicit full: true (revert) resets cursor to "" without wiping existing rows.
+    const cursorsOnFull: string[] = [];
+    const fullPage = index.step(
+      { parentID, refresh: true, full: true },
+      "source-1",
+      3,
+      (cursor) => {
+        cursorsOnFull.push(cursor);
+        return scanDeliveries(native, parentID, cursor, 16);
+      },
+    );
+    assertEquals(cursorsOnFull, [""]);
+    assertEquals(fullPage.reset, true);
+    assertEquals(
+      index.facts(["opcv2-child_old", "opcv2-child_new"]).length,
+      2,
+    );
+  } finally {
+    native.close();
+    digest.close();
+  }
+});
+
+Deno.test("witnessNeedsRefresh and scanDeliveries distinguish non-subagent user messages from inconclusive witnesses", () => {
+  assertEquals(
+    witnessNeedsRefresh({
+      keysFound: 0,
+      receiptsFound: 0,
+      updatesFound: 0,
+      revalidatedFound: 0,
+    }),
+    true,
+  );
+  assertEquals(
+    witnessNeedsRefresh({
+      keysFound: 1,
+      receiptsFound: 0,
+      updatesFound: 0,
+      revalidatedFound: 0,
+    }),
+    false,
+  );
+  assertEquals(
+    witnessNeedsRefresh({
+      keysFound: 1,
+      receiptsFound: 1,
+      updatesFound: 0,
+      revalidatedFound: 0,
+    }),
+    true,
+  );
+  assertEquals(
+    witnessNeedsRefresh({
+      keysFound: 1,
+      receiptsFound: 1,
+      updatesFound: 1,
+      revalidatedFound: 0,
+    }),
+    false,
+  );
+  assertEquals(
+    witnessNeedsRefresh({
+      keysFound: 1,
+      receiptsFound: 1,
+      updatesFound: 0,
+      revalidatedFound: 1,
+    }),
+    false,
+  );
+
+  const native = new DatabaseSync(":memory:");
+  const digest = new DatabaseSync(":memory:");
+  try {
+    for (const migration of opencodeV2DigestMigrations.migrations) {
+      digest.exec(Deno.readTextFileSync(migration.sql));
+    }
+    native.exec(`
+      CREATE TABLE session_v2(id TEXT PRIMARY KEY, parent_id TEXT);
+      CREATE TABLE session_message(id TEXT PRIMARY KEY, session_id TEXT, seq INTEGER, type TEXT, time_created INTEGER, data TEXT);
+      CREATE TABLE session_part(session_id TEXT, message_id TEXT, ordinal INTEGER, type TEXT, data TEXT);
+      INSERT INTO session_v2 VALUES ('parent',NULL),('child_pending','parent'),('child_ready','parent');
+      INSERT INTO session_message VALUES
+        ('msg_user','parent',1,'user',100,'{"content":[{"type":"text","text":"hello"}]}'),
+        ('msg_pending','parent',2,'synthetic',200,'{"metadata":{"source":"subagent","childID":"child_pending","state":"completed"}}'),
+        ('idle_ready','child_ready',1,'idle',250,'{"outcome":"succeeded"}'),
+        ('msg_ready','parent',3,'synthetic',300,'{"metadata":{"source":"subagent","childID":"child_ready","state":"completed"}}');
+    `);
+    const parentID = "opcv2-parent";
+    const index = new DeliveryIndex(
+      digest,
+      "opcv2_delivery",
+      (run) => run(),
+      10,
+    );
+
+    const userScan = scanDeliveries(native, parentID, "", 1, {
+      id: "msg_user",
+    });
+    assertEquals(userScan.updates, []);
+    assertEquals(userScan.unmatched, undefined);
+    assertEquals(
+      index.record(parentID, "src", 1, userScan).unmatched,
+      undefined,
+    );
+
+    const missingScan = scanDeliveries(native, parentID, "", 1, {
+      id: "msg_missing",
+    });
+    assertEquals(missingScan.updates, []);
+    assertEquals(missingScan.unmatched, true);
+    assertEquals(index.record(parentID, "src", 1, missingScan).unmatched, true);
+
+    const pendingScan = scanDeliveries(native, parentID, "", 1, {
+      id: "msg_pending",
+    });
+    assertEquals(pendingScan.updates, []);
+    assertEquals(pendingScan.unmatched, true);
+    assertEquals(index.record(parentID, "src", 1, pendingScan).unmatched, true);
+
+    const readyScan = scanDeliveries(native, parentID, "", 1, {
+      id: "msg_ready",
+    });
+    assertEquals(readyScan.updates.map((u) => u.id), ["opcv2-child_ready"]);
+    assertEquals(readyScan.unmatched, undefined);
+    assertEquals(
+      index.record(parentID, "src", 1, readyScan).unmatched,
+      undefined,
+    );
+  } finally {
+    native.close();
+    digest.close();
   }
 });
