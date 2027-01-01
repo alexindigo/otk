@@ -978,3 +978,48 @@ test("OwnershipMap quiet-transferred and quiet-pending-import sets drop late eve
     await app.stop();
   }
 });
+
+test("ownership transfer clears stale turns and reloads active turn leases", async () => {
+  const config = await settings(), index = new IndexStore();
+  const host = publisher("host"), other = publisher("other");
+  const app = await startApplication(
+    config,
+    host.instances,
+    config.state.path,
+    { index },
+  );
+  try {
+    await startInstance(
+      other.instances.default,
+      index,
+      app.ownership,
+      transport(),
+    );
+    const loads: { id: string; signal: AbortSignal }[] = [];
+    index.turnLoader = (id, signal) => loads.push({ id, signal });
+    host.sink.indexUpsert(row(hostID));
+    const release = index.retainTurns(hostID);
+    try {
+      assertEquals(loads.length, 1);
+      host.sink.index!.applyDigest({
+        ...digest(hostID),
+        turns: { upsert: { t1: { state: "pending" } }, remove: [] },
+      }, { snapshot: true, part: 0, last: true });
+      assertEquals(Object.keys(index.get(hostID)!.digest.turns), ["t1"]);
+      assertEquals(index.turnResidency(hostID), "resident");
+
+      app.ownership.transfer([hostID], "host", "other");
+      assertEquals(index.get(hostID)?.digest.turns, {});
+      assertEquals(index.get(hostID)?.digest.revision, 0);
+      assertEquals(index.turnResidency(hostID), "loading");
+      assert(loads[0].signal.aborted);
+      assertEquals(loads.length, 2);
+      assertEquals(loads[1].signal.aborted, false);
+    } finally {
+      release();
+    }
+  } finally {
+    await other.instances.default.stop();
+    await app.stop();
+  }
+});

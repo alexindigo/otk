@@ -243,6 +243,7 @@ async function send(
       revision: value.revision,
       part: value.part,
       last: value.last,
+      ...(value.snapshot ? { snapshot: true as const } : {}),
       delta: value.delta,
     }, signal);
     return;
@@ -484,6 +485,7 @@ async function publishStored(
   sessionID: string,
   cached = false,
   reserved?: DigestPublicationReservation,
+  includeTurns = true,
 ): Promise<void> {
   const signal = execution.getStore()?.signal ?? lifetime.signal;
   const reservation = reserved ?? publicationOrder.reserve(
@@ -499,17 +501,16 @@ async function publishStored(
       const saved = snapshot(row), revision = saved.summary.revision;
       const progress = store!.helpers([sessionID])[0];
       const parts: FromWorker[] = [];
-      let after = "", part = 0, changed = false;
-      for (;;) {
-        const turns = store!.turns([sessionID], after, policy.publishrows);
+      let changed = false;
+      if (!includeTurns) {
         parts.push({
           t: "digest",
           run: run!,
           id: 0,
           sessionID,
           revision,
-          part,
-          last: turns.length < policy.publishrows,
+          part: 0,
+          last: true,
           delta: {
             helper: progress ? helper(progress) : null,
             summary: {
@@ -517,21 +518,48 @@ async function publishStored(
               ...(cached && !saved.deleted ? { refreshing: true } : {}),
             },
             turns: {
-              upsert: Object.fromEntries(
-                turns.map((turn) => [turn.turn_id, usage(turn)]),
-              ),
+              upsert: {},
               remove: [],
             },
             deleted: saved.deleted,
           },
         });
-        if (turns.length < policy.publishrows) break;
-        after = digestTurnCursor(turns.at(-1)!);
-        part++;
-        await yieldChunk(signal);
-        if (store!.summary([sessionID])[0]?.revision !== revision) {
-          changed = true;
-          break;
+      } else {
+        let after = "", part = 0;
+        for (;;) {
+          const turns = store!.turns([sessionID], after, policy.publishrows);
+          parts.push({
+            t: "digest",
+            run: run!,
+            id: 0,
+            sessionID,
+            revision,
+            part,
+            last: turns.length < policy.publishrows,
+            snapshot: true,
+            delta: {
+              helper: progress ? helper(progress) : null,
+              summary: {
+                ...saved.summary,
+                ...(cached && !saved.deleted ? { refreshing: true } : {}),
+              },
+              turns: {
+                upsert: Object.fromEntries(
+                  turns.map((turn) => [turn.turn_id, usage(turn)]),
+                ),
+                remove: [],
+              },
+              deleted: saved.deleted,
+            },
+          });
+          if (turns.length < policy.publishrows) break;
+          after = digestTurnCursor(turns.at(-1)!);
+          part++;
+          await yieldChunk(signal);
+          if (store!.summary([sessionID])[0]?.revision !== revision) {
+            changed = true;
+            break;
+          }
         }
       }
       if (changed) continue;
@@ -1760,6 +1788,7 @@ function handle(message: ToWorker): void {
                           value.metadata.id,
                           turn.priority,
                         ),
+                        message.turns !== false,
                       );
                     }
                   }
@@ -1780,6 +1809,7 @@ function handle(message: ToWorker): void {
                         message.sessions.length
                     ) throw error;
                     nativeUnavailable = true;
+                    await batches!.settle(signal);
                     post({ t: "accepted", run: run!, id: message.id });
                     return;
                   }
@@ -1789,6 +1819,7 @@ function handle(message: ToWorker): void {
                     helpers: true,
                   });
                 }
+                await batches!.settle(signal);
                 post({ t: "accepted", run: run!, id: message.id });
               } else if (message.t === "projects") {
                 if (message.connection < connection) {

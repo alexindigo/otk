@@ -188,8 +188,8 @@ export class IndexStore extends SessionIndex {
             listener(id, parentID && owns(parentID) ? parentID : undefined);
           }
         }),
-      applyDigest: (delta) =>
-        allows(delta.id) && owns(delta.id) && this.applyDigest(delta),
+      applyDigest: (delta, sequence) =>
+        allows(delta.id) && owns(delta.id) && this.applyDigest(delta, sequence),
       upsert,
       upsertMetadata: upsert,
       upsertCatalog: catalog,

@@ -175,6 +175,58 @@ export function shouldRetireWorkerFailure(
   return !replacing && !(error instanceof StoppedError);
 }
 
+export type HydratePurpose = "metadata" | "turns";
+
+/** Keep metadata-only hydrations and turn-residency loads on disjoint leases. */
+export function hydrateLeaseKey(
+  purpose: HydratePurpose,
+  retained: boolean,
+  ids: readonly string[],
+  turns = true,
+): string {
+  return `hydrate:${purpose}:${retained}:${turns}:${
+    JSON.stringify([...new Set(ids)].sort())
+  }`;
+}
+
+export interface DigestSequenceCursor {
+  revision: number;
+  part: number;
+  last: boolean;
+  snapshot: boolean;
+}
+
+/** Validate part ordering while allowing same-revision replays or snapshot restarts. */
+export function acceptDigestSequence(
+  previous: DigestSequenceCursor | undefined,
+  incoming: {
+    revision: number;
+    part: number;
+    last: boolean;
+    snapshot?: boolean;
+  },
+): DigestSequenceCursor | undefined {
+  const snapshot = !!incoming.snapshot;
+  const startNew = !previous ||
+    incoming.revision > previous.revision ||
+    (incoming.revision === previous.revision &&
+      (previous.last || (snapshot && incoming.part === 0)));
+  const valid = startNew
+    ? incoming.part === 0
+    : incoming.revision === previous.revision &&
+      !previous.last &&
+      incoming.part === previous.part + 1 &&
+      snapshot === previous.snapshot;
+  return valid
+    ? {
+      revision: incoming.revision,
+      part: incoming.part,
+      last: incoming.last,
+      snapshot,
+    }
+    : undefined;
+}
+
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
   readonly reportsAdmission = true;
@@ -210,9 +262,17 @@ export class DigestBridge implements DigestPort {
     (values: import("@otk/protocol").ProgressFacts[]) => void
   >();
   #readerInitialListeners = new Set<() => void>();
+  #recoveryListeners = new Set<() => void>();
+  #needsRecovery = false;
   #readerInitialCompleteConnection = -1;
   get managedReader(): boolean {
     return !!this.options.managedReader;
+  }
+  observeRecovery(listener: () => void): () => void {
+    this.#recoveryListeners.add(listener);
+    return () => {
+      this.#recoveryListeners.delete(listener);
+    };
   }
   observeReaderInitialComplete(listener: () => void): () => void {
     if (
@@ -247,10 +307,7 @@ export class DigestBridge implements DigestPort {
   #id = 0;
   #pending = new Map<number, Pending>();
   #shared = new Map<string, Shared>();
-  #sequences = new Map<
-    string,
-    { revision: number; part: number; last: boolean }
-  >();
+  #sequences = new Map<string, DigestSequenceCursor>();
   #start?: Promise<void>;
   #stop?: Promise<void>;
   #dirty = new Map<string, QueuedDirty>();
@@ -330,6 +387,7 @@ export class DigestBridge implements DigestPort {
       return;
     }
     const identities = [...this.#sequences.keys()];
+    this.#needsRecovery = true;
     this.#sequences.clear();
     this.#worker = undefined;
     this.#running = false;
@@ -381,6 +439,7 @@ export class DigestBridge implements DigestPort {
 
   #replaceReader(worker: Worker): void {
     if (this.#stop || this.#replacement || worker !== this.#worker) return;
+    this.#needsRecovery = true;
     this.#running = false;
     this.#readerInitialCompleteConnection = -1;
     const error = new ReaderGenerationEnded("Reader generation replaced");
@@ -496,24 +555,21 @@ export class DigestBridge implements DigestPort {
       for (const value of values) {
         const data = value;
         if (data.t === "digest") {
-          const previous = this.#sequences.get(data.sessionID);
-          // A complete sequence may be replayed at its revision (a keyed
-          // lease reload); parts of one sequence still arrive in order.
-          const valid = !previous || data.revision > previous.revision ||
-              data.revision === previous.revision && previous.last
-            ? data.part === 0
-            : data.revision === previous.revision && !previous.last &&
-              data.part === previous.part + 1;
-          if (valid) {
-            this.#sequences.set(data.sessionID, {
-              revision: data.revision,
-              part: data.part,
-              last: data.last,
-            });
+          const next = acceptDigestSequence(
+            this.#sequences.get(data.sessionID),
+            data,
+          );
+          if (next) {
+            this.#sequences.set(data.sessionID, next);
             this.options.publish({
               sessionID: data.sessionID,
               revision: data.revision,
               delta: data.delta,
+              sequence: {
+                snapshot: next.snapshot,
+                part: next.part,
+                last: next.last,
+              },
             });
             if (data.delta.deleted?.how === "otk") {
               this.#intents.delete(data.sessionID);
@@ -663,6 +719,10 @@ export class DigestBridge implements DigestPort {
             }
             this.#reconcile = this.#connection > 0;
             gate.resolve();
+            if (this.#needsRecovery) {
+              this.#needsRecovery = false;
+              for (const listener of [...this.#recoveryListeners]) listener();
+            }
             this.#scheduleDeleted();
             this.#maybeReconcile();
           })().catch(gate.reject);
@@ -826,19 +886,51 @@ export class DigestBridge implements DigestPort {
     ids: readonly string[],
     signal: AbortSignal,
     retained = false,
+    options?: { turns?: boolean },
   ): Promise<void> {
+    const turns = options?.turns ?? true;
     await this.#awaitStart(signal);
     await this.#lease(
-      `hydrate:${retained}:${JSON.stringify([...new Set(ids)].sort())}`,
+      hydrateLeaseKey("metadata", retained, ids, turns),
       signal,
       (owned) =>
         this.#request(
-          { t: "hydrate", sessions: [...new Set(ids)], retained },
+          {
+            t: "hydrate",
+            sessions: [...new Set(ids)],
+            retained,
+            ...(turns ? {} : { turns: false }),
+          },
           owned,
           (message) =>
             message.t === "accepted" ? { value: undefined } : undefined,
         ),
     );
+  }
+  async loadTurns(id: string, signal: AbortSignal): Promise<void> {
+    for (;;) {
+      signal.throwIfAborted();
+      try {
+        await this.#awaitStart(signal);
+        await this.#lease(
+          hydrateLeaseKey("turns", true, [id], true),
+          signal,
+          (owned) =>
+            this.#request(
+              { t: "hydrate", sessions: [id], retained: true, turns: true },
+              owned,
+              (message) =>
+                message.t === "accepted" ? { value: undefined } : undefined,
+            ),
+        );
+        return;
+      } catch (error) {
+        signal.throwIfAborted();
+        if (this.#stop || !(error instanceof ReaderGenerationEnded)) {
+          throw error;
+        }
+      }
+    }
   }
   #catalogRequested = false;
   async projectEvidence(
