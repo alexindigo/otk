@@ -10,8 +10,15 @@
   --turn-path-bead-size: var(--control-size);
   --turn-path-row-pad-block: 0px;
 }
+.otk-question-path.otk-question-call-record {
+  --turn-path-row-pad-block: var(--space-2);
+}
+.otk-question-path.otk-question-call-record .otk-question-answers {
+  margin: 0;
+}
 .otk-question-spine-glyph {
   grid-area: 2 / 1 / 4 / 2;
+  z-index: 1;
   align-self: center;
   display: grid;
   place-items: center;

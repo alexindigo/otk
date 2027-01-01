@@ -634,6 +634,266 @@ export function coalesceSkillStops(
   return result;
 }
 
+/** Project the reply's terminal spine stop (orange square beside the footer).
+ * Tail replies always emit the end anchor so the vertical spine bounds every
+ * response down to its footer; non-tail split slices emit it only when they
+ * render an inline WorkStrip. */
+export function projectReplyEndStop(input: {
+  ownerID: string;
+  isTailRun?: boolean;
+  showWorkStrip?: boolean;
+  workSummary?: string;
+  workActionText?: string;
+  startedAt?: number;
+  durationMs?: number;
+}): TurnPathStop | undefined {
+  const isTailRun = input.isTailRun !== false;
+  if (!isTailRun && !input.showWorkStrip) return undefined;
+  const timing = timingFields(input.startedAt, input.durationMs);
+  if (input.showWorkStrip) {
+    const workDetail = input.workSummary?.trim() ||
+      (input.workActionText
+        ? `Work log - ${input.workActionText}`
+        : "Open turn work log");
+    return {
+      id: `${input.ownerID}:end`,
+      kind: "end",
+      label: "Work log",
+      preview: `Turn path - ${workDetail}`,
+      ...timing,
+    };
+  }
+  return {
+    id: `${input.ownerID}:end`,
+    kind: "end",
+    label: "End of reply",
+    preview: "End of reply",
+    ...timing,
+  };
+}
+
+/** Gate end-bead click activation strictly to replies with a Work log strip. */
+export function replyEndBeadClick(
+  showWorkStrip: boolean | undefined,
+  openRunWork: (() => void) | undefined,
+): (() => void) | undefined {
+  return showWorkStrip ? openRunWork : undefined;
+}
+
+/** Whether ReplyRunStatus renders a visible run-status row for `status`.
+ * Mirrors `runStatusFeedback` without importing verdict copy into views. */
+export function hasVisibleRunStatus(
+  status: Pick<RunStatus, "state"> | undefined,
+): boolean {
+  return status?.state === "retrying" || status?.state === "failed";
+}
+
+export interface ReplySpineLink {
+  /** True when no bead or external chain sits above this row/section. */
+  first: boolean;
+  /** True when no bead or external chain sits below this row/section. */
+  last: boolean;
+  /** True when a bead or external chain connects from above (`!first`). */
+  connectAbove: boolean;
+  /** True when a bead or external chain connects below (`!last`). */
+  connectBelow: boolean;
+  /** True only on the final rendered row of the message when `connectBelow` is set externally. */
+  tailMessageGap: boolean;
+}
+
+export interface ReplySpinePassthroughLink extends ReplySpineLink {
+  /** True only when a vertical rail both enters from above and continues below. */
+  rail: boolean;
+}
+
+export interface ReplySpineTopology {
+  before: ReplySpineLink;
+  reply: ReplySpineLink;
+  after: ReplySpineLink;
+  questions: readonly ReplySpineLink[];
+  endFailedRuns: readonly ReplySpineLink[];
+  runLine: ReplySpinePassthroughLink;
+  end: ReplySpineLink;
+  hasAnyRow: boolean;
+}
+
+/** Single ordered spine-connectivity owner for every row inside an assistant
+ * reply: `before` -> `reply` -> `after` -> `questions` -> `endFailedRuns` ->
+ * passthrough `runLine` -> `end`.
+ *
+ * Bead-owning sections anchor the rail; `runLine` is a passthrough row that
+ * bridges the rail only when beads or external links exist on both sides, so
+ * neither `runLine` nor `end` can ever leak a dangling upward hairline. */
+export function replySpineTopology(input: {
+  connectAbove?: boolean;
+  connectBelow?: boolean;
+  beforeCount: number;
+  hasReplyRow: boolean;
+  afterCount: number;
+  questionCount: number;
+  endFailedCount: number;
+  hasRunLine: boolean;
+  hasEndRow: boolean;
+}): ReplySpineTopology {
+  const extAbove = !!input.connectAbove;
+  const extBelow = !!input.connectBelow;
+  const counts = {
+    before: Math.max(0, input.beforeCount),
+    reply: input.hasReplyRow ? 1 : 0,
+    after: Math.max(0, input.afterCount),
+    questions: Math.max(0, input.questionCount),
+    endFailedRuns: Math.max(0, input.endFailedCount),
+    runLine: input.hasRunLine ? 1 : 0,
+    end: input.hasEndRow ? 1 : 0,
+  };
+  const totalRows = counts.before + counts.reply + counts.after +
+    counts.questions + counts.endFailedRuns + counts.runLine + counts.end;
+
+  const beadsBefore = {
+    before: 0,
+    reply: counts.before,
+    after: counts.before + counts.reply,
+    questions: counts.before + counts.reply + counts.after,
+    endFailedRuns: counts.before + counts.reply + counts.after +
+      counts.questions,
+    runLine: counts.before + counts.reply + counts.after +
+      counts.questions + counts.endFailedRuns,
+    end: counts.before + counts.reply + counts.after +
+      counts.questions + counts.endFailedRuns,
+  };
+  const beadsAfter = {
+    before: counts.reply + counts.after + counts.questions +
+      counts.endFailedRuns + counts.end,
+    reply: counts.after + counts.questions + counts.endFailedRuns +
+      counts.end,
+    after: counts.questions + counts.endFailedRuns + counts.end,
+    questions: counts.endFailedRuns + counts.end,
+    endFailedRuns: counts.end,
+    runLine: counts.end,
+    end: 0,
+  };
+  const rowsAfter = {
+    before: counts.reply + counts.after + counts.questions +
+      counts.endFailedRuns + counts.runLine + counts.end,
+    reply: counts.after + counts.questions + counts.endFailedRuns +
+      counts.runLine + counts.end,
+    after: counts.questions + counts.endFailedRuns + counts.runLine +
+      counts.end,
+    questions: counts.endFailedRuns + counts.runLine + counts.end,
+    endFailedRuns: counts.runLine + counts.end,
+    runLine: counts.end,
+    end: 0,
+  };
+
+  const sectionLink = (
+    aboveBeads: number,
+    belowBeads: number,
+    belowRows: number,
+    present: boolean,
+  ): ReplySpineLink => {
+    const connectAbove = extAbove || aboveBeads > 0;
+    const connectBelow = extBelow || belowBeads > 0;
+    return {
+      first: !connectAbove,
+      last: !connectBelow,
+      connectAbove,
+      connectBelow,
+      tailMessageGap: present && extBelow && belowRows === 0,
+    };
+  };
+
+  const listLinks = (
+    count: number,
+    aboveBeads: number,
+    belowBeads: number,
+    belowRows: number,
+  ): ReplySpineLink[] =>
+    Array.from({ length: count }, (_, index) =>
+      sectionLink(
+        aboveBeads + index,
+        belowBeads + (count - 1 - index),
+        belowRows + (count - 1 - index),
+        true,
+      ));
+
+  const runLineBase = sectionLink(
+    beadsBefore.runLine,
+    beadsAfter.runLine,
+    rowsAfter.runLine,
+    counts.runLine > 0,
+  );
+
+  return {
+    before: sectionLink(
+      beadsBefore.before,
+      beadsAfter.before,
+      rowsAfter.before,
+      counts.before > 0,
+    ),
+    reply: sectionLink(
+      beadsBefore.reply,
+      beadsAfter.reply,
+      rowsAfter.reply,
+      counts.reply > 0,
+    ),
+    after: sectionLink(
+      beadsBefore.after,
+      beadsAfter.after,
+      rowsAfter.after,
+      counts.after > 0,
+    ),
+    questions: listLinks(
+      counts.questions,
+      beadsBefore.questions,
+      beadsAfter.questions,
+      rowsAfter.questions,
+    ),
+    endFailedRuns: listLinks(
+      counts.endFailedRuns,
+      beadsBefore.endFailedRuns,
+      beadsAfter.endFailedRuns,
+      rowsAfter.endFailedRuns,
+    ),
+    runLine: {
+      ...runLineBase,
+      rail: counts.runLine > 0 && runLineBase.connectAbove &&
+        runLineBase.connectBelow,
+    },
+    end: sectionLink(
+      beadsBefore.end,
+      beadsAfter.end,
+      rowsAfter.end,
+      counts.end > 0,
+    ),
+    hasAnyRow: totalRows > 0,
+  };
+}
+
+export interface QuestionSliceSpine {
+  isTailRun: boolean;
+  connectAbove: boolean;
+  connectBelow: boolean;
+}
+
+/** Compute tail ownership and inter-slice spine continuity for one slice of a
+ * question-split assistant turn. Only the final slice inherits the parent
+ * reply's `isTailRun`; adjacent slices link seamlessly along the spine. */
+export function questionSliceSpine(input: {
+  index: number;
+  count: number;
+  parentIsTailRun?: boolean;
+  connectAbove?: boolean;
+  connectBelow?: boolean;
+}): QuestionSliceSpine {
+  const isLastSlice = input.index === input.count - 1;
+  const isFirstSlice = input.index === 0;
+  return {
+    isTailRun: isLastSlice && input.parentIsTailRun !== false,
+    connectAbove: isFirstSlice ? !!input.connectAbove : true,
+    connectBelow: isLastSlice ? !!input.connectBelow : true,
+  };
+}
+
 /** Project one assistant reply's chronological Variant C spine stops from its
  * segments and prepared WorkRuns (single source of truth). */
 export function projectReplyTurnPath(input: {
@@ -641,6 +901,7 @@ export function projectReplyTurnPath(input: {
   segments: readonly TranscriptReply["segments"][number][];
   runs?: readonly WorkRun[];
   runStatus?: RunStatus;
+  isTailRun?: boolean;
   showWorkStrip?: boolean;
   workSummary?: string;
   workActionText?: string;
@@ -692,19 +953,15 @@ export function projectReplyTurnPath(input: {
     preview: snippet ? `Reply - ${snippet}` : "Assistant reply",
     ...replyTiming,
   };
-  const workDetail = input.workSummary?.trim() ||
-    (input.workActionText
-      ? `Work log - ${input.workActionText}`
-      : "Open turn work log");
-  const end: TurnPathStop | undefined = input.showWorkStrip
-    ? {
-      id: `${input.ownerID}:end`,
-      kind: "end",
-      label: "Work log",
-      preview: `Turn path - ${workDetail}`,
-      ...replyTiming,
-    }
-    : undefined;
+  const end = projectReplyEndStop({
+    ownerID: input.ownerID,
+    isTailRun: input.isTailRun,
+    showWorkStrip: input.showWorkStrip,
+    workSummary: input.workSummary,
+    workActionText: input.workActionText,
+    startedAt: input.replyStartedAt,
+    durationMs: input.replyDurationMs,
+  });
   return {
     before: coalesceTurnPathStops(before),
     reply,

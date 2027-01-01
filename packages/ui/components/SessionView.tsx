@@ -1833,6 +1833,25 @@ export default function SessionView(props: {
                                                       >
                                                         <QuestionTurnMessages
                                                           turns={questionTurns()}
+                                                          isTailRun={isTailRun()}
+                                                          connectAbove={links()
+                                                            .connectAbove}
+                                                          connectBelow={links()
+                                                            .connectBelow}
+                                                          settledSteps={turnPathCollapse()
+                                                            .settledReplies
+                                                            .has(reply().key)}
+                                                          inSilentFold={turnPathCollapse()
+                                                            .members.has(key) ||
+                                                            turnPathCollapse()
+                                                              .leadingOwners
+                                                              .has(key)}
+                                                          completion={isTailRun()
+                                                            ? completionPort(
+                                                              key,
+                                                              renderReply,
+                                                            )
+                                                            : undefined}
                                                           leadingOwner={reply()
                                                             .key}
                                                           leadingStops={turnPathCollapse()

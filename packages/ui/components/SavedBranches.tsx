@@ -365,7 +365,9 @@ export default function SavedBranches(
                         <div class="otk-saved-message">
                           <Message
                             message={reply().message}
+                            ownerID={reply().key}
                             segments={reply().segments}
+                            isTailRun={reply().isTailRun}
                             prefs={props.prefs}
                             directory={saved().session.directory}
                             permissions={[]}
