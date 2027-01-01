@@ -62,6 +62,34 @@ const providerA: TargetProviderDescriptor = {
   },
 };
 
+Deno.test("target preset identity deduplicates serials without coupling to a provider kind", () => {
+  const key = targetPresetResourceKey("adb-device", "static", {
+    serial: " A ",
+  });
+  assertEquals(
+    key,
+    targetPresetResourceKey("adb-device", "static", {
+      serial: "A",
+      adbHost: "127.0.0.1",
+      adbPort: 5037,
+    }),
+  );
+  assert(
+    key !== targetPresetResourceKey("adb-device", "static", { serial: "B" }),
+  );
+  assert(
+    key !==
+      targetPresetResourceKey("adb-device", "static", {
+        serial: "A",
+        adbPort: 5038,
+      }),
+  );
+  assertEquals(
+    targetPresetResourceKey("generic-device", "static", { serial: "A" }),
+    "generic-device:static:server=127.0.0.1:5037:serial=A",
+  );
+});
+
 const providerB: TargetProviderDescriptor = {
   kind: "fake-beta",
   label: "Beta Pool",

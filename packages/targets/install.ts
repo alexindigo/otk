@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { dirname, join } from "@std/path";
+import { isManagedAdbWrapper, renderAdbCliWrapper } from "./adb-wrapper.ts";
 import {
   isManagedTargetsWrapper,
   renderTargetsCliWrapper,
@@ -7,6 +8,7 @@ import {
 
 export const TARGETS_DIR_REL = ".local/share/otk-targets";
 export const TARGETS_SOCKET_NAME = "broker.sock";
+export const TARGETS_ADB_SOCKET_NAME = "adb.sock";
 export const TARGETS_BROKER_FILE = "broker.json";
 
 const TARGETS_MARKER_NAME = ".otk-owned";
@@ -17,6 +19,8 @@ export interface TargetsDirectory {
   readonly socketPath: string;
   readonly brokerPath: string;
   readonly cliPath: string;
+  readonly adbSocketPath: string;
+  readonly adbCliPath: string;
   validate(): Promise<void>;
 }
 
@@ -142,8 +146,9 @@ async function checkTree(
 export async function installTargetsWrapper(
   path: string,
   uid?: number,
+  body = renderTargetsCliWrapper(),
+  isManaged = isManagedTargetsWrapper,
 ): Promise<void> {
-  const body = renderTargetsCliWrapper();
   try {
     await Deno.writeTextFile(path, body, {
       createNew: true,
@@ -170,7 +175,7 @@ export async function installTargetsWrapper(
     throw new Error(`otk-target conflicts with an existing file: ${path}`);
   }
   const previous = await Deno.readTextFile(path);
-  if (!isManagedTargetsWrapper(previous)) {
+  if (!isManaged(previous)) {
     throw new Error(`otk-target conflicts with a non-OTK file: ${path}`);
   }
   if (previous === body && (stat.mode! & 0o100) !== 0) {
@@ -216,11 +221,20 @@ export async function installTargets(
   const bin = await checkTree(components(home, ".local/bin"), uid, true, false);
   const cliPath = join(bin, "otk-target");
   await installTargetsWrapper(cliPath, uid);
+  const adbCliPath = join(bin, "otk-adb");
+  await installTargetsWrapper(
+    adbCliPath,
+    uid,
+    renderAdbCliWrapper(),
+    isManagedAdbWrapper,
+  );
   return {
     path,
     socketPath: join(path, TARGETS_SOCKET_NAME),
     brokerPath: join(path, TARGETS_BROKER_FILE),
     cliPath,
+    adbCliPath,
+    adbSocketPath: join(path, TARGETS_ADB_SOCKET_NAME),
     async validate() {
       await checkTree(targetDirs, uid, false, true);
     },

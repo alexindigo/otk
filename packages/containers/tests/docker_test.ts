@@ -31,7 +31,7 @@ import {
   observedContainerExit,
 } from "../instance.ts";
 import { launchSshProgram } from "../signing.ts";
-import { launchTargetsProgram } from "../targets.ts";
+import { launchAdbProgram, launchTargetsProgram } from "../targets.ts";
 import type { PodmanRunner } from "../podman.ts";
 import { launchFingerprint, loadSnapshot, saveSnapshot } from "../snapshot.ts";
 
@@ -343,6 +343,7 @@ Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target
       fetcher: () => Promise.resolve(info()),
       targets: {
         wrapper,
+        adbWrapper: "#!/bin/sh\n# OTK ADB shim\n",
         open({ home }: { home: string }) {
           assertEquals(home, paths.home);
           leases.push("open");
@@ -366,6 +367,11 @@ Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target
         ),
       );
       assertEquals(leases, ["open"]);
+      assert(
+        runCall?.includes(
+          `${join(paths.control, "otk-adb")}:${launchAdbProgram}:ro`,
+        ),
+      );
     } finally {
       await first.stop();
     }
@@ -381,6 +387,36 @@ Deno.test("docker mounts /usr/local/bin/otk-target on launch and attaches target
       await second.stop();
     }
     assertEquals(leases, ["open", "close", "open", "close"]);
+  }));
+
+Deno.test("docker reattaches to pre-ADB containers without relaunch or wrapper version change", () =>
+  withFixture(async ({ config }) => {
+    const { runner, calls } = fakeContainer(config);
+    const ports = {
+      releases,
+      runner,
+      choosePort: () => 41418,
+      fetcher: () => Promise.resolve(info()),
+    };
+    const open = () => Promise.resolve({ close: () => Promise.resolve() });
+    const before = new DockerInstance(config, {
+      ...ports,
+      targets: { wrapper: "#!/bin/sh\n", open },
+    });
+    const signal = new AbortController().signal;
+    await before.start(signal);
+    await before.stop();
+    const after = new DockerInstance(config, {
+      ...ports,
+      targets: { wrapper: "#!/bin/sh\n", adbWrapper: "#!/bin/sh\n", open },
+    });
+    try {
+      await after.start(signal, false, true);
+      assert(after.running);
+      assertEquals(calls.filter(([verb]) => verb === "run").length, 1);
+    } finally {
+      await after.stop();
+    }
   }));
 
 Deno.test("docker mounts /usr/local/bin/ssh on launch and reattaches cleanly to containers with or without sshWrapper", () =>
