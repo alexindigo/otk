@@ -2,8 +2,10 @@
 import {
   canOpenLocalFileInNewTab,
   type CommandHub,
+  fileAllowFolderItems,
   type FileFacts,
   folderCommand,
+  type FolderScopeInfo,
   imageReason,
   localFileUrl,
   type PathMention,
@@ -23,6 +25,7 @@ import { solidState } from "../state/binding.ts";
 export interface FileTarget {
   sidecarId: string;
   sessionID: string;
+  directory?: string;
   mention: PathMention;
   fact: FileFactFound;
   image?: { url: string; facts: string; name: string };
@@ -36,10 +39,17 @@ export interface AllowFolderTarget {
   programAvailable?: boolean;
 }
 
+export type FolderScopeContext = (
+  sidecarId: string,
+  sessionID: string,
+  directory?: string,
+) => FolderScopeInfo;
+
 export function registerFileCommands(
   commands: CommandHub,
   connection: (id: string) => SidecarConnection,
   facts: (id: string) => FileFacts,
+  scopeContext?: FolderScopeContext,
 ): () => void {
   const box = (target: FileTarget) =>
     terminalBoxFor(connection(target.sidecarId), target.sessionID, solidState);
@@ -136,7 +146,9 @@ export function registerFileCommands(
       canOpenLocalFileInNewTab(target) ? { available: true } : {
         available: false,
         hidden: true,
-        reason: "No file selected",
+        reason: target?.fact?.outside
+          ? "Outside allowed folders"
+          : "No file selected",
       },
     run(_context, target: FileTarget) {
       const url = localFileUrl({
@@ -179,16 +191,24 @@ export function registerFileCommands(
     run: (_context, target: FileTarget) =>
       box(target).run(folderCommand(target.fact)),
   });
-  const allowFolder = commands.register({
+  const allowFolder = commands.register<AllowFolderTarget, void, FileTarget>({
     id: "file.allowFolder",
-    title: "Allow image folder",
+    title: "Allow folder",
     description:
-      "Image folder - allow loading images from this folder for the chosen scope.",
+      "File folder - allow previews and local files from this folder for the chosen scope.",
     category: "Transcript",
     arguments: { type: "object" },
+    context: {
+      kind: "file",
+      order: 40,
+      group: "allow-folder",
+      showUnavailable: true,
+      arguments: { type: "object" },
+      items: (target) => fileAllowFolderItems(target, scopeContext),
+    },
     availability: (_context, target?: AllowFolderTarget) => {
       if (!target?.sessionID || !target.path) {
-        return { available: false, reason: "No blocked image selected" };
+        return { available: false, reason: "No blocked folder selected" };
       }
       if (target.scope === "program" && target.programAvailable === false) {
         return {

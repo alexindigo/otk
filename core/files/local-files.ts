@@ -182,14 +182,21 @@ const longestRoot = (path: string, roots: readonly string[]) =>
         : longest,
     undefined,
   );
-function isWithinPreviewRoots(
-  lexical: string,
-  real: string,
-  lexicalRoots: readonly string[],
-  canonicalRoots: readonly string[],
-): boolean {
-  return longestRoot(lexical, lexicalRoots) !== undefined &&
-    longestRoot(real, canonicalRoots) !== undefined;
+export function matchAllowedRoots(
+  target: { lexical: string; hostPath: string; real: string },
+  roots: {
+    lexical: readonly string[];
+    hostLexical: readonly string[];
+    canonical: readonly string[];
+  },
+):
+  | { lexicalRoot: string; hostLexicalRoot: string; canonicalRoot: string }
+  | undefined {
+  const lexicalRoot = longestRoot(target.lexical, roots.lexical);
+  const hostLexicalRoot = longestRoot(target.hostPath, roots.hostLexical);
+  const canonicalRoot = longestRoot(target.real, roots.canonical);
+  if (!lexicalRoot || !hostLexicalRoot || !canonicalRoot) return undefined;
+  return { lexicalRoot, hostLexicalRoot, canonicalRoot };
 }
 const hidden = (path: string, root: string) =>
   relative(root, path).split("/").some((segment) => segment.startsWith("."));
@@ -201,9 +208,15 @@ async function resolveRoots(roots: readonly string[]): Promise<string[]> {
   ): root is string => root !== undefined && (root !== "/" || explicitRoot));
 }
 type Scope = { roots: readonly string[]; deny: readonly string[] };
-type Target = { lexical: string; real: string; info: Deno.FileInfo };
+type Target = {
+  lexical: string;
+  hostPath: string;
+  real: string;
+  info: Deno.FileInfo;
+};
 type PreviewRoots = {
   lexical: readonly string[];
+  hostLexical: readonly string[];
   canonical: Promise<string[]>;
 };
 const permitted = (path: string, scope: Scope) =>
@@ -395,7 +408,7 @@ export class LocalFiles {
       home: string;
       deny: readonly string[];
       protectedPaths?: () => readonly string[];
-      roots: Pick<ImageRoots, "roots">;
+      roots: Pick<ImageRoots, "roots" | "enabled">;
       containerHome?: (sessionID: string) => ContainerHomeMapping | undefined;
     },
   ) {}
@@ -444,7 +457,145 @@ export class LocalFiles {
     signal?.throwIfAborted();
     const info = await Deno.stat(real);
     if (!info.isFile && !info.isDirectory) return;
-    return { lexical, real, info };
+    return { lexical, hostPath, real, info };
+  }
+
+  /** Pure, zero-I/O grant-folder validation shared by reads and mutations. */
+  #validateGrantFolderLexical(
+    lexical: string,
+    mapping?: ContainerHomeMapping,
+  ):
+    | {
+      ok: true;
+      folder: string;
+      hostFolder: string;
+      lexicalDeny: readonly string[];
+    }
+    | { ok: false; reason: string } {
+    const folder = normalize(dirname(lexical));
+    if (!isAbsolute(folder) || folder === "/") {
+      return {
+        ok: false,
+        reason: "The filesystem root cannot be added as an allowed folder.",
+      };
+    }
+    const lexicalDeny = this.#deny();
+    const hostFolder = mapContainerPath(folder, this.options.home, mapping);
+    if (
+      !permitted(folder, { roots: [], deny: lexicalDeny }) ||
+      !permitted(hostFolder, { roots: [], deny: lexicalDeny })
+    ) {
+      return { ok: false, reason: "That folder cannot be allowed." };
+    }
+    return { ok: true, folder, hostFolder, lexicalDeny };
+  }
+
+  /** Canonical grant-folder validation (I/O): used only when probing is authorized. */
+  async #validateGrantFolderCanonical(
+    hostFolder: string,
+    lexicalDeny: readonly string[],
+    signal?: AbortSignal,
+  ): Promise<
+    | { ok: true; realFolder?: string; realDeny: readonly string[] }
+    | { ok: false; reason: string }
+  > {
+    const realFolder = await realPath(hostFolder);
+    signal?.throwIfAborted();
+    if (realFolder === undefined) {
+      return { ok: true, realFolder: undefined, realDeny: lexicalDeny };
+    }
+    const realDeny = [
+      ...lexicalDeny,
+      ...(await Promise.all(lexicalDeny.map(realPath))).filter((value) =>
+        value !== undefined
+      ),
+    ];
+    signal?.throwIfAborted();
+    if (
+      realFolder === "/" ||
+      !permitted(realFolder, { roots: [], deny: realDeny })
+    ) {
+      return { ok: false, reason: "That folder cannot be allowed." };
+    }
+    return { ok: true, realFolder, realDeny };
+  }
+
+  /** Single server owner deciding whether granting dirname(lexical) is allowed and effective.
+   *  Never probes the filesystem when input.real is undefined (file.images non-probing boundary). */
+  async #effectiveGrantFolder(input: {
+    directory: string;
+    lexical: string;
+    hostPath: string;
+    real?: string;
+    lexicalRoots: readonly string[];
+    hostRoots: readonly string[];
+    canonicalRoots?: readonly string[];
+    mapping?: ContainerHomeMapping;
+    hideDotfiles: boolean;
+    signal?: AbortSignal;
+  }): Promise<string | undefined> {
+    if (!isAbsolute(input.directory) || !this.options.roots.enabled()) {
+      return undefined;
+    }
+    const { lexical, hostPath, lexicalRoots, hostRoots, mapping } = input;
+    // Paths already inside lexical and host roots only failed canonically
+    // (outbound symlinks or symlink-to-root escapes); granting dirname cannot help.
+    if (
+      longestRoot(lexical, lexicalRoots) !== undefined &&
+      longestRoot(hostPath, hostRoots) !== undefined
+    ) {
+      return undefined;
+    }
+    const lexicalCheck = this.#validateGrantFolderLexical(lexical, mapping);
+    if (!lexicalCheck.ok) return undefined;
+    const { folder, hostFolder, lexicalDeny } = lexicalCheck;
+    const nextLexicalRoots = [...lexicalRoots, folder];
+    const nextHostRoots = [...hostRoots, hostFolder];
+    const nextLexicalRoot = longestRoot(lexical, nextLexicalRoots);
+    const nextHostRoot = longestRoot(hostPath, nextHostRoots);
+    if (!nextLexicalRoot || !nextHostRoot) return undefined;
+    if (
+      (input.hideDotfiles && hidden(lexical, nextLexicalRoot)) ||
+      !permitted(lexical, { deny: lexicalDeny, roots: nextLexicalRoots }) ||
+      !permitted(hostPath, { deny: lexicalDeny, roots: nextHostRoots })
+    ) {
+      return undefined;
+    }
+    // Preserve file.images zero-probe security boundary: never call realPath
+    // on unapproved names when input.real was not already resolved in factScope.
+    if (input.real === undefined) return folder;
+
+    const canonicalCheck = await this.#validateGrantFolderCanonical(
+      hostFolder,
+      lexicalDeny,
+      input.signal,
+    );
+    if (!canonicalCheck.ok) return undefined;
+    const canonicalRoots = input.canonicalRoots ??
+      await resolveRoots(hostRoots);
+    input.signal?.throwIfAborted();
+    const nextCanonicalRoots = canonicalCheck.realFolder !== undefined
+      ? [...canonicalRoots, canonicalCheck.realFolder]
+      : canonicalRoots;
+    const matched = matchAllowedRoots(
+      { lexical, hostPath, real: input.real },
+      {
+        lexical: nextLexicalRoots,
+        hostLexical: nextHostRoots,
+        canonical: nextCanonicalRoots,
+      },
+    );
+    if (!matched) return undefined;
+    if (
+      (input.hideDotfiles && hidden(input.real, matched.canonicalRoot)) ||
+      !permitted(input.real, {
+        deny: canonicalCheck.realDeny,
+        roots: nextCanonicalRoots,
+      })
+    ) {
+      return undefined;
+    }
+    return folder;
   }
 
   async stat(
@@ -465,7 +616,11 @@ export class LocalFiles {
     const lexical = this.options.roots.roots(directory, sessionID);
     const hostLexical = mapContainerRoots(lexical, this.options.home, mapping);
     const scope = this.factScope(directory, hostLexical, mapping);
-    const previewRoots = { lexical, canonical: resolveRoots(hostLexical) };
+    const previewRoots: PreviewRoots = {
+      lexical,
+      hostLexical,
+      canonical: resolveRoots(hostLexical),
+    };
     const facts: FileFact[] = [];
     for (const path of paths) {
       signal?.throwIfAborted();
@@ -513,19 +668,32 @@ export class LocalFiles {
       const canonicalRoots = await previewRoots.canonical;
       signal.throwIfAborted();
       if (
-        !isWithinPreviewRoots(
-          resolved,
-          real,
-          previewRoots.lexical,
-          canonicalRoots,
-        )
+        !matchAllowedRoots(target, {
+          lexical: previewRoots.lexical,
+          hostLexical: previewRoots.hostLexical,
+          canonical: canonicalRoots,
+        })
       ) {
+        const grantFolder = await this.#effectiveGrantFolder({
+          directory,
+          lexical: resolved,
+          hostPath: target.hostPath,
+          real,
+          lexicalRoots: previewRoots.lexical,
+          hostRoots: previewRoots.hostLexical,
+          canonicalRoots,
+          mapping,
+          hideDotfiles: false,
+          signal,
+        });
         return {
           path,
           status: "file",
           resolved,
           size: info.size,
           preview: "none",
+          outside: true,
+          ...(grantFolder ? { grantFolder } : {}),
         };
       }
       if (IMAGE_EXTENSION.test(extname(real))) {
@@ -565,25 +733,41 @@ export class LocalFiles {
     signal?: AbortSignal,
     sessionID?: string,
   ): Promise<
-    { target: Target; scope: Scope } | "outside" | "denied" | "missing"
+    | { target: Target; scope: Scope }
+    | {
+      status: "outside";
+      lexical?: string;
+      hostPath?: string;
+      hostRoots?: readonly string[];
+      canonicalRoots?: readonly string[];
+      real?: string;
+      mapping?: ContainerHomeMapping;
+    }
+    | "denied"
+    | "missing"
   > {
     const mapping = sessionID
       ? this.options.containerHome?.(sessionID)
       : undefined;
     const lexical = lexicalPath(path, this.options.home, directory);
-    const lexicalRoot = lexical && longestRoot(lexical, roots);
+    if (!lexical) return { status: "outside" };
+    const hostPath = mapContainerPath(lexical, this.options.home, mapping);
+    const hostRoots = mapContainerRoots(roots, this.options.home, mapping);
+    const lexicalRoot = longestRoot(lexical, roots);
     // Don't probe an unapproved name, even to see whether it exists.
-    if (!lexical || !lexicalRoot) return "outside";
+    if (!lexicalRoot) {
+      return { status: "outside", lexical, hostPath, hostRoots, mapping };
+    }
     const lexicalDeny = this.#deny();
     if (
       (hideDotfiles && hidden(lexical, lexicalRoot)) ||
       !permitted(lexical, { deny: lexicalDeny, roots })
     ) return "denied";
 
-    const hostPath = mapContainerPath(lexical, this.options.home, mapping);
-    const hostRoots = mapContainerRoots(roots, this.options.home, mapping);
     const hostLexicalRoot = longestRoot(hostPath, hostRoots);
-    if (!hostLexicalRoot) return "outside";
+    if (!hostLexicalRoot) {
+      return { status: "outside", lexical, hostPath, hostRoots, mapping };
+    }
     if (!permitted(hostPath, { deny: lexicalDeny, roots: hostRoots })) {
       return "denied";
     }
@@ -592,8 +776,21 @@ export class LocalFiles {
     const real = await realPath(hostPath);
     if (!real) return "missing";
     const canonicalRoots = await resolveRoots(hostRoots);
-    const root = longestRoot(real, canonicalRoots);
-    if (!root) return "outside";
+    const matched = matchAllowedRoots(
+      { lexical, hostPath, real },
+      { lexical: roots, hostLexical: hostRoots, canonical: canonicalRoots },
+    );
+    if (!matched) {
+      return {
+        status: "outside",
+        lexical,
+        hostPath,
+        hostRoots,
+        canonicalRoots,
+        real,
+        mapping,
+      };
+    }
     const deny = [
       ...lexicalDeny,
       ...(await Promise.all(lexicalDeny.map(realPath))).filter((value) =>
@@ -601,13 +798,16 @@ export class LocalFiles {
       ),
     ];
     const scope = { roots: canonicalRoots, deny };
-    if ((hideDotfiles && hidden(real, root)) || !permitted(real, scope)) {
+    if (
+      (hideDotfiles && hidden(real, matched.canonicalRoot)) ||
+      !permitted(real, scope)
+    ) {
       return "denied";
     }
     signal?.throwIfAborted();
     const info = await Deno.stat(real);
     if (!info.isFile && !info.isDirectory) return "missing";
-    return { target: { lexical, real, info }, scope };
+    return { target: { lexical, hostPath, real, info }, scope };
   }
 
   async resolveGrantFolder(
@@ -620,48 +820,27 @@ export class LocalFiles {
     if (!lexical) {
       throw new HarnessError("params", "Invalid local file path");
     }
-    const folder = normalize(dirname(lexical));
-    if (!isAbsolute(folder) || folder === "/") {
-      throw new OperationFailure("rejected", "folder-not-allowed", undefined, {
-        actionLabel: "Allow folder",
-        reason: "The filesystem root cannot be added as an allowed folder.",
-      });
-    }
-    const lexicalDeny = this.#deny();
     const mapping = sessionID
       ? this.options.containerHome?.(sessionID)
       : undefined;
-    const hostFolder = mapContainerPath(folder, this.options.home, mapping);
-    if (
-      !permitted(folder, { roots: [], deny: lexicalDeny }) ||
-      !permitted(hostFolder, { roots: [], deny: lexicalDeny })
-    ) {
+    const lexicalCheck = this.#validateGrantFolderLexical(lexical, mapping);
+    if (!lexicalCheck.ok) {
       throw new OperationFailure("rejected", "folder-not-allowed", undefined, {
         actionLabel: "Allow folder",
-        reason: "That folder cannot be allowed.",
+        reason: lexicalCheck.reason,
       });
     }
-    const real = await realPath(hostFolder);
-    if (real !== undefined) {
-      const realDeny = [
-        ...lexicalDeny,
-        ...(await Promise.all(lexicalDeny.map(realPath))).filter((value) =>
-          value !== undefined
-        ),
-      ];
-      if (real === "/" || !permitted(real, { roots: [], deny: realDeny })) {
-        throw new OperationFailure(
-          "rejected",
-          "folder-not-allowed",
-          undefined,
-          {
-            actionLabel: "Allow folder",
-            reason: "That folder cannot be allowed.",
-          },
-        );
-      }
+    const canonicalCheck = await this.#validateGrantFolderCanonical(
+      lexicalCheck.hostFolder,
+      lexicalCheck.lexicalDeny,
+    );
+    if (!canonicalCheck.ok) {
+      throw new OperationFailure("rejected", "folder-not-allowed", undefined, {
+        actionLabel: "Allow folder",
+        reason: canonicalCheck.reason,
+      });
     }
-    return folder;
+    return lexicalCheck.folder;
   }
 
   async imageFacts(
@@ -749,7 +928,10 @@ export class LocalFiles {
     // Existence is disclosed only inside allowed roots.
     const unavailable = (
       reason: InlineImageReason,
-      extra?: Pick<ImageUnavailable, "size" | "limit" | "width" | "height">,
+      extra?: Pick<
+        ImageUnavailable,
+        "grantFolder" | "size" | "limit" | "width" | "height"
+      >,
     ) => ({ fact: { path, status: "unavailable" as const, reason, ...extra } });
     try {
       const allowed = await this.#allowedTarget(
@@ -761,6 +943,27 @@ export class LocalFiles {
         sessionID,
       );
       if (typeof allowed === "string") return unavailable(allowed);
+      if ("status" in allowed) {
+        const grantFolder = !complete && allowed.lexical && allowed.hostPath &&
+            allowed.hostRoots
+          ? await this.#effectiveGrantFolder({
+            directory,
+            lexical: allowed.lexical,
+            hostPath: allowed.hostPath,
+            real: allowed.real,
+            lexicalRoots: roots,
+            hostRoots: allowed.hostRoots,
+            canonicalRoots: allowed.canonicalRoots,
+            mapping: allowed.mapping,
+            hideDotfiles: true,
+            signal,
+          })
+          : undefined;
+        return unavailable(
+          "outside",
+          grantFolder ? { grantFolder } : undefined,
+        );
+      }
       const { target, scope } = allowed;
       const { lexical: resolved, info } = target;
       if (!info.isFile) return unavailable("missing");
@@ -835,6 +1038,7 @@ export class LocalFiles {
         sessionID,
       );
       if (typeof allowed === "string") return { reason: allowed };
+      if ("status" in allowed) return { reason: allowed.status };
       const { target, scope } = allowed;
       if (!target.info.isFile) return { reason: "missing" };
       const cap = MAX_LOCAL_FILE_BYTES;
@@ -907,8 +1111,8 @@ export class LocalFiles {
         signal,
         sessionID,
       );
-      if (allowed === "outside") {
-        return { kind: "unavailable", reason: allowed };
+      if (typeof allowed !== "string" && "status" in allowed) {
+        return { kind: "unavailable", reason: allowed.status };
       }
       if (typeof allowed !== "string") {
         const { target, scope } = allowed;

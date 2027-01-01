@@ -14,6 +14,7 @@ import {
   LocalFiles,
   mapContainerPath,
   mapContainerRoots,
+  matchAllowedRoots,
 } from "../../../core/files/local-files.ts";
 
 async function tree(
@@ -119,6 +120,8 @@ Deno.test("local file facts check roots, symlinks, credentials and regular files
       resolved: join(home, "a.txt"),
       size: 5,
       preview: "none",
+      outside: true,
+      grantFolder: home,
     });
     assert(facts[1].status === "file");
     assertEquals(facts[1].preview, "text");
@@ -132,6 +135,8 @@ Deno.test("local file facts check roots, symlinks, credentials and regular files
       path: paths[4],
       resolved: join(root, "into.txt"),
       preview: "none",
+      outside: true,
+      grantFolder: root,
     });
     assertEquals(facts[5], {
       path: ".",
@@ -246,13 +251,41 @@ Deno.test("file facts keep actions for images outside either preview boundary", 
     const paths = [inside, outside, inbound, outbound];
     assertEquals(
       await files.stat(work, paths),
-      paths.map((path) => ({
-        path,
-        status: "file",
-        resolved: path,
-        size: png.length,
-        preview: path === inside ? "image" : "none",
-      })),
+      [
+        {
+          path: inside,
+          status: "file",
+          resolved: inside,
+          size: png.length,
+          preview: "image",
+        },
+        {
+          path: outside,
+          status: "file",
+          resolved: outside,
+          size: png.length,
+          preview: "none",
+          outside: true,
+          grantFolder: home,
+        },
+        {
+          path: inbound,
+          status: "file",
+          resolved: inbound,
+          size: png.length,
+          preview: "none",
+          outside: true,
+          grantFolder: home,
+        },
+        {
+          path: outbound,
+          status: "file",
+          resolved: outbound,
+          size: png.length,
+          preview: "none",
+          outside: true,
+        },
+      ],
     );
   }));
 
@@ -309,15 +342,20 @@ Deno.test("preview and inline images share the allowed-folder boundary", () =>
       "image",
     );
     for (
-      const path of [
-        "~/Downloads/missing.png",
-        "alias.png",
-        "~/TemporaryFiles/work/../../Downloads/missing.png",
-      ]
+      const [path, grantFolder] of [
+        ["~/Downloads/missing.png", outside],
+        ["alias.png", undefined],
+        ["~/TemporaryFiles/work/../../Downloads/missing.png", outside],
+      ] as const
     ) {
       assertEquals(
         (await files.imageFacts(work, [path], imageLimits))[0],
-        { path, status: "unavailable", reason: "outside" },
+        {
+          path,
+          status: "unavailable",
+          reason: "outside",
+          ...(grantFolder ? { grantFolder } : {}),
+        },
       );
       assertEquals(await files.preview(work, path), {
         kind: "unavailable",
@@ -344,7 +382,12 @@ Deno.test("inline image roots guard both lexical and canonical containment", () 
     try {
       assertEquals(
         await files.imageFacts(work, ["../inbound.png"], imageLimits),
-        [{ path: "../inbound.png", status: "unavailable", reason: "outside" }],
+        [{
+          path: "../inbound.png",
+          status: "unavailable",
+          reason: "outside",
+          grantFolder: root,
+        }],
       );
       assertEquals(await files.preview(work, "../inbound.png"), {
         kind: "unavailable",
@@ -729,6 +772,7 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
     const logicalHidden = join(home, cacheDir, ".hidden.png");
 
     // Blocked before grant
+    const expectedGrantFolder = join(home, cacheDir);
     assertEquals(
       (await files.imageFacts(
         work,
@@ -737,7 +781,24 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
         undefined,
         "ses_c1",
       ))[0],
-      { path: logicalImage, status: "unavailable", reason: "outside" },
+      {
+        path: logicalImage,
+        status: "unavailable",
+        reason: "outside",
+        grantFolder: expectedGrantFolder,
+      },
+    );
+    assertEquals(
+      (await files.stat(work, [logicalImage], undefined, "ses_c1"))[0],
+      {
+        path: logicalImage,
+        status: "file",
+        resolved: logicalImage,
+        size: testPng().length,
+        preview: "none",
+        outside: true,
+        grantFolder: expectedGrantFolder,
+      },
     );
     assertEquals(
       await files.preview(work, logicalImage, undefined, "ses_c1"),
@@ -757,7 +818,7 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
 
     // Grant parent folder for ses_c1
     const folder = await files.resolveGrantFolder(work, logicalImage, "ses_c1");
-    assertEquals(folder, join(home, cacheDir));
+    assertEquals(folder, expectedGrantFolder);
     grantedBySession.set("ses_c1", [folder]);
 
     // Allowed for ses_c1 across all 5 surfaces
@@ -799,8 +860,13 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
       undefined,
       "ses_c1",
     );
-    assert(statFact.status === "file");
-    assertEquals(statFact.preview, "image");
+    assertEquals(statFact, {
+      path: logicalImage,
+      status: "file",
+      resolved: logicalImage,
+      size: testPng().length,
+      preview: "image",
+    });
 
     // Dotfile inside granted dot-segment folder is still denied
     assertEquals(
@@ -832,7 +898,12 @@ Deno.test("scoped grants and container privateHome enforce identical roots acros
         undefined,
         "ses_other",
       ))[0],
-      { path: logicalImage, status: "unavailable", reason: "outside" },
+      {
+        path: logicalImage,
+        status: "unavailable",
+        reason: "outside",
+        grantFolder: expectedGrantFolder,
+      },
     );
   } finally {
     await Deno.remove(root, { recursive: true });
@@ -911,6 +982,407 @@ Deno.test("resolveRoots rejects symlink-to-root TOCTOU escalation for a granted 
     assertEquals(
       (await files.stat(work, [escapedPath], undefined, "ses_toctou"))[0],
       { path: escapedPath, status: "absent" },
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("matchAllowedRoots requires containment at lexical, hostLexical, and canonical levels", () => {
+  assertEquals(
+    matchAllowedRoots(
+      {
+        lexical: "/home/u/work/sub/a.txt",
+        hostPath: "/host/work/sub/a.txt",
+        real: "/real/work/sub/a.txt",
+      },
+      {
+        lexical: ["/home/u", "/home/u/work"],
+        hostLexical: ["/host", "/host/work"],
+        canonical: ["/real", "/real/work"],
+      },
+    ),
+    {
+      lexicalRoot: "/home/u/work",
+      hostLexicalRoot: "/host/work",
+      canonicalRoot: "/real/work",
+    },
+  );
+  // Missing lexical root
+  assertEquals(
+    matchAllowedRoots(
+      {
+        lexical: "/outside/a.txt",
+        hostPath: "/host/work/a.txt",
+        real: "/real/work/a.txt",
+      },
+      {
+        lexical: ["/home/u/work"],
+        hostLexical: ["/host/work"],
+        canonical: ["/real/work"],
+      },
+    ),
+    undefined,
+  );
+  // Missing hostLexical root
+  assertEquals(
+    matchAllowedRoots(
+      {
+        lexical: "/home/u/work/a.txt",
+        hostPath: "/home/u/work/a.txt",
+        real: "/private/home/a.txt",
+      },
+      {
+        lexical: ["/home/u"],
+        hostLexical: ["/private/home"],
+        canonical: ["/private/home"],
+      },
+    ),
+    undefined,
+  );
+  // Missing canonical root
+  assertEquals(
+    matchAllowedRoots(
+      {
+        lexical: "/home/u/work/a.txt",
+        hostPath: "/host/work/a.txt",
+        real: "/elsewhere/a.txt",
+      },
+      {
+        lexical: ["/home/u/work"],
+        hostLexical: ["/host/work"],
+        canonical: ["/real/work"],
+      },
+    ),
+    undefined,
+  );
+});
+
+Deno.test("unapproved imageFacts paths never call Deno.realPath while stat and resolveGrantFolder enforce canonical grant checks", () =>
+  tree(async ({ root, home, work, files }) => {
+    const downloads = join(home, "Downloads");
+    const other = join(home, "Other");
+    await Deno.mkdir(downloads, { recursive: true });
+    await Deno.mkdir(other, { recursive: true });
+    await Deno.mkdir(join(home, ".ssh"), { recursive: true });
+    await Deno.writeTextFile(join(other, "target.md"), "secret");
+    await Deno.writeFile(join(other, "target.png"), testPng());
+    await Deno.symlink(join(other, "target.md"), join(downloads, "cross.md"));
+    await Deno.symlink(join(other, "target.png"), join(downloads, "cross.png"));
+    await Deno.symlink(join(other, "target.png"), join(work, "outbound.png"));
+    await Deno.symlink("/", join(root, "root-alias"));
+
+    const realPath = Deno.realPath;
+    const touched: string[] = [];
+    Deno.realPath = (path) => {
+      touched.push(String(path));
+      return realPath(path);
+    };
+    try {
+      const unapproved = [
+        "~/Downloads/missing.png",
+        "/root.png",
+        "~/.ssh/key.png",
+        "~/Downloads/.hidden.png",
+        "~/Downloads/cross.png",
+      ];
+      assertEquals(await files.imageFacts(work, unapproved, imageLimits), [
+        {
+          path: "~/Downloads/missing.png",
+          status: "unavailable",
+          reason: "outside",
+          grantFolder: downloads,
+        },
+        { path: "/root.png", status: "unavailable", reason: "outside" },
+        { path: "~/.ssh/key.png", status: "unavailable", reason: "outside" },
+        {
+          path: "~/Downloads/.hidden.png",
+          status: "unavailable",
+          reason: "outside",
+        },
+        {
+          path: "~/Downloads/cross.png",
+          status: "unavailable",
+          reason: "outside",
+          grantFolder: downloads,
+        },
+      ]);
+      assertEquals(touched, []);
+    } finally {
+      Deno.realPath = realPath;
+    }
+
+    // Exit-2 outbound symlink inside allowed root omits grantFolder on both imageFacts and stat
+    assertEquals(
+      (await files.imageFacts(work, ["outbound.png"], imageLimits))[0],
+      { path: "outbound.png", status: "unavailable", reason: "outside" },
+    );
+    assertEquals((await files.stat(work, ["outbound.png"]))[0], {
+      path: "outbound.png",
+      status: "file",
+      resolved: join(work, "outbound.png"),
+      size: testPng().length,
+      preview: "none",
+      outside: true,
+    });
+
+    // Cross-folder outside symlink: stat knows target resolves outside Downloads so omits grantFolder
+    assertEquals((await files.stat(work, ["~/Downloads/cross.md"]))[0], {
+      path: "~/Downloads/cross.md",
+      status: "file",
+      resolved: join(downloads, "cross.md"),
+      size: 6,
+      preview: "none",
+      outside: true,
+    });
+
+    // Symlink-to-root parent: resolveGrantFolder rejects, stat returns absent (no grantFolder)
+    const rootAliasFile = join(root, "root-alias/pic.png");
+    await assertRejects(
+      () => files.resolveGrantFolder(work, rootAliasFile),
+      OperationFailure,
+    );
+    assertEquals((await files.stat(work, [rootAliasFile]))[0], {
+      path: rootAliasFile,
+      status: "absent",
+    });
+  }));
+
+Deno.test("container bind-mount symlink into privateHome has 3-level parity across stat, preview, fileBytes, and imageFacts", async () => {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "home");
+  const work = join(home, "Projects/app");
+  const privateHome = join(root, "container-data/p-1/home");
+  const sharedDir = join(home, "shared");
+  try {
+    await Deno.mkdir(work, { recursive: true });
+    await Deno.mkdir(privateHome, { recursive: true });
+    await Deno.mkdir(sharedDir, { recursive: true });
+    await Deno.writeTextFile(join(privateHome, "target.txt"), "hello");
+    await Deno.writeFile(join(privateHome, "target.png"), testPng());
+    await Deno.symlink(
+      join(privateHome, "target.txt"),
+      join(work, "link.txt"),
+    );
+    await Deno.symlink(
+      join(privateHome, "target.png"),
+      join(work, "link.png"),
+    );
+    const pinnedTxt = join(sharedDir, "pinned.txt");
+    const pinnedPng = join(sharedDir, "pinned.png");
+    await Deno.writeTextFile(pinnedTxt, "pinned");
+    await Deno.writeFile(pinnedPng, testPng());
+
+    const granted: string[] = [];
+    const roots = new ImageRoots({
+      home,
+      templates: [home],
+      identity: {
+        topology: () => undefined,
+        topologies: () => [],
+        availability: () => undefined,
+      },
+      grants: {
+        rootsFor: () => granted,
+      },
+    });
+    const files = new LocalFiles({
+      home,
+      deny: [],
+      roots,
+      containerHome: (id) =>
+        id === "ses_bind"
+          ? { privateHome, mounts: [work, pinnedTxt, pinnedPng] }
+          : undefined,
+    });
+
+    const linkTxt = join(work, "link.txt");
+    const linkPng = join(work, "link.png");
+
+    // Before granting work: lexical is under home and real is under privateHome,
+    // but hostPath stays in mounted work while hostLexical roots only contain privateHome.
+    assertEquals(
+      (await files.stat(work, [linkTxt], undefined, "ses_bind"))[0],
+      {
+        path: linkTxt,
+        status: "file",
+        resolved: linkTxt,
+        size: 5,
+        preview: "none",
+        outside: true,
+        grantFolder: work,
+      },
+    );
+    assertEquals(await files.preview(work, linkTxt, undefined, "ses_bind"), {
+      kind: "unavailable",
+      reason: "outside",
+    });
+    assertEquals(
+      await files.fileBytes(
+        work,
+        linkTxt,
+        imageLimits,
+        undefined,
+        false,
+        "ses_bind",
+      ),
+      { reason: "outside" },
+    );
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [linkPng],
+        imageLimits,
+        undefined,
+        "ses_bind",
+      ))[0],
+      {
+        path: linkPng,
+        status: "unavailable",
+        reason: "outside",
+        grantFolder: work,
+      },
+    );
+
+    // File-level bind-mount split: dirname(lexical) maps to privateHome/shared while
+    // hostPath stays on host (home/shared/pinned.*), so granting dirname cannot contain hostPath.
+    assertEquals(
+      (await files.stat(work, [pinnedTxt], undefined, "ses_bind"))[0],
+      {
+        path: pinnedTxt,
+        status: "file",
+        resolved: pinnedTxt,
+        size: 6,
+        preview: "none",
+        outside: true,
+      },
+    );
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [pinnedPng],
+        imageLimits,
+        undefined,
+        "ses_bind",
+      ))[0],
+      {
+        path: pinnedPng,
+        status: "unavailable",
+        reason: "outside",
+      },
+    );
+
+    // Grant work: all 4 paths agree it is allowed and outside/grantFolder clear
+    granted.push(work);
+    assertEquals(
+      (await files.stat(work, [linkTxt], undefined, "ses_bind"))[0],
+      {
+        path: linkTxt,
+        status: "file",
+        resolved: linkTxt,
+        size: 5,
+        preview: "text",
+      },
+    );
+    assertEquals(
+      (await files.preview(work, linkTxt, undefined, "ses_bind")).kind,
+      "text",
+    );
+    assert(
+      "bytes" in
+        await files.fileBytes(
+          work,
+          linkTxt,
+          imageLimits,
+          undefined,
+          false,
+          "ses_bind",
+        ),
+    );
+    assertEquals(
+      (await files.imageFacts(
+        work,
+        [linkPng],
+        imageLimits,
+        undefined,
+        "ses_bind",
+      ))[0].status,
+      "image",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("disabled images.roots and non-absolute directory omit grantFolder on both stat and imageFacts", async () => {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "home");
+  const work = join(home, "work");
+  const downloads = join(home, "Downloads");
+  try {
+    await Deno.mkdir(work, { recursive: true });
+    await Deno.mkdir(downloads, { recursive: true });
+    const img = join(downloads, "pic.png");
+    await Deno.writeFile(img, testPng());
+
+    const disabledFiles = new LocalFiles({
+      home,
+      deny: [],
+      roots: new ImageRoots({
+        home,
+        templates: [],
+        identity: {
+          topology: () => undefined,
+          topologies: () => [],
+          availability: () => undefined,
+        },
+      }),
+    });
+    assertEquals((await disabledFiles.stat(work, [img]))[0], {
+      path: img,
+      status: "file",
+      resolved: img,
+      size: testPng().length,
+      preview: "none",
+      outside: true,
+    });
+    assertEquals(
+      (await disabledFiles.imageFacts(work, [img], imageLimits))[0],
+      {
+        path: img,
+        status: "unavailable",
+        reason: "outside",
+      },
+    );
+
+    const enabledFiles = new LocalFiles({
+      home,
+      deny: [],
+      roots: new ImageRoots({
+        home,
+        templates: ["{checkouts}"],
+        identity: {
+          topology: () => undefined,
+          topologies: () => [],
+          availability: () => undefined,
+        },
+      }),
+    });
+    assertEquals((await enabledFiles.stat("relative-dir", [img]))[0], {
+      path: img,
+      status: "file",
+      resolved: img,
+      size: testPng().length,
+      preview: "none",
+      outside: true,
+    });
+    assertEquals(
+      (await enabledFiles.imageFacts("relative-dir", [img], imageLimits))[0],
+      {
+        path: img,
+        status: "unavailable",
+        reason: "outside",
+      },
     );
   } finally {
     await Deno.remove(root, { recursive: true });

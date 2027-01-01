@@ -3,6 +3,7 @@ import { assertEquals } from "@std/assert";
 import {
   folderCommand,
   hrefPath,
+  pathLinkTooltip,
   pathSegments,
   sessionMentionID,
   textRuns,
@@ -215,4 +216,70 @@ Deno.test("path actions quote folders and use consistent byte units", () => {
     "6.1 KB",
     "1.4 MB",
   ]);
+});
+
+Deno.test("pathLinkTooltip distinguishes grantable outside, ungrantable outside, non-previewable, directory, text, and image facts", () => {
+  assertEquals(
+    pathLinkTooltip({
+      path: "~/Downloads/notes.md",
+      status: "file",
+      resolved: "/home/u/Downloads/notes.md",
+      size: 12,
+      preview: "none",
+      outside: true,
+      grantFolder: "/home/u/Downloads",
+    }),
+    "File - outside allowed folders; show actions to allow its folder for /home/u/Downloads/notes.md - File, 12 B.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "outbound.png",
+      status: "file",
+      resolved: "/work/outbound.png",
+      size: 12,
+      preview: "none",
+      outside: true,
+    }),
+    "File - outside allowed folders; show actions for /work/outbound.png - File, 12 B.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "report.pdf",
+      status: "file",
+      resolved: "/work/report.pdf",
+      size: 1024,
+      preview: "none",
+    }),
+    "File - show actions for /work/report.pdf - File, 1 KB.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "docs",
+      status: "directory",
+      resolved: "/work/docs",
+      size: 0,
+      preview: "none",
+    }),
+    "File - show actions for /work/docs - Folder.",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "notes.md",
+      status: "file",
+      resolved: "/work/notes.md",
+      size: 5,
+      preview: "text",
+    }),
+    "File - open its preview at the referenced line when available. /work/notes.md - Text, 5 B",
+  );
+  assertEquals(
+    pathLinkTooltip({
+      path: "shot.png",
+      status: "file",
+      resolved: "/work/shot.png",
+      size: 40,
+      preview: "image",
+    }),
+    "File - open its preview at the referenced line when available. /work/shot.png - PNG image, 40 B",
+  );
 });

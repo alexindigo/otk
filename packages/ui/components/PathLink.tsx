@@ -16,8 +16,8 @@ import {
   type EntityStateStore,
   type FileFacts,
   type InlineMention,
+  pathLinkTooltip,
   type PathMention,
-  pathTooltip,
   type ServerResources,
   type SessionMention,
 } from "@otk/client";
@@ -116,6 +116,7 @@ function FilePath(
     return {
       sessionID: identity.sessionID,
       sidecarId: identity.sidecarId ?? "local",
+      directory: identity.directory,
       mention: props.mention,
       fact,
     };
@@ -149,11 +150,7 @@ function FilePath(
             inline={data().fact.preview === "none"
               ? { popup: "menu" }
               : { popup: "dialog" }}
-            tooltip={data().fact.preview === "none"
-              ? `File - show actions for ${pathTooltip(data().fact)}.`
-              : `File - open its preview at the referenced line when available. ${
-                pathTooltip(data().fact)
-              }`}
+            tooltip={pathLinkTooltip(data().fact)}
             action={action}
             onFeedback={() => {}}
             ref={(node) => {
