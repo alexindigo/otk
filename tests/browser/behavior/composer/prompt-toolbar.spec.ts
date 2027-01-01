@@ -207,6 +207,7 @@ test.describe("approved full toolbar", () => {
         "Agent",
         "Model",
         "Variant",
+        "Babysit session",
         "Attach files",
         "Open terminal",
         hasStop ? "Stop" : "Send",
@@ -272,11 +273,11 @@ test.describe("approved full toolbar", () => {
         );
         expect(Math.abs(send.right - row.right)).toBeLessThanOrEqual(0.5);
         expect(
-          controls[4].rect.left - controls[3].rect.right,
+          controls[5].rect.left - controls[4].rect.right,
           "flexible middle gap",
         )
           .toBeGreaterThan(2 * gap);
-        expect(controls[5].rect.left - controls[4].rect.right, "adjacent tools")
+        expect(controls[6].rect.left - controls[5].rect.right, "adjacent tools")
           .toBeCloseTo(gap, 1);
         return send;
       };

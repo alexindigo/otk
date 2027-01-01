@@ -122,7 +122,7 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assert(!control.includes('=== "baby"'));
   assert(!control.includes("<pluginIcons.baby"));
   assert(!styles.includes("is-selected"));
-  assert(!styles.includes(".otk-plugin-control {"));
+  assertMatch(styles, /\.otk-plugin-control \{\s*position: relative;\s*\}/);
   assert(styles.includes("position: absolute"));
   assert(!styles.includes("pointer-events"));
   const ownerIndex = footer.indexOf("<OwnerIndicator");
@@ -137,7 +137,7 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assert(!footer.includes("<MoreIcon"));
 });
 
-Deno.test("composer owns one shared square slot for every footer icon", async () => {
+Deno.test("composer owns shared intrinsic-width slots for footer icons and effort", async () => {
   assertEquals(composerIconSlotClass(), "otk-composer-icon-slot");
   assertEquals(composerIconSlotClass("internal"), "otk-composer-icon-slot");
   assertEquals(
@@ -165,12 +165,56 @@ Deno.test("composer owns one shared square slot for every footer icon", async ()
   );
   assertMatch(
     styles,
-    /\.otk-composer-icon-slot \{[^}]*inline-size: var\(--control-size\);[^}]*block-size: var\(--control-size\);[^}]*display: inline-grid;[^}]*place-items: center;/,
+    /\.otk-composer-icon-slot \{[^}]*min-inline-size: var\(--control-size\);[^}]*block-size: var\(--control-size\);[^}]*display: inline-grid;[^}]*place-items: center;/,
+  );
+  assert(!/(?:^|\s)inline-size:/.test(styles));
+  assert(!styles.includes(".otk-composer-icon-slot > .otk-icon-button"));
+  assertMatch(
+    footer,
+    /<PickerSlot kind="effort">\s*<EffortControl \{\.\.\.effort\(\)\} \/>\s*<\/PickerSlot>/,
+  );
+  const pickers = await Deno.readTextFile(
+    new URL("../components/prompt/footer/pickers.tsx", import.meta.url),
+  );
+  assert(pickers.includes('kind: "mode" | "agent" | "effort"'));
+  assert(pickers.includes("`otk-composer-${props.kind}-slot`"));
+  const pickerStyles = await Deno.readTextFile(
+    new URL("../components/prompt/footer/pickers.css", import.meta.url),
+  );
+  assertMatch(
+    pickerStyles,
+    /\.otk-composer-effort-slot \{\s*display: grid;\s*flex: 0 1 auto;\s*min-inline-size: 0;\s*max-inline-size: max-content;\s*\}/,
   );
   assert(
     styles.includes(
       ":has(.otk-composer-plugin-slot ~ .otk-composer-plugin-slot)",
     ),
+  );
+});
+
+Deno.test("owner indicator sizes normal controls without changing the compact variant", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../components/OwnerIndicator.tsx", import.meta.url),
+  );
+  const styles = await Deno.readTextFile(
+    new URL("../components/OwnerIndicator.css", import.meta.url),
+  );
+  assertMatch(
+    source,
+    /triggerClass=\{props\.small\s*\? "otk-owner-indicator is-small"\s*:\s*"otk-owner-indicator"\}/,
+  );
+  const compact = styles.match(/\.otk-owner-indicator \{([^}]*)\}/)![1];
+  assert(compact.includes("padding: var(--space-1);"));
+  assert(!compact.includes("--control-size"));
+  assert(!compact.includes("justify-content:"));
+  assertMatch(
+    styles,
+    /\.otk-owner-indicator:not\(\.is-small\) \{\s*justify-content: center;\s*min-inline-size: var\(--control-size\);\s*block-size: var\(--control-size\);\s*padding: 0 var\(--space-1\);\s*\}/,
+  );
+  assert(!styles.includes(".otk-owner-artwork > svg"));
+  assertMatch(
+    styles,
+    /\.otk-owner-artwork\[data-small\] > svg \{\s*inline-size: auto;\s*block-size: var\(--text-prose\);\s*\}/,
   );
 });
 

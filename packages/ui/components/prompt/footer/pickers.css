@@ -52,3 +52,9 @@
   min-inline-size: var(--composer-model-min, var(--control-size));
   max-inline-size: max-content;
 }
+.otk-composer-effort-slot {
+  display: grid;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  max-inline-size: max-content;
+}

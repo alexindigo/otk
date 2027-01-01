@@ -9,14 +9,11 @@
   font-size: var(--text-meta);
 }
 .otk-composer-icon-slot {
-  inline-size: var(--control-size);
+  min-inline-size: var(--control-size);
   block-size: var(--control-size);
   display: inline-grid;
   place-items: center;
   flex: none;
-  position: relative;
-}
-.otk-composer-icon-slot > .otk-icon-button {
   position: relative;
 }
 .otk-prompt-context:has(.otk-composer-plugin-slot ~ .otk-composer-plugin-slot) {

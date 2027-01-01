@@ -33,7 +33,9 @@ export default function OwnerIndicator(props: {
     <Popover
       label="Container details"
       triggerLabel={factHelp(presentation().help)["aria-label"]}
-      triggerClass="otk-owner-indicator"
+      triggerClass={props.small
+        ? "otk-owner-indicator is-small"
+        : "otk-owner-indicator"}
       triggerAttributes={factHelp(presentation().help)}
       size="content"
       onOpen={props.details?.open}
