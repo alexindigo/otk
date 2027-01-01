@@ -70,6 +70,7 @@ import {
 } from "../../../core/features/history.ts";
 import {
   deliverBodies,
+  lookupPromptOrigins,
   messageBodyDigest,
   withEventOrigins,
   withMessageOrigin,
@@ -1241,6 +1242,53 @@ test("live upserts receive durable origin without changing context or existing a
   assertEquals(calls, []);
   assertStrictEquals(withMessageOrigin(event, () => new Map()), event);
 });
+
+test("lookupPromptOrigins skips empty batches and preserves a successful origin map", () => {
+  const origins = new Map([["prompt", origin]]);
+  assertStrictEquals(lookupPromptOrigins(["prompt"], () => origins), origins);
+  assertEquals(
+    lookupPromptOrigins([], () => {
+      throw new Error("empty origins must not read storage");
+    }).size,
+    0,
+  );
+});
+
+for (
+  const error of [new Error("SQLITE_BUSY"), new SyntaxError("Invalid JSON")]
+) {
+  test(`origin lookup ${error.name} cannot drop live, replay, page or catchup prompts`, () => {
+    const message: Message = {
+      id: "fault-prompt",
+      sessionID,
+      role: "user",
+      time: { created: 1 },
+      parts: [{
+        id: "text",
+        kind: "text",
+        blocks: [{ b: "paragraph", inline: [{ i: "text", text: "Keep me" }] }],
+        synthetic: false,
+      }],
+    };
+    const event: ContentOp = { op: "message.upsert", message };
+    const events: ClockedContent[] = [{
+      clock: { epoch: "fault", seq: 1 },
+      event,
+    }];
+    function throwingLookup(): never {
+      throw error;
+    }
+    assertStrictEquals(withMessageOrigin(event, throwingLookup), event);
+    assertStrictEquals(withEventOrigins(events, throwingLookup), events);
+    const page = { items: [message], catchup: events };
+    assertEquals(withPromptOrigins(page, throwingLookup), page);
+    assertEquals(
+      deliverBodies(page, undefined, { originsByMessageIDs: throwingLookup }),
+      page,
+    );
+    assertEquals(message.origin, undefined);
+  });
+}
 
 test("resume event origins use one batch without mutating input or replacing unchanged events", () => {
   const message: Message = {

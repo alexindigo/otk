@@ -31,6 +31,19 @@ export interface DeliverBodiesOptions {
   onCollapsed?: (messageID: string, part: Part) => void;
 }
 
+/** Attribution is optional enrichment and must never prevent prompt delivery. */
+export function lookupPromptOrigins(
+  ids: readonly string[],
+  lookup: NonNullable<DeliverBodiesOptions["originsByMessageIDs"]>,
+): ReadonlyMap<string, PromptOrigin> {
+  if (!ids.length) return new Map();
+  try {
+    return lookup(ids);
+  } catch {
+    return new Map();
+  }
+}
+
 /** Only the host can supply missing attribution; native context stays context. */
 function withPromptOrigin(
   message: Message,
@@ -52,7 +65,7 @@ export function withMessageOrigin(
   ) return event;
   const message = withPromptOrigin(
     event.message,
-    lookup([event.message.id]).get(event.message.id),
+    lookupPromptOrigins([event.message.id], lookup).get(event.message.id),
   );
   return message === event.message ? event : { ...event, message };
 }
@@ -69,7 +82,7 @@ export function withEventOrigins(
       : []
   );
   if (!ids.length) return events;
-  const origins = lookup([...new Set(ids)]);
+  const origins = lookupPromptOrigins([...new Set(ids)], lookup);
   let changed = false;
   const attributed = events.map((item) => {
     if (item.event.op !== "message.upsert") return item;
@@ -97,8 +110,9 @@ export function withPromptOrigins<
       event.op === "message.upsert" ? [event.message] : []
     ) ?? [],
   ];
-  const origins = lookup(
+  const origins = lookupPromptOrigins(
     messages.filter((message) => message.role === "user").map(({ id }) => id),
+    lookup,
   );
   function attribute(message: Message): Message {
     return withPromptOrigin(message, origins.get(message.id));
