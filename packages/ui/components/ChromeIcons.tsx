@@ -9,12 +9,16 @@ export function ContainerIcon() {
     </Icon>
   );
 }
+// Tabler Icons, outline/baby-carriage.svg (MIT): https://tabler.io/icons/icon/baby-carriage
 export function BabyIcon() {
   return (
     <Icon>
-      <path d="M9 3a3 3 0 0 0 3 3 2 2 0 0 0 2-2" />
-      <path d="M5 8a8 8 0 0 1 14 0 2 2 0 0 1 0 4 7 7 0 0 1-14 0 2 2 0 0 1 0-4Z" />
-      <path d="M9 11h.01M15 11h.01M9 15a4 4 0 0 0 6 0" />
+      <path d="M6 19a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+      <path d="M16 19a2 2 0 1 0 4 0a2 2 0 1 0 -4 0" />
+      <path d="M2 5h2.5l1.632 4.897a6 6 0 0 0 5.693 4.103h2.675a5.5 5.5 0 0 0 0 -11h-.5v6" />
+      <path d="M6 9h14" />
+      <path d="M9 17l1 -3" />
+      <path d="M16 14l1 3" />
     </Icon>
   );
 }

@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Message, Part, RunStatus } from "@otk/protocol";
+import {
+  isRealPrompt,
+  type Message,
+  type Part,
+  type RunStatus,
+} from "@otk/protocol";
 import type { TranscriptReply } from "@otk/client";
 import { isRunAttemptRecord, isRunFailureRecord } from "@otk/client";
 import type { PartPresentation } from "../registries/renderers.ts";
@@ -23,7 +28,7 @@ export function messageLayoutRole(
 ): "user" | "assistant" | "context" {
   return message.role === "assistant"
     ? "assistant"
-    : message.role === "user" && message.origin === undefined
+    : isRealPrompt(message)
     ? "user"
     : "context";
 }

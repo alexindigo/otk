@@ -336,6 +336,51 @@ test("real Worker cannot read env, network, outside files, write, run, sys, ffi 
   await assertRejects(() => host.start({} as never), Error, "closed");
 });
 
+test("Worker warnings reach the redacted host diagnostic sink and bounded history", async () => {
+  const state = await tempDir("plugin-warnings-");
+  const builtins = join(state, "builtins");
+  await writePlugin(builtins);
+  const catalog = new PluginCatalog(state, builtins);
+  const worker = new FakeWorker(), observer = statusObserver();
+  const diagnostics: string[] = [];
+  const options = {
+    catalog,
+    ...observer,
+    workerFactory: () => worker,
+    rpc() {
+      throw new Error("Warnings must be handled at the host boundary");
+    },
+    diagnostic: (message: string) => diagnostics.push(message),
+  };
+  const host = new PluginHost(options);
+  try {
+    await host.start((await catalog.discover())[0]);
+    await observer.next("ready");
+    for (let id = 1; id <= 33; id++) {
+      worker.send({
+        type: "rpc",
+        id,
+        operation: "diagnostics.warn",
+        args: [`warning ${id} token=secret /private/file\nnext`],
+      });
+    }
+    assertEquals(diagnostics.length, 33);
+    assertEquals(
+      diagnostics[0],
+      "[builtin:example] warning 1 [redacted] [path] next",
+    );
+    assertEquals(host.diagnostics.length, 32);
+    assertEquals(host.diagnostics[0], "warning 2 [redacted] [path] next");
+    assertEquals(
+      host.diagnostics.at(-1),
+      "warning 33 [redacted] [path] next",
+    );
+    assert(!diagnostics.some((message) => /secret|private/.test(message)));
+  } finally {
+    await host.close();
+  }
+});
+
 test("heartbeat and callback silence revoke authority, restart with backoff, fence generations and reconcile", async () => {
   const state = await tempDir("plugin-lifecycle-"),
     builtins = join(state, "builtins");

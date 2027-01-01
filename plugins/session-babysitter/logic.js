@@ -10,6 +10,7 @@
  *   handledTerminal: number,
  *   ping?: Ping,
  *   pendingPing?: Ping,
+ *   pendingQuietTerminal?: number,
  *   quietTerminal?: number
  * }} BabysitRecord
  * @typedef {import("../../core/plugins/rpc.ts").ControlChangedEvent} ControlChangedEvent
@@ -20,7 +21,8 @@
  * @typedef {{ next: BabysitRecord | null, changed: boolean, lastPingAt?: number }} Update
  */
 
-export const PING_TEXT = "Why did you stop?";
+export const PING_TEXT =
+  "Are you sure it's time to stop? Should we be working on something instead of completely stopping?";
 export const COOLDOWN_MS = 30 * 60 * 1000;
 
 /**
@@ -70,6 +72,7 @@ export function onPromptResolved(record, event) {
   const next = {
     ...record,
     pendingPing: undefined,
+    pendingQuietTerminal: undefined,
     handledTerminal: Math.max(record.handledTerminal, event.terminal),
   };
   if (event.state === "delivered" || event.state === "unknown") {
@@ -78,7 +81,10 @@ export function onPromptResolved(record, event) {
       next: {
         ...next,
         ping: { terminal: event.terminal, at },
-        quietTerminal: undefined,
+        quietTerminal: record.pendingQuietTerminal !== undefined &&
+            record.pendingQuietTerminal > event.terminal
+          ? record.pendingQuietTerminal
+          : undefined,
       },
       lastPingAt: at,
       changed: true,
@@ -93,10 +99,21 @@ export function onPromptResolved(record, event) {
  * @returns {Update}
  */
 export function onRunEnded(record, event) {
+  if (event.outcome !== "succeeded" && event.outcome !== "interrupted") {
+    return { next: record, changed: false };
+  }
+  if (
+    record?.pendingPing && record.pendingQuietTerminal === undefined &&
+    event.terminal > record.pendingPing.terminal
+  ) {
+    return {
+      next: { ...record, pendingQuietTerminal: event.terminal },
+      changed: true,
+    };
+  }
   if (
     !record?.ping || record.quietTerminal !== undefined ||
-    event.terminal <= record.ping.terminal ||
-    event.outcome !== "succeeded" && event.outcome !== "interrupted"
+    event.terminal <= record.ping.terminal
   ) return { next: record, changed: false };
   return {
     next: { ...record, quietTerminal: event.terminal },

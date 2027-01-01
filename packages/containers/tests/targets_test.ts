@@ -2,10 +2,11 @@
 import { assertEquals, assertRejects } from "@std/assert";
 import { join } from "@std/path";
 import { validateContainerPath } from "../config.ts";
-import { launchTargetsProgram } from "../targets.ts";
+import { launchAdbProgram, launchTargetsProgram } from "../targets.ts";
 
 Deno.test("compute target container paths protect ~/.local/share/otk-targets and expose /usr/local/bin/otk-target", async () => {
   assertEquals(launchTargetsProgram, "/usr/local/bin/otk-target");
+  assertEquals(launchAdbProgram, "/usr/local/bin/adb");
   const root = await Deno.makeTempDir({ prefix: "otk-container-targets-" });
   const home = join(root, "home");
   const targetsDir = join(home, ".local/share/otk-targets");

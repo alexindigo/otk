@@ -736,13 +736,16 @@ export interface TargetsFeatureHooks {
     changedSecurityFields: readonly string[],
   ): Promise<void> | void;
   scopeActive?(scope: TargetScope): boolean;
+  listenScopeChanges?(changed: () => void): () => void;
 }
 
 /** Server-owned compute targets registry, live scope grants, ephemeral pools, and RPC surface. */
 export class TargetsFeature implements FrameSource {
   readonly #providers = new Map<string, TargetProvider>();
   readonly #listeners = new Set<(frame: ServerFrame) => void>();
+  readonly #authorizationListeners = new Set<() => void>();
   readonly #hooks = new Set<TargetsFeatureHooks>();
+  readonly #stopHooks = new Map<TargetsFeatureHooks, () => void>();
   readonly #creating = new Set<string>();
   readonly #destroying = new Map<string, Promise<DestroyForkResult>>();
   #knownGrants: Set<string>;
@@ -758,7 +761,7 @@ export class TargetsFeature implements FrameSource {
     hooks?: TargetsFeatureHooks,
   ) {
     if (hooks) {
-      this.#hooks.add(hooks);
+      this.addHooks(hooks);
     }
     for (const provider of providers) {
       this.#providers.set(provider.kind, provider);
@@ -773,7 +776,10 @@ export class TargetsFeature implements FrameSource {
       revision: 1,
       ...initialBody,
     };
-    this.#stopStore = store.listen(() => this.#queue());
+    this.#stopStore = store.listen(() => {
+      this.#authorizationChanged();
+      this.#queue();
+    });
   }
 
   #effectiveCapabilities(row: StoredComputeTarget): TargetCapabilitiesView {
@@ -904,10 +910,30 @@ export class TargetsFeature implements FrameSource {
   }
 
   addHooks(hooks: TargetsFeatureHooks): () => void {
+    if (this.#closed) return () => {};
+    const existing = this.#stopHooks.get(hooks);
+    if (existing) return existing;
     this.#hooks.add(hooks);
-    return () => {
+    const stopScope = hooks.listenScopeChanges?.(() =>
+      this.#authorizationChanged()
+    );
+    const stop = () => {
+      if (!this.#stopHooks.delete(hooks)) return;
       this.#hooks.delete(hooks);
+      try {
+        stopScope?.();
+      } finally {
+        this.#authorizationChanged();
+      }
     };
+    this.#stopHooks.set(hooks, stop);
+    this.#authorizationChanged();
+    return stop;
+  }
+
+  #authorizationChanged(): void {
+    if (this.#closed) return;
+    for (const changed of this.#authorizationListeners) changed();
   }
 
   #queue(): void {
@@ -967,6 +993,13 @@ export class TargetsFeature implements FrameSource {
   listen(listener: (frame: ServerFrame) => void): () => void {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  }
+
+  /** Authorization can change without a different wire snapshot (scope liveness). */
+  listenAuthorization(changed: () => void): () => void {
+    if (this.#closed) return () => {};
+    this.#authorizationListeners.add(changed);
+    return () => this.#authorizationListeners.delete(changed);
   }
 
   /** Live check: scope must be active (if a scope checker is wired) and granted. */
@@ -1428,10 +1461,21 @@ export class TargetsFeature implements FrameSource {
   }
 
   close(): void {
+    if (this.#closed) return;
     this.#closed = true;
     this.#listeners.clear();
-    this.#hooks.clear();
-    this.#stopStore();
+    this.#authorizationListeners.clear();
+    const errors: unknown[] = [];
+    for (const stop of [...this.#stopHooks.values(), this.#stopStore]) {
+      try {
+        stop();
+      } catch (error) {
+        errors.push(error);
+      }
+    }
+    if (errors.length) {
+      throw new AggregateError(errors, "Target subscriptions failed to close");
+    }
   }
 
   #save(

@@ -24,6 +24,7 @@ import {
   type OccurrenceFence,
   type PendingPluginEffect,
   settledOccurrence,
+  supersededLiveRunEnded,
 } from "../../../core/plugins/supervision-events.ts";
 
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
@@ -258,6 +259,29 @@ test("supervision predicates require exact live outcome and settlement, not lamp
   assert(!settledOccurrence(state(10, { permissionSlotHeld: true })));
 });
 
+test("supersededLiveRunEnded requires live outcome and work with a proven successor start", () => {
+  const successor = state(10, { work: true }, { runStartedAt: 10 });
+  assert(supersededLiveRunEnded(successor));
+  assert(supersededLiveRunEnded({ ...successor, runStartedAt: 11 }));
+  assert(supersededLiveRunEnded({
+    ...successor,
+    terminalOrigin: "historical",
+    terminalObservedLive: true,
+  }));
+  for (
+    const value of [
+      state(0, { work: true }, { runStartedAt: 10 }),
+      state(10, { work: true }),
+      state(10, { work: true }, { runStartedAt: 9 }),
+      state(10, { work: false }, { runStartedAt: 10 }),
+      { ...successor, terminalOrigin: "historical" as const },
+      { ...successor, outcome: undefined },
+      { ...successor, evidence: undefined },
+      { ...successor, kind: "project" as const },
+    ]
+  ) assertEquals(supersededLiveRunEnded(value), false);
+});
+
 test("bridge seeds retained controls synchronously without a Worker, excluding known children", async () => {
   const f = await fixture();
   try {
@@ -405,6 +429,80 @@ test("unseen failed helper lamps and standalone PTYs do not disqualify an otherw
     assertEquals(f.events("session.settled").length, 1);
     const event = f.events("session.settled")[0];
     assert(f.bridge.validateOccurrence(token(event), fence(event)));
+  } finally {
+    await f.close();
+  }
+});
+
+test("work evidence before runEnded does not retire the new terminal", async () => {
+  const f = await fixture();
+  try {
+    f.start();
+    f.emit(state(10, { work: true, settlement: undefined }));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded"), []);
+    assertEquals(f.events("session.settled"), []);
+    f.emit(state(10, { settlement: undefined }));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded").length, 1);
+    assertEquals(f.events("session.settled"), []);
+    f.emit(state(10));
+    await f.bridge.idle();
+    const event = f.events("session.settled")[0];
+    assert(event);
+    assert(f.bridge.validateOccurrence(token(event), fence(event)));
+  } finally {
+    await f.close();
+  }
+});
+
+for (const runStartedAt of [10, 11]) {
+  test(`superseded live terminal with successor at ${runStartedAt} emits once and never settles`, async () => {
+    const f = await fixture();
+    try {
+      f.start();
+      f.emit(
+        state(10, { work: true, settlement: undefined }, { runStartedAt }),
+      );
+      await f.bridge.idle();
+      assertEquals(
+        f.events("session.runEnded").map((event) => event.payload.terminal),
+        [10],
+      );
+      f.emit(state(10));
+      await f.bridge.idle();
+      assertEquals(f.events("session.runEnded").length, 1);
+      assertEquals(f.events("session.settled"), []);
+      f.emit(state(20));
+      await f.bridge.idle();
+      assertEquals(
+        f.events("session.settled").map((event) => event.payload.terminal),
+        [20],
+      );
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+test("work resuming after runEnded permanently retires that terminal", async () => {
+  const f = await fixture();
+  try {
+    f.start();
+    f.emit(state(10, { settlement: undefined }));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded").length, 1);
+    f.emit(state(10, { work: true, settlement: undefined }));
+    f.emit(state(10));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded").length, 1);
+    assertEquals(f.events("session.settled"), []);
+    f.emit(state(20));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("session.settled").map((event) => event.payload.terminal),
+      [20],
+    );
   } finally {
     await f.close();
   }
@@ -957,6 +1055,41 @@ test("control baseline excludes an already idle stop, including after Off/On", a
     assertEquals(
       f.events("session.settled").map((event) => event.payload.terminal),
       [20, 30],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("Off to On lane reuse advances past occurrences below the new baseline", async () => {
+  const f = await fixture();
+  try {
+    f.control("s", { pluginId: "other" });
+    f.bridge.refreshControls();
+    f.start();
+    f.emit(state(10));
+    await f.bridge.idle();
+    f.bridge.controlChanged(
+      f.control("s", { enabled: false, baselineTerminal: 10 }),
+    );
+    await f.bridge.idle();
+    f.emit(state(20));
+    await f.bridge.idle();
+    f.bridge.controlChanged(f.control("s", { baselineTerminal: 20 }));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("session.runEnded").map((event) => event.payload.terminal),
+      [10],
+    );
+    f.emit(state(30));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("session.runEnded").map((event) => event.payload.terminal),
+      [10, 30],
+    );
+    assertEquals(
+      f.events("session.settled").map((event) => event.payload.terminal),
+      [10, 30],
     );
   } finally {
     await f.close();

@@ -13,6 +13,7 @@ import {
   type PromptResolution,
   type RunOccurrence,
   settledOccurrence,
+  supersededLiveRunEnded,
 } from "./supervision-events.ts";
 
 const HISTORY_LIMIT = 16;
@@ -181,6 +182,8 @@ export class SupervisionBridge {
         tokens: new Map(),
       };
       this.#lanes.set(key, lane);
+    } else {
+      lane.through = Math.max(lane.through, control.baselineTerminal);
     }
     return lane;
   }
@@ -247,12 +250,15 @@ export class SupervisionBridge {
     this.#schedule(lane);
   }
   /** Call synchronously at user admission/Stop, before any async native action. */
-  invalidate(sessionID: string, _reason: OccurrenceInvalidation): void {
+  invalidate(sessionID: string, reason: OccurrenceInvalidation): void {
     const watch = this.#watches.get(sessionID);
     if (watch) {
       watch.epoch++;
-      if (watch.value?.terminal) {
-        remember(watch.retiredTerminals, watch.value.terminal);
+      const terminal = watch.value?.terminal;
+      if (
+        terminal && (reason !== "work" || watch.emittedRunEnded.has(terminal))
+      ) {
+        remember(watch.retiredTerminals, terminal);
       }
     }
     for (const lane of this.#lanes.values()) {
@@ -305,7 +311,10 @@ export class SupervisionBridge {
         this.invalidate(value.id, "archive");
         continue;
       }
-      if (liveRunEnded(value) && value.terminal > watch.through) {
+      if (
+        (liveRunEnded(value) || supersededLiveRunEnded(value)) &&
+        value.terminal > watch.through
+      ) {
         watch.through = value.terminal;
         remember(watch.emittedRunEnded, value.terminal);
         watch.recentOccurrences.push({

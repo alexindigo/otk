@@ -223,6 +223,35 @@ Deno.test("work revisions do not remount the prose segment", () => {
   }
 });
 
+Deno.test("plugin attribution preserves real user prompt bubbles", () => {
+  const message: UserMessage = {
+    id: "plugin-prompt",
+    sessionID: "session",
+    role: "user",
+    origin: {
+      kind: "plugin",
+      source: "builtin",
+      pluginId: "session-babysitter",
+      label: "Session Babysitter",
+    },
+    time: { created: 1 },
+    parts: [{ kind: "meta", id: "text" }],
+  };
+  const present = () => ({ text: "Prompt", copyable: true });
+  assertEquals(messageLayoutRole(message), "user");
+  assertEquals(messageFrames(message, present).prompt, true);
+  assertEquals(messageFrames(message, present).userBubble, true);
+  const layout = createMessageLayout().update(
+    message.id,
+    messageLayoutRole(message),
+    [{ messageID: message.id, parts: message.parts }],
+    "prefs",
+    present,
+  );
+  assertEquals(layout.prompt, true);
+  assertEquals(layout.userBubble, true);
+});
+
 Deno.test("provider context never shares user bubbles or actionable prompt identity", () => {
   const message: UserMessage = {
     id: "context",
@@ -248,6 +277,7 @@ Deno.test("provider context never shares user bubbles or actionable prompt ident
     ] as const
   ) {
     const contextual: UserMessage = { ...message, origin };
+    assertEquals(messageLayoutRole(contextual), "context");
     const frames = messageFrames(contextual, present);
     const layout = createMessageLayout().update(
       contextual.id,

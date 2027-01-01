@@ -517,6 +517,8 @@ export async function startApplication(
       new ComputeTargetsStore(store),
       options.targetProviders ?? [],
       {
+        listenScopeChanges: (changed) =>
+          inbox.programs?.store.listen(() => changed()) ?? (() => {}),
         scopeActive(scope) {
           if (scope.kind !== "program") return true;
           return inbox.programs?.store.hasActive(principal(), scope.id) ?? true;
@@ -945,6 +947,7 @@ export async function startApplication(
       savedBranches,
       helperStartLabels,
       collapsedParts,
+      originsByMessageIDs: (ids) => promptOrigins.originsByMessageIDs(ids),
       hasPendingPrompt: (id) => promptLedger.hasPending(id),
       bindRequestEffects: (coordinator, principal) =>
         promptLedger.start(coordinator, principal),

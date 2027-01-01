@@ -8,6 +8,7 @@ import {
 } from "@std/assert";
 import { join } from "@std/path";
 import { parseJson } from "@otk/json";
+import { HarnessError } from "@otk/harness";
 import {
   type ContentSession,
   entityKey,
@@ -184,11 +185,21 @@ async function fixture(user = false, autoStart = true) {
   rpc.bindSessions(instances, ownership);
   index.upsertMetadata(metadata());
   const ledger = new PromptLedger(rpc, index, () => {});
+  let automationSnapshot:
+    | Parameters<
+      PromptLedger["bindAutomation"]
+    >[0]["snapshot"]
+    | undefined;
+  const bindAutomation = ledger.bindAutomation.bind(ledger);
+  ledger.bindAutomation = function captureAutomation(hooks) {
+    automationSnapshot = hooks.snapshot;
+    return bindAutomation(hooks);
+  };
   const entities = new Map<string, EntityState>([[
     entityKey("session", sessionID),
     entity(),
   ]]);
-  let listener: SessionEntityListener | undefined;
+  const listeners = new Set<SessionEntityListener>();
   const workers: FakeWorker[] = [];
   const diagnostics: string[] = [];
   const feature = new PluginFeature({
@@ -200,9 +211,9 @@ async function fixture(user = false, autoStart = true) {
     inbox: {
       states: { get: (key) => entities.get(key) },
       observeEntities(receive) {
-        listener = receive;
+        listeners.add(receive);
         return () => {
-          listener = undefined;
+          listeners.delete(receive);
         };
       },
     },
@@ -241,7 +252,7 @@ async function fixture(user = false, autoStart = true) {
     const value = entity(terminal);
     index.upsertMetadata(metadata({ activity: { terminal } }));
     entities.set(entityKey("session", sessionID), value);
-    listener?.([value], []);
+    for (const listener of listeners) listener([value], []);
     await feature.bridge.idle();
     const message = workers.flatMap((worker) => worker.messages).filter((
       message,
@@ -273,6 +284,9 @@ async function fixture(user = false, autoStart = true) {
     index,
     rpc,
     feature,
+    diagnostics,
+    ledger,
+    snapshot: (id = sessionID) => automationSnapshot?.(id),
     workers,
     entities,
     authority: () => {
@@ -284,7 +298,9 @@ async function fixture(user = false, autoStart = true) {
     },
     getSession: () => session,
     remove(permanent = true) {
-      listener?.([], [{ id: sessionID, permanent }]);
+      for (const listener of listeners) {
+        listener([], [{ id: sessionID, permanent }]);
+      }
     },
     toggle,
     settle,
@@ -400,6 +416,31 @@ test("control set atomically captures baseline and increments revision; stale CA
   await assertRejects(() => f.toggle(true));
   assertEquals(f.feature.controls(sessionID).controls[0].visible, false);
 });
+test("control set returns params for an unavailable session target", async () => {
+  await using f = await fixture();
+  f.rpc.context.sessionTarget = function missingTarget() {
+    throw new Error("Target disappeared");
+  };
+  const error = await assertRejects(() => f.toggle(true), HarnessError);
+  assertEquals(error.code, "params");
+  assertEquals(f.feature.policy.controls(sessionID), []);
+});
+
+test("control baseline uses the greatest entity or metadata terminal", async () => {
+  await using f = await fixture();
+  for (const [live, stored] of [[5, 20], [30, 10], [undefined, 40]]) {
+    f.index.upsertMetadata(metadata({ activity: { terminal: stored } }));
+    if (live === undefined) f.entities.delete(entityKey("session", sessionID));
+    else f.entities.set(entityKey("session", sessionID), entity(live));
+    await f.toggle(true);
+    assertEquals(
+      f.feature.policy.controls(sessionID)[0].baselineTerminal,
+      Math.max(live ?? 0, stored ?? 0),
+    );
+    await f.toggle(false);
+  }
+});
+
 test("control and policy receipts share the exact transaction with metadata, and target ordering", async () => {
   await using f = await fixture();
   const prepared = f.rpc.prepare("plugins.control.set", input(true));
@@ -532,6 +573,173 @@ test("partial native selections fill only missing fields and keep variants with 
     );
   }
 });
+test("selection fallback skips synthetic users and scans real prompts newest first", async () => {
+  await using f = await fixture();
+  f.session({ ...f.getSession(), selection: {} });
+  f.native.core.listMessages = () =>
+    Promise.resolve({
+      ...fixturePage(sessionID, [
+        {
+          id: "real-model",
+          sessionID,
+          role: "user",
+          parts: [],
+          time: { created: 1 },
+          agent: "older-agent",
+          model: { provider: "real", model: "real" },
+          variant: "real-variant",
+        },
+        {
+          id: "real-agent",
+          sessionID,
+          role: "user",
+          parts: [],
+          time: { created: 2 },
+          agent: "newest-agent",
+        },
+        ...(["synthetic", "compaction", "shell", "system"] as const).map((
+          origin,
+        ) => ({
+          id: origin,
+          sessionID,
+          role: "user" as const,
+          origin,
+          parts: [],
+          time: { created: 3 },
+          agent: "wrong-agent",
+          model: { provider: "wrong", model: "wrong" },
+          variant: "wrong-variant",
+        })),
+      ]),
+      prompt: undefined,
+    });
+  await f.toggle(true);
+  const occurrenceToken = await f.settle();
+  const result = await f.feature.actions.commit({
+    sessionID,
+    occurrenceToken,
+    statePatch: {},
+    expectedRevision: 0,
+    prompt: { text: "Continue" },
+  }, f.authority());
+  assert(result.ok && result.messageID);
+  const payload = parseJson<Record<string, unknown>>(
+    f.store.readPayload(f.store.get(sessionID, result.messageID)!),
+  );
+  assertEquals(payload.agent, "newest-agent");
+  assertEquals(payload.model, { provider: "real", model: "real" });
+  assertEquals(payload.variant, "real-variant");
+});
+
+test("feature diagnostics receive redacted host Worker and direct action warnings", async () => {
+  await using f = await fixture();
+  f.workers[0].send({
+    type: "rpc",
+    id: 100,
+    operation: "diagnostics.warn",
+    args: ["host token=secret /private/file\nnext"],
+  });
+  assertEquals(f.diagnostics, [
+    "[builtin:example] host [redacted] [path] next",
+  ]);
+  await f.feature.actions.call(
+    "diagnostics.warn",
+    ["action password=secret /private/file\nnext"],
+    f.authority(),
+  );
+  assertEquals(f.diagnostics, [
+    "[builtin:example] host [redacted] [path] next",
+    "[builtin:example] action [redacted] [path] next",
+  ]);
+});
+
+for (const state of ["withdrawn", "failed"] as const) {
+  test(`existing ${state} prompt effects refuse a new state patch`, async () => {
+    await using f = await fixture();
+    await f.toggle(true);
+    const occurrenceToken = await f.settle();
+    const decision = {
+      sessionID,
+      occurrenceToken,
+      statePatch: { handled: 11 },
+      expectedRevision: 0,
+      prompt: { text: "Continue" },
+    };
+    const first = await f.feature.actions.commit(decision, f.authority());
+    assert(first.ok && first.messageID);
+    f.db.write((tx) =>
+      f.feature.policy.settleEffect(first.messageID!, state, 124, tx)
+    );
+    const refused = await f.feature.actions.commit({
+      ...decision,
+      expectedRevision: 1,
+      statePatch: { mustNotPersist: true },
+    }, f.authority());
+    assertEquals(refused.ok ? undefined : refused.code, "rejected");
+    assertEquals(f.feature.actions.record(f.authority(), sessionID), {
+      value: { handled: 11 },
+      revision: 1,
+    });
+    assertEquals(f.store.live(sessionID).length, 1);
+  });
+}
+
+for (const state of ["admitted", "delivered", "unknown"] as const) {
+  test(`existing ${state} effects apply matching CAS once and replay without duplicate prompts`, async () => {
+    await using f = await fixture();
+    await f.toggle(true);
+    const occurrenceToken = await f.settle();
+    const decision = {
+      sessionID,
+      occurrenceToken,
+      statePatch: { handled: 11 },
+      expectedRevision: 0,
+      prompt: { text: "Continue" },
+    };
+    const first = await f.feature.actions.commit(decision, f.authority());
+    assert(first.ok && first.messageID);
+    if (state !== "admitted") {
+      f.db.write((tx) =>
+        f.feature.policy.settleEffect(first.messageID!, state, 124, tx)
+      );
+    }
+    const update = {
+      ...decision,
+      expectedRevision: 1,
+      statePatch: { handled: 11, reconciled: true },
+    };
+    const expected = {
+      ok: true as const,
+      revision: 2,
+      messageID: first.messageID,
+    };
+    assertEquals(
+      await f.feature.actions.commit(update, f.authority()),
+      expected,
+    );
+    assertEquals(f.feature.actions.record(f.authority(), sessionID), {
+      value: update.statePatch,
+      revision: 2,
+    });
+    assertEquals(
+      await f.feature.actions.commit(
+        { ...update, statePatch: { mustNotOverwrite: true } },
+        f.authority(),
+      ),
+      expected,
+    );
+    assertEquals(f.feature.actions.record(f.authority(), sessionID), {
+      value: update.statePatch,
+      revision: 2,
+    });
+    assertEquals(f.store.live(sessionID).length, 1);
+    assertEquals(
+      f.feature.policy.latestEffect("builtin", "example", sessionID)?.messageID,
+      first.messageID,
+    );
+  });
+}
+
 test("failed admission rolls back state CAS and effect; control Off fences tokens", async () => {
   await using f = await fixture();
   await f.toggle(true);
@@ -672,6 +880,166 @@ for (
   });
 }
 
+test("partial session selection deltas preserve other fields and reset variants with models", async () => {
+  await using f = await fixture();
+  const cached = structuredClone(f.getSession());
+  f.feature.actions.options.session(sessionID, cached);
+  f.feature.content(sessionID, {
+    op: "session.selection",
+    selection: { agent: "new-agent" },
+  });
+  assertEquals(cached.selection, {
+    agent: "new-agent",
+    model: { provider: "p", model: "m" },
+    variant: "high",
+  });
+  f.feature.content(sessionID, {
+    op: "session.selection",
+    selection: { model: { provider: "new", model: "new" } },
+  });
+  assertEquals(cached.selection, {
+    agent: "new-agent",
+    model: { provider: "new", model: "new" },
+    variant: undefined,
+  });
+  f.feature.content(sessionID, {
+    op: "session.selection",
+    selection: { variant: "low" },
+  });
+  assertEquals(cached.selection?.variant, "low");
+  assertEquals(cached.selection?.agent, "new-agent");
+});
+
+test("an uncached session revert revokes its settled occurrence", async () => {
+  await using f = await fixture();
+  await f.toggle(true);
+  const token = await f.settle();
+  assertEquals(f.snapshot(), undefined);
+  assert(f.feature.bridge.occurrence(token, f.authority()));
+  f.feature.content(sessionID, {
+    op: "session.revert",
+    boundaryID: "msg_prior",
+    messageIDs: [],
+    files: [],
+  });
+  assertEquals(f.feature.bridge.occurrence(token, f.authority()), undefined);
+});
+
+for (const source of ["inbox", "index"] as const) {
+  test(`permanent ${source} deletion clears only that session's cache and tooltip metadata`, async () => {
+    await using f = await fixture();
+    const sibling = "tstv1-keep";
+    f.index.upsertMetadata(metadata({ id: sibling }));
+    f.entities.set(entityKey("session", sibling), { ...entity(), id: sibling });
+    f.feature.actions.options.session(sessionID, f.getSession());
+    f.feature.actions.options.session(sibling, {
+      ...f.getSession(),
+      id: sibling,
+    });
+    for (const id of [sessionID, sibling]) {
+      f.feature.actions.options.tooltip(f.authority(), "watch", id, {
+        lastPingAt: 123,
+      });
+    }
+    assert(f.snapshot());
+    assert(f.snapshot(sibling));
+    assertEquals(f.feature.controls(sessionID).controls[0].lastPingAt, 123);
+    f.remove(false);
+    assert(f.snapshot());
+    assertEquals(f.feature.controls(sessionID).controls[0].lastPingAt, 123);
+    if (source === "inbox") f.remove();
+    else {
+      f.index.applyDigest({
+        id: sessionID,
+        revision: 1,
+        summary: { state: "ready", revision: 1 },
+        turns: { upsert: {}, remove: [] },
+        deleted: { at: 2, how: "provider" },
+      });
+      // Expose the projection again without resurrecting deleted durable state.
+      const readMetadata = f.index.getMetadata.bind(f.index);
+      f.index.getMetadata = (id) =>
+        id === sessionID ? metadata() : readMetadata(id);
+    }
+    assertEquals(f.snapshot(), undefined);
+    assertEquals(
+      f.feature.controls(sessionID).controls[0].lastPingAt,
+      undefined,
+    );
+    assert(f.snapshot(sibling));
+    assertEquals(f.feature.controls(sibling).controls[0].lastPingAt, 123);
+  });
+}
+
+test("automation handoff preserves another plugin's token but human prompts and abort revoke it", async () => {
+  await using f = await fixture(false, false);
+  await writePlugin(f.feature.catalog.builtinRoot, "other");
+  const authorities = new Map<string, PluginAuthority>();
+  const reconcile = f.feature.host.options.reconcile!;
+  f.feature.host.options.reconcile = (authority) => {
+    authorities.set(authority.pluginId, authority);
+    return reconcile(authority);
+  };
+  await f.feature.start();
+  await f.toggle(true);
+  await f.rpc.dispatch("plugins.control.set", {
+    ...input(true),
+    pluginId: "other",
+  });
+  const tokens = new Map<string, string>();
+  const dispatch = f.feature.bridge.options.dispatch;
+  f.feature.bridge.options.dispatch = (authority, hook, payload, id) => {
+    if (hook === "session.settled") {
+      tokens.set(
+        authority.pluginId,
+        (payload as { occurrenceToken: string }).occurrenceToken,
+      );
+    }
+    return dispatch(authority, hook, payload, id);
+  };
+  await f.settle();
+  const primary = authorities.get("example")!,
+    other = authorities.get("other")!;
+  const otherToken = tokens.get("other")!;
+  assert(f.feature.bridge.occurrence(otherToken, other));
+  const result = await f.feature.actions.commit({
+    sessionID,
+    occurrenceToken: tokens.get("example")!,
+    statePatch: {},
+    expectedRevision: 0,
+    prompt: { text: "Continue" },
+  }, primary);
+  assert(result.ok && result.messageID);
+  assertEquals(f.ledger.isAutomationPrompt(sessionID, result.messageID), true);
+  assertEquals(
+    f.ledger.isAutomationPrompt("tstv1-other", result.messageID),
+    false,
+  );
+  assertEquals(f.ledger.isAutomationPrompt(sessionID, "msg_human"), false);
+  f.rpc.notifySessionActivity(
+    "session.outbox.enqueue",
+    sessionID,
+    result.messageID,
+  );
+  assert(f.feature.bridge.occurrence(otherToken, other));
+  f.rpc.notifySessionActivity("session.prompt", sessionID, "msg_human");
+  assertEquals(f.feature.bridge.occurrence(otherToken, other), undefined);
+  await f.settle(12);
+  assert(f.feature.bridge.occurrence(tokens.get("other")!, other));
+  f.rpc.notifySessionActivity("session.abort", sessionID, result.messageID);
+  assertEquals(
+    f.feature.bridge.occurrence(tokens.get("other")!, other),
+    undefined,
+  );
+  await f.settle(13);
+  assert(f.feature.bridge.occurrence(tokens.get("other")!, other));
+  f.rpc.notifySessionActivity("session.outbox.enqueue", sessionID, "msg_human");
+  assertEquals(
+    f.feature.bridge.occurrence(tokens.get("other")!, other),
+    undefined,
+  );
+});
+
 test("in-flight reconciliation cannot recreate session data after permanent removal", async () => {
   await using f = await fixture();
   const entered = Promise.withResolvers<void>();
@@ -770,8 +1138,8 @@ test("user override remains inert until digest-approved, pauses builtin, and dis
   assertEquals(
     f.feature.snapshotCatalog().plugins.map((
       row,
-    ) => [row.source, row.enabled, row.paused]),
-    [["builtin", true, false], ["user", false, false]],
+    ) => [row.source, row.enabled, row.paused, row.status]),
+    [["builtin", true, false, "ready"], ["user", false, false, "stopped"]],
   );
   const policy = await f.rpc.dispatch("plugins.setEnabled", {
     source: "user",
@@ -784,6 +1152,8 @@ test("user override remains inert until digest-approved, pauses builtin, and dis
     /^[a-f0-9]{64}$/,
   );
   assertEquals(f.feature.snapshotCatalog().plugins[0].paused, true);
+  assertEquals(f.feature.snapshotCatalog().plugins[0].status, "stopped");
+  assertEquals(f.feature.snapshotCatalog().plugins[1].status, "ready");
   assert(f.workers[0].terminated);
   assertEquals(f.feature.host.statuses().map((row) => row.source), ["user"]);
   await f.rpc.dispatch("plugins.setEnabled", {
@@ -793,6 +1163,8 @@ test("user override remains inert until digest-approved, pauses builtin, and dis
   });
   assertEquals(f.feature.host.statuses().map((row) => row.source), ["builtin"]);
   assertEquals(f.feature.snapshotCatalog().plugins[0].paused, false);
+  assertEquals(f.feature.snapshotCatalog().plugins[0].status, "ready");
+  assertEquals(f.feature.snapshotCatalog().plugins[1].status, "stopped");
 });
 test("reapproval replaces an enabled user's Worker with the newly approved immutable bytes", async () => {
   await using f = await fixture(true);
@@ -881,6 +1253,7 @@ test("disabled builtin stays disabled after its user override is turned Off", as
   });
   assertEquals(f.feature.host.statuses(), []);
   assertEquals(f.feature.snapshotCatalog().plugins[0].enabled, false);
+  assertEquals(f.feature.snapshotCatalog().plugins[0].status, "stopped");
 });
 test("degraded plugin controls retain saved On state and status without awaiting Worker recovery", async () => {
   await using f = await fixture();
