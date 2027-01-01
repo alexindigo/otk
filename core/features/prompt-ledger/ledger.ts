@@ -566,12 +566,17 @@ export class PromptLedger implements FrameSource {
         else if (
           method === "session.prompt" || method === "session.outbox.enqueue"
         ) {
-          const row = resourceID && this.#store.get(sessionID, resourceID);
-          if (!row || !row.automation) this.withdrawAutomation(sessionID);
+          if (!(resourceID && this.isAutomationPrompt(sessionID, resourceID))) {
+            this.withdrawAutomation(sessionID);
+          }
         }
       }),
     );
     this.register();
+  }
+
+  isAutomationPrompt(sessionID: string, messageID: string): boolean {
+    return !!this.#store.get(sessionID, messageID)?.automation;
   }
 
   /** The plugin feature supplies authoritative synchronous evidence, never a

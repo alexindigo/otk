@@ -20,7 +20,8 @@
  * @typedef {{ next: BabysitRecord | null, changed: boolean, lastPingAt?: number }} Update
  */
 
-export const PING_TEXT = "Why did you stop?";
+export const PING_TEXT =
+  "Are you sure it's time to stop? Should we be working on something instead of completely stopping?";
 export const COOLDOWN_MS = 30 * 60 * 1000;
 
 /**

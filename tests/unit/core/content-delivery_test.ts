@@ -1818,6 +1818,7 @@ test("Connections collapses bulky completed tool calls on unselected armed pushe
     [],
     undefined,
     undefined,
+    undefined,
     collapsedParts,
   );
 
@@ -2550,6 +2551,7 @@ test("Connections CodeRabbit fixes: disconnect->handover->arm->settle retires le
     fixtureMessagePolicy,
     shortSilence,
     [],
+    undefined,
     undefined,
     undefined,
     collapsedParts,

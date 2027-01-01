@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertMatch, assertThrows } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertStrictEquals,
+  assertThrows,
+} from "@std/assert";
 import { parseJson } from "@otk/json";
 import {
   ascendingID,
+  type ClockedContent,
+  type ContentOp,
   type HistoryEntry,
   type IndexMetadata,
   isRealPrompt,
@@ -63,6 +71,8 @@ import {
 import {
   deliverBodies,
   messageBodyDigest,
+  withEventOrigins,
+  withMessageOrigin,
   withPromptOrigins,
 } from "../../../core/features/message-bodies.ts";
 import { historyEntry as historyFact } from "../../../core/reports/capability-data.ts";
@@ -141,7 +151,8 @@ function pluginPrompt(): PluginPrompt {
   return {
     sessionID,
     messageID: ascendingID("msg"),
-    text: "Why did you stop?",
+    text:
+      "Are you sure it's time to stop? Should we be working on something instead of completely stopping?",
     selection: {
       agent: "plan",
       model: { provider: "p", model: "m" },
@@ -1182,6 +1193,116 @@ test("failed and unknown automation release payload immediately, settle effects,
   }
 });
 
+test("live upserts receive durable origin without changing context or existing attribution", () => {
+  const message: Message = {
+    id: "live-prompt",
+    sessionID,
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const calls: (readonly string[])[] = [];
+  const lookup = (ids: readonly string[]) => {
+    calls.push(ids);
+    return new Map([[message.id, origin]]);
+  };
+  const event: ContentOp = { op: "message.upsert", message, restart: true };
+  const attributed = withMessageOrigin(event, lookup);
+  assertEquals(attributed, {
+    ...event,
+    message: { ...message, origin },
+  });
+  assertEquals(calls, [[message.id]]);
+  assertEquals(message.origin, undefined);
+  calls.length = 0;
+  const untouched: ContentOp[] = [
+    { op: "message.remove", messageID: message.id },
+    { op: "message.upsert", message: { ...message, role: "context" } },
+    {
+      op: "message.upsert",
+      message: { ...message, origin: { ...origin, label: "Existing" } },
+    },
+    ...([
+      "synthetic",
+      "system",
+      "skill",
+      "shell",
+      "compaction",
+      "external",
+    ] as const)
+      .map((kind): ContentOp => ({
+        op: "message.upsert",
+        message: { ...message, origin: kind },
+      })),
+  ];
+  for (const item of untouched) {
+    assertStrictEquals(withMessageOrigin(item, lookup), item);
+  }
+  assertEquals(calls, []);
+  assertStrictEquals(withMessageOrigin(event, () => new Map()), event);
+});
+
+test("resume event origins use one batch without mutating input or replacing unchanged events", () => {
+  const message: Message = {
+    id: "resumed-prompt",
+    sessionID,
+    role: "user",
+    time: { created: 1 },
+    parts: [],
+  };
+  const ops: ContentOp[] = [
+    { op: "message.upsert", message },
+    { op: "message.upsert", message: { ...message, id: "second" } },
+    { op: "message.upsert", message },
+    { op: "message.upsert", message: { ...message, id: "human" } },
+    { op: "message.remove", messageID: message.id },
+    { op: "message.upsert", message: { ...message, role: "context" } },
+    { op: "message.upsert", message: { ...message, origin } },
+    ...([
+      "synthetic",
+      "system",
+      "skill",
+      "shell",
+      "compaction",
+      "external",
+    ] as const).map((kind): ContentOp => ({
+      op: "message.upsert",
+      message: { ...message, origin: kind },
+    })),
+  ];
+  const events: readonly ClockedContent[] = Object.freeze(
+    ops.map((event, seq) => ({ clock: { epoch: "resume", seq }, event })),
+  );
+  const before = JSON.stringify(events);
+  const calls: (readonly string[])[] = [];
+  const attributed = withEventOrigins(events, (ids) => {
+    calls.push(ids);
+    return new Map([[message.id, origin], ["second", origin]]);
+  });
+  assertEquals(calls, [[message.id, "second", "human"]]);
+  assertEquals(JSON.stringify(events), before);
+  for (const [index, item] of attributed.entries()) {
+    assertStrictEquals(item.clock, events[index].clock);
+    if (index < 3) {
+      const event = events[index].event;
+      assert(event.op === "message.upsert");
+      assert(event.message.role === "user");
+      assertEquals(item.event, {
+        ...event,
+        message: { ...event.message, origin },
+      });
+    } else assertStrictEquals(item, events[index]);
+  }
+  assertStrictEquals(withEventOrigins(events, () => new Map()), events);
+  const unchanged = events.slice(4);
+  assertStrictEquals(
+    withEventOrigins(unchanged, () => {
+      throw new Error("Unchanged replay must not query durable origins");
+    }),
+    unchanged,
+  );
+});
+
 test("origin survives payload release and reload, joins transcript and catchup before known-body digests", async () => {
   await using app = await composed();
   const input = seed(app.store);
@@ -1206,6 +1327,10 @@ test("origin survives payload release and reload, joins transcript and catchup b
   };
   const lookup = (ids: readonly string[]) => store.originsByMessageIDs(ids);
   assertEquals(lookup([input.messageID, "human"]).get(input.messageID), origin);
+  assertEquals(
+    withMessageOrigin({ op: "message.upsert", message }, lookup),
+    { op: "message.upsert", message: { ...message, origin } },
+  );
   const attributed = withPromptOrigins(value, lookup);
   assertEquals(
     attributed.items[0].role === "user" && attributed.items[0].origin,

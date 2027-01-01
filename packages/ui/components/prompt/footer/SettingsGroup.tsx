@@ -9,6 +9,7 @@ import PermissionsToggle from "../../../features/prompt/approvals.tsx";
 import OwnerIndicator from "../../OwnerIndicator.tsx";
 import AgentPicker from "./AgentPicker.tsx";
 import EffortControl from "./EffortControl.tsx";
+import { composerIconSlotClass } from "./icon-slot.ts";
 import ModeControl from "./ModeControl.tsx";
 import PickerSlot from "./pickers.tsx";
 import "./SettingsGroup.css" with { type: "text" };
@@ -29,7 +30,11 @@ export default function SettingsGroup(props: {
       aria-label="Next message settings"
     >
       <Show when={props.permissions}>
-        {(permissions) => <PermissionsToggle {...permissions()} />}
+        {(permissions) => (
+          <span class={composerIconSlotClass()}>
+            <PermissionsToggle {...permissions()} />
+          </span>
+        )}
       </Show>
       <PickerSlot kind="mode">
         <ModeControl {...props.mode} />
@@ -42,7 +47,9 @@ export default function SettingsGroup(props: {
       </Show>
       <Show when={props.owner}>
         {(owner) => (
-          <OwnerIndicator owner={owner()} onOpenDrain={props.onOpenDrain} />
+          <span class={composerIconSlotClass()}>
+            <OwnerIndicator owner={owner()} onOpenDrain={props.onOpenDrain} />
+          </span>
         )}
       </Show>
       <For
@@ -50,7 +57,7 @@ export default function SettingsGroup(props: {
         keyed={(item) => `${item.source}:${item.pluginId}:${item.controlId}`}
       >
         {(control) => (
-          <span class="otk-composer-plugin-slot">
+          <span class={composerIconSlotClass("plugin")}>
             <PluginControlButton control={control()} />
           </span>
         )}

@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   type ClockedContent,
   collapseMessagesTools,
+  type ContentOp,
   type Message,
   type MessageBodyDigest,
   omitKnownBodies,
@@ -30,6 +31,59 @@ export interface DeliverBodiesOptions {
   onCollapsed?: (messageID: string, part: Part) => void;
 }
 
+/** Only the host can supply missing attribution; native context stays context. */
+function withPromptOrigin(
+  message: Message,
+  origin: PromptOrigin | undefined,
+): Message {
+  return message.role === "user" && message.origin === undefined && origin
+    ? { ...message, origin }
+    : message;
+}
+
+/** Apply the same durable attribution to live publication as to page reads. */
+export function withMessageOrigin(
+  event: ContentOp,
+  lookup: NonNullable<DeliverBodiesOptions["originsByMessageIDs"]>,
+): ContentOp {
+  if (
+    event.op !== "message.upsert" || event.message.role !== "user" ||
+    event.message.origin !== undefined
+  ) return event;
+  const message = withPromptOrigin(
+    event.message,
+    lookup([event.message.id]).get(event.message.id),
+  );
+  return message === event.message ? event : { ...event, message };
+}
+
+/** Replay batches carry the same durable attribution as live publication. */
+export function withEventOrigins(
+  events: readonly ClockedContent[],
+  lookup: NonNullable<DeliverBodiesOptions["originsByMessageIDs"]>,
+): readonly ClockedContent[] {
+  const ids = events.flatMap(({ event }) =>
+    event.op === "message.upsert" && event.message.role === "user" &&
+      event.message.origin === undefined
+      ? [event.message.id]
+      : []
+  );
+  if (!ids.length) return events;
+  const origins = lookup([...new Set(ids)]);
+  let changed = false;
+  const attributed = events.map((item) => {
+    if (item.event.op !== "message.upsert") return item;
+    const message = withPromptOrigin(
+      item.event.message,
+      origins.get(item.event.message.id),
+    );
+    if (message === item.event.message) return item;
+    changed = true;
+    return { ...item, event: { ...item.event, message } };
+  });
+  return changed ? attributed : events;
+}
+
 /** Attribute messages and catchup before hashing the exact delivered body. */
 export function withPromptOrigins<
   T extends { items: Message[]; catchup?: ClockedContent[] },
@@ -47,9 +101,7 @@ export function withPromptOrigins<
     messages.filter((message) => message.role === "user").map(({ id }) => id),
   );
   function attribute(message: Message): Message {
-    const origin = message.role === "user" && !message.origin &&
-      origins.get(message.id);
-    return origin ? { ...message, origin } as Message : message;
+    return withPromptOrigin(message, origins.get(message.id));
   }
   return {
     ...value,

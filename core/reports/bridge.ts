@@ -44,6 +44,7 @@ import type {
 import { HarnessError } from "@otk/harness";
 import {
   isAssistantTerminal,
+  isRealPrompt,
   knownHarnessState,
   latestTerminal,
   type OutcomeTime,
@@ -2529,7 +2530,7 @@ export function createReportBridge(
     }
     if (fact.questions) questions.set(message, fact.questions);
     if (
-      message.role === "user" && !message.origin &&
+      isRealPrompt(message) &&
       fact.correlation !== undefined &&
       (fact.deliveryMode === undefined || message.inbox)
     ) {

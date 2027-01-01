@@ -76,7 +76,10 @@ async function builtinSmoke(state: string): Promise<void> {
       controlRevision: 1,
       baselineTerminal: 10,
     }, "smoke");
-    if (text !== "Why did you stop?") throw new Error("Built-in did not ping");
+    if (
+      text !==
+        "Are you sure it's time to stop? Should we be working on something instead of completely stopping?"
+    ) throw new Error("Built-in did not ping");
     await host.dispatch("builtin", entry.id, "prompt.resolved", {
       sessionID: "smoke",
       terminal: 11,

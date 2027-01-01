@@ -410,6 +410,51 @@ test("unseen failed helper lamps and standalone PTYs do not disqualify an otherw
   }
 });
 
+test("work evidence before runEnded does not retire the new terminal", async () => {
+  const f = await fixture();
+  try {
+    f.start();
+    f.emit(state(10, { work: true, settlement: undefined }));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded"), []);
+    assertEquals(f.events("session.settled"), []);
+    f.emit(state(10, { settlement: undefined }));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded").length, 1);
+    assertEquals(f.events("session.settled"), []);
+    f.emit(state(10));
+    await f.bridge.idle();
+    const event = f.events("session.settled")[0];
+    assert(event);
+    assert(f.bridge.validateOccurrence(token(event), fence(event)));
+  } finally {
+    await f.close();
+  }
+});
+
+test("work resuming after runEnded permanently retires that terminal", async () => {
+  const f = await fixture();
+  try {
+    f.start();
+    f.emit(state(10, { settlement: undefined }));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded").length, 1);
+    f.emit(state(10, { work: true, settlement: undefined }));
+    f.emit(state(10));
+    await f.bridge.idle();
+    assertEquals(f.events("session.runEnded").length, 1);
+    assertEquals(f.events("session.settled"), []);
+    f.emit(state(20));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("session.settled").map((event) => event.payload.terminal),
+      [20],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 test("input arriving after runEnded but before confirmation permanently retires that terminal", async () => {
   const f = await fixture();
   try {
@@ -957,6 +1002,41 @@ test("control baseline excludes an already idle stop, including after Off/On", a
     assertEquals(
       f.events("session.settled").map((event) => event.payload.terminal),
       [20, 30],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("Off to On lane reuse advances past occurrences below the new baseline", async () => {
+  const f = await fixture();
+  try {
+    f.control("s", { pluginId: "other" });
+    f.bridge.refreshControls();
+    f.start();
+    f.emit(state(10));
+    await f.bridge.idle();
+    f.bridge.controlChanged(
+      f.control("s", { enabled: false, baselineTerminal: 10 }),
+    );
+    await f.bridge.idle();
+    f.emit(state(20));
+    await f.bridge.idle();
+    f.bridge.controlChanged(f.control("s", { baselineTerminal: 20 }));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("session.runEnded").map((event) => event.payload.terminal),
+      [10],
+    );
+    f.emit(state(30));
+    await f.bridge.idle();
+    assertEquals(
+      f.events("session.runEnded").map((event) => event.payload.terminal),
+      [10, 30],
+    );
+    assertEquals(
+      f.events("session.settled").map((event) => event.payload.terminal),
+      [10, 30],
     );
   } finally {
     await f.close();

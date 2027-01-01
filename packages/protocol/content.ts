@@ -427,6 +427,16 @@ export interface PromptOrigin {
   pluginId: string;
   label: string;
 }
+/** Attribution survives serialization without changing prompt identity. */
+export function samePromptOrigin(
+  a: UserMessage["origin"],
+  b: UserMessage["origin"],
+): boolean {
+  return a === b ||
+    (typeof a === "object" && typeof b === "object" &&
+      a.kind === b.kind && a.source === b.source &&
+      a.pluginId === b.pluginId && a.label === b.label);
+}
 export interface UserMessage {
   id: string;
   sessionID: string;
@@ -510,7 +520,9 @@ export function isAssistantTerminal(message: Message): boolean {
   return message.role === "assistant" &&
     (message.terminal === true || message.time.completed !== undefined);
 }
-export function isRealPrompt(message: Message): message is UserMessage {
+export function isRealPrompt<
+  T extends Pick<Message, "role"> & { origin?: UserMessage["origin"] },
+>(message: T): message is T & { role: "user" } {
   return message.role === "user" && typeof message.origin !== "string";
 }
 export function compareMessages(a: Message, b: Message): number {
