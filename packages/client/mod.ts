@@ -70,6 +70,7 @@ export {
   TERMINALS_UNAVAILABLE,
 } from "./terminal-boxes.ts";
 export {
+  deliverTerminalText,
   eraseCount,
   normalizeRunText,
   runLabel,

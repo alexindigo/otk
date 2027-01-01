@@ -6,14 +6,28 @@ import { expectOtkNotice } from "../../pages/otk-notice.ts";
 import { isolatedTest } from "../../fixtures/isolated.ts";
 import type { TestState } from "../../fixtures/test-state.ts";
 import { type Frame, openSession } from "../../fixtures/wire.ts";
-import { cleanup, observe, tabs, viewport } from "../../pages/terminal.ts";
+import {
+  cleanup,
+  observe,
+  tabs,
+  text,
+  viewport,
+} from "../../pages/terminal.ts";
 import { expandTool, prompt, runNativeTool } from "../../pages/transcript.ts";
 import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 
 isolatedTest.use({ profile: "revert-native" });
 
-const run = (page: Page) =>
-  page.getByRole("button", { name: "Run in terminal", exact: true });
+const send = (page: Page) =>
+  page.getByRole("button", { name: "Send to terminal", exact: true });
+const pending = (page: Page) =>
+  page.getByRole("group", { name: "Pasted command" });
+const confirmRun = (page: Page) =>
+  pending(page).getByRole("button", { name: "Run", exact: true });
+const cancelPending = (page: Page) =>
+  pending(page).getByRole("button", { name: "Cancel", exact: true });
+const terminalInput = (page: Page) =>
+  page.getByRole("textbox", { name: "Terminal input", exact: true });
 const command = (part: string) => `printf 'otk-%s\\n' ${part}`;
 const bash = (commands: string[]) =>
   "```bash\n" + commands.join("\n") + "\n```";
@@ -54,15 +68,24 @@ test(
   async ({ state, page }) => {
     const capture = process.env.OTK_CODE_BLOCK_SCREENSHOTS;
     if (capture) await page.setViewportSize({ width: 1280, height: 1800 });
+    const wire = observe(page);
     const id = await start(state, page);
     try {
-      await reply(state, page, bash([command("run-a"), command("run-b")]));
+      const first = command("run-a"), second = command("run-b");
+      await reply(state, page, bash([first, second]));
       await expect(tabs(page)).toHaveCount(0);
-      await run(page).click();
+      await send(page).click();
       await expect(tabs(page)).toHaveCount(1);
-      await expect(
-        page.getByRole("textbox", { name: "Terminal input", exact: true }),
-      ).toBeFocused();
+      await expect(pending(page)).toBeVisible();
+      await expect(confirmRun(page)).toBeFocused();
+      await expect.poll(() => wire.input.join("")).toBe(
+        `\x1b[200~${first}\n${second}\x1b[201~`,
+      );
+      expect(wire.input.join("")).not.toContain("\r");
+      expect(await text(page)).not.toMatch(/otk-run-[ab]/);
+      await confirmRun(page).click();
+      await expect(terminalInput(page)).toBeFocused();
+      await expect(pending(page)).toHaveCount(0);
       await expectRunOutput(page, "otk-run-a", "otk-run-b");
       if (capture) {
         for (const scale of ["100", "125"]) {
@@ -108,12 +131,24 @@ test(
     await page.setViewportSize({ width: 1280, height: 1600 });
     const id = await start(state, page);
     try {
-      await reply(state, page, bash([command("reused")]));
+      const snippet = command("reused");
+      await reply(state, page, bash([snippet]));
       await page.getByRole("button", { name: "Open terminal", exact: true })
         .click();
       await expect(viewport(page)).toHaveAttribute("aria-label", /\$/);
       const before = await state.product("terminal.list", { sessionID: id });
-      await run(page).click();
+      await send(page).click();
+      await expect(pending(page)).toBeVisible();
+      await expect(tabs(page)).toHaveCount(1);
+      await expect.poll(() => text(page)).toContain(snippet);
+      expect(await text(page)).not.toContain("otk-reused");
+      expect(
+        (await state.product("terminal.list", { sessionID: id })).map((t) =>
+          t.id
+        ),
+      ).toEqual(before.map((t) => t.id));
+      await confirmRun(page).click();
+      await expect(pending(page)).toHaveCount(0);
       await expect(viewport(page)).toHaveAttribute("aria-label", /otk-reused/);
       await expect(tabs(page)).toHaveCount(1);
       expect(
@@ -140,13 +175,19 @@ test(
         page,
         "```console\n$ " + first + "\nnoise-output\n$ " + second + "\n```",
       );
-      await run(page).click();
-      await expectRunOutput(page, "otk-c1", "otk-c2");
+      await send(page).click();
+      await expect(pending(page)).toBeVisible();
+      await expect.poll(() => wire.input.join("")).toContain(first);
       const input = wire.input.join("");
       expect(input).toContain(first);
       expect(input).toContain(second);
       expect(input).not.toContain("$ ");
       expect(input).not.toContain("noise-output");
+      expect(input).not.toContain("\r");
+      expect(await text(page)).not.toMatch(/otk-c[12]/);
+      await confirmRun(page).click();
+      await expect(pending(page)).toHaveCount(0);
+      await expectRunOutput(page, "otk-c1", "otk-c2");
     } finally {
       await cleanup(state, id);
     }
@@ -159,12 +200,18 @@ isolatedTest(
   async ({ isolatedState: state, page }) => {
     const id = await start(state, page);
     try {
+      const snippet = command("tool");
       await runNativeTool(state, page, id, "bash", {
-        command: command("tool"),
+        command: snippet,
         description: "Print a sample",
       });
       await expandTool(page, "[data-tool=bash]");
-      await run(page).click();
+      await send(page).click();
+      await expect(pending(page)).toBeVisible();
+      await expect.poll(() => text(page)).toContain(snippet);
+      expect(await text(page)).not.toContain("otk-tool");
+      await confirmRun(page).click();
+      await expect(pending(page)).toHaveCount(0);
       await expect(viewport(page)).toHaveAttribute("aria-label", /otk-tool/);
     } finally {
       await cleanup(state, id);
@@ -182,7 +229,7 @@ isolatedTest(
       page,
       bash([command("shell")]) + "\n\n```python\nprint('python example')\n```",
     );
-    await expect(run(page)).toHaveCount(1);
+    await expect(send(page)).toHaveCount(1);
     const path = state.directory + "/not-shell.sh";
     await state.controller.call("writeProjectFiles", {
       lease: state.lease.lease,
@@ -192,7 +239,7 @@ isolatedTest(
       const block = page.locator(`.otk-code-block[data-code-kind=${kind}]`)
         .first();
       await expect(block).toBeVisible();
-      await expect(block.getByRole("button", { name: "Run in terminal" }))
+      await expect(block.getByRole("button", { name: "Send to terminal" }))
         .toHaveCount(0);
     };
     await runNativeTool(state, page, id, "read", { filePath: path });
@@ -253,7 +300,7 @@ test("terminal.run-code-unavailable-is-quiet-and-disabled", {
   const id = await start(state, page);
   try {
     await reply(state, page, bash([command("unavailable")]));
-    await run(page).click();
+    await send(page).click();
     const terminal = page.getByRole("region", {
       name: "Terminal",
       exact: true,
@@ -271,22 +318,24 @@ test("terminal.run-code-unavailable-is-quiet-and-disabled", {
       .click();
     await expect(terminal).toHaveCount(0);
     await expect(card).toBeVisible();
-    await expect(run(page)).toBeDisabled();
-    await expect(run(page)).toHaveAccessibleDescription(
+    await expect(send(page)).toBeDisabled();
+    await expect(send(page)).toHaveAccessibleDescription(
       /Terminals are unavailable on this OTK server$/,
     );
     await page.locator('[data-code-kind="fence"]').click({ button: "right" });
-    const send = page.getByRole("menuitem", {
+    const sendItem = page.getByRole("menuitem", {
       name: `Send to terminal: ${command("unavailable")}`,
       exact: true,
     });
-    await expect(send).toBeDisabled();
-    await expect(send).toHaveAccessibleDescription(
+    await expect(sendItem).toBeDisabled();
+    await expect(sendItem).toHaveAccessibleDescription(
       "Terminals are unavailable on this OTK server",
     );
-    await expect(send).toContainText(
+    await expect(sendItem).toContainText(
       "Terminals are unavailable on this OTK server",
     );
+    await expect(page.getByRole("button", { name: "Send to terminal failed" }))
+      .toHaveCount(0);
     await expect(page.getByRole("button", { name: "Run in terminal failed" }))
       .toHaveCount(0);
   } finally {
@@ -310,12 +359,70 @@ test(
     );
     try {
       await prompt(page, "Stream a shell example");
-      await expect(run(page)).toBeDisabled();
-      await expect(run(page)).toHaveAccessibleDescription(
+      await expect(send(page)).toBeDisabled();
+      await expect(send(page)).toHaveAccessibleDescription(
         /This block is still being written$/,
       );
     } finally {
       await state.release(gate);
+    }
+  },
+);
+
+test(
+  "terminal.run-code-edit-before-enter-and-escape-cancel",
+  { tag: "@terminal" },
+  async ({ state, page }) => {
+    await page.setViewportSize({ width: 1280, height: 1600 });
+    const wire = observe(page);
+    const id = await start(state, page);
+    try {
+      const base = command("base"), discard = command("discard");
+      await reply(state, page, bash([base]) + "\n\n" + bash([discard]));
+      await send(page).nth(0).click();
+      await expect(pending(page)).toBeVisible();
+      await expect(cancelPending(page)).toBeVisible();
+      await expect(confirmRun(page)).toBeFocused();
+      await expect.poll(() => wire.input.join("")).toBe(
+        `\x1b[200~${base}\x1b[201~`,
+      );
+      expect(wire.input.join("")).not.toContain("\r");
+      expect(await text(page)).not.toContain("otk-base");
+
+      await terminalInput(page).focus();
+      await page.keyboard.type(" && printf 'otk-%s\\n' edited");
+      await expect(pending(page)).toHaveCount(0);
+      await page.keyboard.press("Enter");
+      await expectRunOutput(page, "otk-base", "otk-edited");
+
+      await send(page).nth(1).click();
+      await expect(pending(page)).toBeVisible();
+      await expect(confirmRun(page)).toBeFocused();
+      await expect.poll(() => text(page)).toContain(discard);
+      await page.keyboard.press("Escape");
+      await expect(pending(page)).toHaveCount(0);
+      await expect.poll(() => text(page)).not.toContain(discard);
+      expect(await text(page)).not.toContain("otk-discard");
+      await expect(terminalInput(page)).toBeFocused();
+    } finally {
+      await cleanup(state, id);
+    }
+  },
+);
+
+test(
+  "terminal.run-code-alt-click-runs-immediately",
+  { tag: "@terminal" },
+  async ({ state, page }) => {
+    const id = await start(state, page);
+    try {
+      await reply(state, page, bash([command("alt-now")]));
+      await send(page).click({ modifiers: ["Alt"] });
+      await expect(viewport(page)).toHaveAttribute("aria-label", /otk-alt-now/);
+      await expect(pending(page)).toHaveCount(0);
+      await expect(terminalInput(page)).toBeFocused();
+    } finally {
+      await cleanup(state, id);
     }
   },
 );

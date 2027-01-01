@@ -8,6 +8,7 @@ import {
   makeKeymap,
   menuKeyAllowed,
   optionHeld,
+  optionInvocationContext,
 } from "../keyboard/keys.ts";
 import { createKeyboard } from "../keyboard/dispatcher.ts";
 import { commandHints } from "../keyboard/command-hints.ts";
@@ -450,4 +451,31 @@ Deno.test("menu Option activates only opted-in actions and not AltGraph text", (
   };
   assertEquals(optionHeld(altGraph), false);
   assertEquals(menuKeyAllowed(altGraph, true), false);
+});
+Deno.test("optionInvocationContext attaches optionHeld only for opted-in actions", () => {
+  const base = { sessionID: "s1" };
+  assertEquals(
+    optionInvocationContext(base, false, { altKey: true }),
+    undefined,
+  );
+  assertEquals(
+    optionInvocationContext(base, undefined, { altKey: true }),
+    undefined,
+  );
+  assertEquals(optionInvocationContext(base, true), undefined);
+  assertEquals(
+    optionInvocationContext(base, true, { altKey: false }),
+    { ...base, optionHeld: false },
+  );
+  assertEquals(
+    optionInvocationContext(base, true, { altKey: true }),
+    { ...base, optionHeld: true },
+  );
+  assertEquals(
+    optionInvocationContext(base, true, {
+      altKey: true,
+      getModifierState: (key: string) => key === "AltGraph",
+    }),
+    { ...base, optionHeld: false },
+  );
 });

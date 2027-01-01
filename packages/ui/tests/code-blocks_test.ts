@@ -52,7 +52,21 @@ Deno.test("every snippet Copy has one paired terminal menu item", () => {
     kind: CODE_CONTROLS,
     data: { code: sources[2], sessionID: "session" },
   });
-  assertEquals(buttons.map((item) => item.title), ["Copy", "Run in terminal"]);
+  assertEquals(buttons.map((item) => item.title), ["Copy", "Send to terminal"]);
+  assertEquals(buttons[1].optionActivation, true);
+  const optionButtons = hub.contextActions(
+    {
+      kind: CODE_CONTROLS,
+      data: { code: sources[2], sessionID: "session" },
+    },
+    false,
+    { optionHeld: true },
+  );
+  assertEquals(optionButtons.map((item) => item.title), [
+    "Copy",
+    "Run in terminal",
+  ]);
+  assertEquals(optionButtons[1].key, buttons[1].key);
   const target = { kind: TEXT_SNIPPET, data: { code: sources[0] } };
   assertEquals(
     hub.contextActions(target)[1].unavailable,
@@ -116,4 +130,73 @@ Deno.test("selection replaces the snippet but retains the originating session", 
   assertEquals(selectedContextTargets([], "global"), [
     { kind: "selection", data: { text: "global" } },
   ]);
+});
+
+Deno.test("code.run sends shell and console blocks for review by default and runs only with optionHeld", async () => {
+  const hub = new CommandHub();
+  const conn = {} as SidecarConnection;
+  registerCodeBlockCommands(hub, () => conn);
+  const box = terminalBoxFor(conn, "session");
+  const { runs } = box;
+  const writes: string[] = [];
+  runs.attach({
+    terminalID: "term",
+    bracketedPaste: () => true,
+    paste: (text) => writes.push(text),
+    submit: () => writes.push("Enter"),
+    erase: () => writes.push("erase"),
+  });
+  const stop = box.subscribe(() => runs.deliver("term"));
+  try {
+    const [, sendButton] = hub.contextActions({
+      kind: CODE_CONTROLS,
+      data: {
+        code: { kind: "fence", lang: "bash", text: "echo one\n  echo two\n" },
+        sessionID: "session",
+      },
+    });
+    await hub.runContext(sendButton);
+    assertEquals(writes, ["echo one\n  echo two"]);
+    assertEquals(runs.pending?.text, "echo one\n  echo two");
+
+    await hub.runContext(sendButton, { optionHeld: true });
+    assertEquals(writes, [
+      "echo one\n  echo two",
+      "erase",
+      "echo one\n  echo two",
+      "Enter",
+    ]);
+    assertEquals(runs.pending, undefined);
+
+    writes.length = 0;
+    const [, consoleButton] = hub.contextActions({
+      kind: CODE_CONTROLS,
+      data: {
+        code: {
+          kind: "fence",
+          lang: "console",
+          text: "$ echo c1\nnoise\n$ echo c2\n",
+        },
+        sessionID: "session",
+      },
+    });
+    await hub.runContext(consoleButton);
+    assertEquals(writes, ["echo c1\necho c2"]);
+    assertEquals(runs.pending?.text, "echo c1\necho c2");
+    assert(runs.cancel());
+
+    writes.length = 0;
+    const [, commandButton] = hub.contextActions({
+      kind: CODE_CONTROLS,
+      data: {
+        code: { kind: "command", text: "echo solo\r\n" },
+        sessionID: "session",
+      },
+    });
+    await hub.runContext(commandButton);
+    assertEquals(writes, ["echo solo"]);
+    assertEquals(runs.pending?.text, "echo solo");
+  } finally {
+    stop();
+  }
 });

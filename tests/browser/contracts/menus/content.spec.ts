@@ -34,7 +34,7 @@ test("menus.content-targets-complete-source-code-hunks-and-feature-tools", {
       ],
       [
         '[data-message="reply"] .otk-text .otk-code',
-        ["Copy", "Send to terminal: const answer = 42;...", "Copy reply"],
+        ["Copy", "Send to terminal: const answer = 42;", "Copy reply"],
         "Copy",
         "const answer = 42;\n",
       ],

@@ -23,6 +23,16 @@ export function optionHeld(
   return !!event.altKey && !event.getModifierState?.("AltGraph");
 }
 
+/** Build an invocation context with Option/Alt state only for actions opting in. */
+export function optionInvocationContext<T extends object>(
+  base: T,
+  allowOption: boolean | undefined,
+  event?: Pick<KeyEvent, "altKey" | "getModifierState">,
+): (T & { optionHeld: boolean }) | undefined {
+  if (!allowOption || !event) return undefined;
+  return { ...base, optionHeld: optionHeld(event) };
+}
+
 export function menuKeyAllowed(event: KeyEvent, allowOption = false): boolean {
   if (event.isComposing || event.ctrlKey || event.metaKey) return false;
   if (!event.altKey) return true;

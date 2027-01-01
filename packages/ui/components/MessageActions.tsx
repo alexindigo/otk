@@ -15,6 +15,7 @@ import type { ContextAction } from "@otk/client";
 import type { ContentTarget } from "../features/transcript-context.tsx";
 import { CODE_CONTROLS } from "../features/content-target.ts";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
+import { optionInvocationContext } from "../keyboard/keys.ts";
 import { CheckIcon, CopyIcon, ForkIcon, RevertIcon } from "./ChromeIcons.tsx";
 import { RunIcon } from "./tools/ToolIcons.tsx";
 import { copyConfirmation } from "../clipboard.ts";
@@ -60,7 +61,7 @@ export default function MessageActions(props: {
       props.kind === "code",
     );
   });
-  const run = async (action: ContextAction) => {
+  const run = async (action: ContextAction, event?: MouseEvent) => {
     if (pending() || action.unavailable) return;
     const { id } = action;
     if (id === "reply.fork") {
@@ -71,7 +72,14 @@ export default function MessageActions(props: {
     }
     setPending(id);
     try {
-      await ports.commands.runContext(action);
+      await ports.commands.runContext(
+        action,
+        optionInvocationContext(
+          ports.commands.context(),
+          action.optionActivation,
+          event,
+        ),
+      );
       if (active && id.endsWith(".copy")) {
         confirmation.copied(id);
       }
@@ -121,7 +129,7 @@ export default function MessageActions(props: {
                 aria-busy={paint()?.["aria-busy"] ??
                   (pending() === action().id ? "true" : undefined)}
                 style={paint()?.style}
-                onClick={() => void run(action())}
+                onClick={(event) => void run(action(), event)}
               >
                 <Switch fallback={<CopyIcon />}>
                   <Match when={copied() === action().id}>
