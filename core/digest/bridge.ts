@@ -83,6 +83,8 @@ export interface DigestBridgeOptions {
   admission?(): void;
   reads?: ProviderReadCodecs;
   storage?: StorageAvailability;
+  /** Storage key prefixes whose committed adapter writes should wake the digest reader. */
+  readerWakePrefixes?: readonly string[];
 }
 interface Pending {
   receive(value: FromWorker): void;
@@ -227,17 +229,35 @@ export function acceptDigestSequence(
     : undefined;
 }
 
+export const DEFAULT_READER_WAKE_PREFIXES: readonly string[] = [
+  "native.delivery.",
+];
+
+/** Wake the digest reader only when committed adapter writes match reader-consumed prefixes. */
+export function shouldWakeReaderForStorageKeys(
+  keys: readonly string[],
+  prefixes: readonly string[] = DEFAULT_READER_WAKE_PREFIXES,
+): boolean {
+  return keys.some((key) => prefixes.some((prefix) => key.startsWith(prefix)));
+}
+
 /** Serving-isolate transport only. All native and derived SQLite stays in the worker. */
 export class DigestBridge implements DigestPort {
   readonly reportsAdmission = true;
   #adapterArea?: ReturnType<typeof openInstanceStorage>;
   get adapterStorage(): Storage {
     if (this.#stop) throw new StoppedError("Digest bridge is stopped");
+    const wakePrefixes = this.options.readerWakePrefixes ??
+      DEFAULT_READER_WAKE_PREFIXES;
     return (this.#adapterArea ??= openInstanceStorage(
       this.options.statePath,
       this.options.provider,
       {
-        committed: () => this.#wakeReader(),
+        committed: (keys) => {
+          if (shouldWakeReaderForStorageKeys(keys, wakePrefixes)) {
+            this.#wakeReader();
+          }
+        },
         busy: this.options.policy,
       },
     )).storage;

@@ -5,8 +5,8 @@ import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { providerAreaPath } from "./provider-area.ts";
 import { sqliteRetry } from "./sqlite-lock.ts";
 
-interface StorageWrites {
-  committed?(): void;
+export interface StorageWrites {
+  committed?(keys: readonly string[]): void;
   busy?: { busyms: number; retryms: number };
   wait?<T>(value: Promise<T>): Promise<T>;
 }
@@ -20,14 +20,11 @@ export function openInstanceStorage(
   return openReaderStorage(providerAreaPath(statePath, reader), writes);
 }
 
-/** Open the shared adapter/reader record area, never the serving index. */
-export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
-  storage: Storage;
-  close(): Promise<void>;
-} {
-  const db = new OtkDb(dataDir, [pluginStorageMigrations], { busyms: 0 });
-  const records = new PluginStore(db).scope("reader");
-
+/** Wrap a scoped PluginStore with abort checking, SQLITE_BUSY retries, and put-key commit notifications. */
+export function createReaderStorage(
+  records: ReturnType<PluginStore["scope"]>,
+  writes?: StorageWrites,
+): Storage {
   function check(call: Call): void {
     call.signal.throwIfAborted();
   }
@@ -38,66 +35,83 @@ export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
     return record;
   }
 
-  async function write(call: Call, effect: () => void): Promise<void> {
-    check(call);
-    if (writes?.busy) {
-      await sqliteRetry(effect, call.signal, writes.busy, writes.wait ?? ready);
-    } else effect();
-  }
-
   function ready<T>(value: Promise<T>): Promise<T> {
     return value;
   }
 
+  async function run<T>(call: Call, effect: () => T): Promise<T> {
+    check(call);
+    if (writes?.busy) {
+      return await sqliteRetry(
+        effect,
+        call.signal,
+        writes.busy,
+        writes.wait ?? ready,
+      );
+    }
+    return effect();
+  }
+
   return {
-    storage: {
-      async get({ key }, call) {
-        check(call);
-        const value = records.get(key);
-        return await Promise.resolve(
-          value === undefined ? {} : {
-            value: parseJson(value),
-          },
-        );
-      },
-      async put({ key, value }, call) {
-        await write(call, () => records.set(key, encode(value)));
-        writes?.committed?.();
-        return {};
-      },
-      async delete({ key }, call) {
-        await write(call, () => records.delete(key));
-        return {};
-      },
-      async scan({ prefix = "", cursor, limit = 64 }, call) {
-        check(call);
-        if (!Number.isSafeInteger(limit) || limit < 1) {
-          throw new TypeError("Invalid reader record limit");
-        }
-        const rows = records.scan({ prefix, after: cursor, limit: limit + 1 });
-        const items = rows.slice(0, limit).map(function decode({ key, value }) {
-          return { key, value: parseJson(value) };
-        });
-        return await Promise.resolve({
-          items,
-          ...(items.length < rows.length && { cursor: items.at(-1)!.key }),
-        });
-      },
-      async batch({ writes: operations }, call) {
-        await write(call, function batch() {
-          records.transaction(function writeBatch() {
-            for (const operation of operations) {
-              if (operation.kind === "delete") records.delete(operation.key);
-              else records.set(operation.key, encode(operation.value));
-            }
-          });
-        });
-        if (operations.some(({ kind }) => kind === "put")) {
-          writes?.committed?.();
-        }
-        return {};
-      },
+    async get({ key }, call) {
+      const value = await run(call, () => records.get(key));
+      return value === undefined ? {} : { value: parseJson(value) };
     },
+    async put({ key, value }, call) {
+      await run(call, () => records.set(key, encode(value)));
+      writes?.committed?.([key]);
+      return {};
+    },
+    async delete({ key }, call) {
+      await run(call, () => records.delete(key));
+      return {};
+    },
+    async scan({ prefix = "", cursor, limit = 64 }, call) {
+      check(call);
+      if (!Number.isSafeInteger(limit) || limit < 1) {
+        throw new TypeError("Invalid reader record limit");
+      }
+      const rows = await run(
+        call,
+        () => records.scan({ prefix, after: cursor, limit: limit + 1 }),
+      );
+      const items = rows.slice(0, limit).map(function decode({ key, value }) {
+        return { key, value: parseJson(value) };
+      });
+      return {
+        items,
+        ...(items.length < rows.length && { cursor: items.at(-1)!.key }),
+      };
+    },
+    async batch({ writes: operations }, call) {
+      await run(call, function batch() {
+        records.transaction(function writeBatch() {
+          for (const operation of operations) {
+            if (operation.kind === "delete") records.delete(operation.key);
+            else records.set(operation.key, encode(operation.value));
+          }
+        });
+      });
+      const putKeys = operations
+        .filter((operation) => operation.kind === "put")
+        .map((operation) => operation.key);
+      if (putKeys.length) {
+        writes?.committed?.(putKeys);
+      }
+      return {};
+    },
+  };
+}
+
+/** Open the shared adapter/reader record area, never the serving index. */
+export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
+  storage: Storage;
+  close(): Promise<void>;
+} {
+  const db = new OtkDb(dataDir, [pluginStorageMigrations], { busyms: 0 });
+  const records = new PluginStore(db).scope("reader");
+  return {
+    storage: createReaderStorage(records, writes),
     close() {
       return db.close();
     },
