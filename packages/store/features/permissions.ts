@@ -49,6 +49,62 @@ export type PermissionJournalState =
   | "orphaned-auto"
   | undefined;
 
+export const DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
+export const DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST = 20_000;
+export const DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS = 60 * 60 * 1000;
+export const DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH = 256;
+
+export type PermissionActivityPruneCandidate = Readonly<
+  Pick<
+    PermissionRecord,
+    "id" | "session" | "requestID" | "source" | "outcome" | "time"
+  >
+>;
+
+export interface PermissionActivityRetentionPolicy {
+  readonly beforeTimeMs: number;
+  readonly countEligible: boolean;
+  readonly minCountAgeBeforeTimeMs?: number;
+  readonly excludeSessions?: ReadonlySet<string>;
+  readonly excludeRequests?: ReadonlySet<string>;
+}
+
+export interface PermissionActivityPruneOptions {
+  readonly beforeID: number;
+  readonly beforeTimeMs: number;
+  readonly seenBefore: number;
+  readonly keepLatest: number;
+  readonly allowCountPrune?: boolean;
+  readonly minCountAgeBeforeTimeMs?: number;
+  readonly limit?: number;
+  readonly excludeSessions?: ReadonlySet<string>;
+  readonly excludeRequests?: ReadonlySet<string>;
+}
+
+export interface PermissionActivityPruneResult {
+  readonly deleted: number;
+  readonly scanned: number;
+  readonly nextBeforeID: number;
+  readonly nextSeen: number;
+  readonly done: boolean;
+}
+
+export function isPrunableSettledActivity(
+  row: PermissionActivityPruneCandidate,
+  policy: PermissionActivityRetentionPolicy,
+): boolean {
+  if (row.outcome === "started") return false;
+  if (row.outcome === "failed" && row.source === "manual") return false;
+  if (policy.excludeSessions?.has(row.session)) return false;
+  if (
+    policy.excludeRequests?.has(JSON.stringify([row.session, row.requestID]))
+  ) return false;
+  if (row.time < policy.beforeTimeMs) return true;
+  if (!policy.countEligible) return false;
+  return policy.minCountAgeBeforeTimeMs === undefined ||
+    row.time < policy.minCountAgeBeforeTimeMs;
+}
+
 export type PermissionChange = {
   kind: "policy";
   scope: "session";
@@ -247,6 +303,106 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       "SELECT COALESCE(MAX(id), 0) AS id FROM permission_activity",
     ).get();
     return Number(row?.id ?? 0);
+  }
+  /** Scan one bounded PK page; never acquire a write lock for ineligible rows. */
+  pruneSettledActivityBatch(
+    options: PermissionActivityPruneOptions,
+  ): PermissionActivityPruneResult {
+    const limit = options.limit ?? DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH;
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      throw new TypeError("Expected positive activity prune limit");
+    }
+    if (!Number.isSafeInteger(options.keepLatest) || options.keepLatest < 0) {
+      throw new TypeError("Expected non-negative activity keepLatest");
+    }
+    const rows = this.db.connection.prepare(
+      "SELECT id, session, request_id, source, outcome, time FROM permission_activity WHERE id < ? ORDER BY id DESC LIMIT ?",
+    ).all(options.beforeID, limit);
+    if (!rows.length) {
+      return {
+        deleted: 0,
+        scanned: 0,
+        nextBeforeID: options.beforeID,
+        nextSeen: options.seenBefore,
+        done: true,
+      };
+    }
+    const candidates: PermissionActivityPruneCandidate[] = rows.map((row) => ({
+      id: Number(row.id),
+      session: String(row.session),
+      requestID: String(row.request_id),
+      source: row.source as PermissionRecord["source"],
+      outcome: row.outcome as PermissionRecord["outcome"],
+      time: Number(row.time),
+    }));
+    const nextBeforeID = candidates.at(-1)!.id;
+    const allowCountPrune = options.allowCountPrune ?? true;
+    const mayCountPrune = allowCountPrune &&
+      options.seenBefore + candidates.length - 1 >= options.keepLatest;
+    const policy = {
+      beforeTimeMs: options.beforeTimeMs,
+      minCountAgeBeforeTimeMs: options.minCountAgeBeforeTimeMs,
+      excludeSessions: options.excludeSessions,
+      excludeRequests: options.excludeRequests,
+    };
+    if (
+      !candidates.some((row) =>
+        isPrunableSettledActivity(row, {
+          ...policy,
+          countEligible: mayCountPrune,
+        })
+      )
+    ) {
+      return {
+        deleted: 0,
+        scanned: candidates.length,
+        nextBeforeID,
+        nextSeen: options.seenBefore + candidates.length,
+        done: candidates.length < limit,
+      };
+    }
+    const result = this.db.write(() => {
+      const hasBlocking = this.db.connection.prepare(
+        "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome IN ('started','failed') AND (outcome='started' OR source='manual') LIMIT 1",
+      );
+      const prunableIDs: number[] = [];
+      let seen = options.seenBefore;
+      for (const row of candidates) {
+        if (
+          !isPrunableSettledActivity(row, {
+            ...policy,
+            countEligible: allowCountPrune && seen >= options.keepLatest,
+          })
+        ) {
+          seen++;
+          continue;
+        }
+        if (
+          row.outcome === "confirmed" &&
+          hasBlocking.get(row.session, row.requestID)
+        ) {
+          seen++;
+          continue;
+        }
+        prunableIDs.push(row.id);
+      }
+      if (prunableIDs.length) {
+        const idsJson = JSON.stringify(prunableIDs);
+        this.db.connection.prepare(
+          "DELETE FROM permission_activity_family WHERE activity IN (SELECT value FROM json_each(?))",
+        ).run(idsJson);
+        this.db.connection.prepare(
+          "DELETE FROM permission_activity WHERE id IN (SELECT value FROM json_each(?))",
+        ).run(idsJson);
+      }
+      return { deleted: prunableIDs.length, nextSeen: seen };
+    });
+    return {
+      ...result,
+      scanned: candidates.length,
+      nextBeforeID,
+      done: candidates.length < limit,
+    };
   }
   unconfirmedManual(session: string, requestID: string): boolean {
     return !!this.db.connection.prepare(

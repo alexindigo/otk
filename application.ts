@@ -721,7 +721,12 @@ export async function startApplication(
         instances,
       )
       : undefined;
-    if (approvals) sources.push(approvals);
+    if (approvals) {
+      sources.push(approvals);
+      approvals.startRetention({
+        onError: (error) => diagnostic("warn", "permission-retention", error),
+      });
+    }
     rpc.observeTranscriptMarks = (changed) =>
       inbox.observeTranscriptMarks(changed);
     const manualPermissionKeys = (id: string, keys: readonly string[]) =>

@@ -2,7 +2,13 @@
 import { assert, assertEquals, assertMatch, assertThrows } from "@std/assert";
 import type { SQLInputValue } from "node:sqlite";
 import {
+  DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST,
+  DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH,
+  isPrunableSettledActivity,
   OtkDb,
+  type PermissionActivityPruneCandidate,
   type PermissionChange,
   permissionMigrations,
   PermissionStore,
@@ -24,6 +30,362 @@ function start(
     source,
   }, ancestors);
 }
+
+test("settled activity policy preserves unsettled/manual failures and exact live exclusions", () => {
+  assertEquals(
+    DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS,
+    14 * 24 * 60 * 60 * 1000,
+  );
+  assertEquals(DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST, 20_000);
+  assertEquals(DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS, 60 * 60 * 1000);
+  assertEquals(DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH, 256);
+  const row: PermissionActivityPruneCandidate = {
+    id: 1,
+    session: "s",
+    requestID: "r",
+    source: "auto",
+    outcome: "confirmed",
+    time: 10,
+  };
+  const age = { beforeTimeMs: 11, countEligible: false };
+  assertEquals(isPrunableSettledActivity(row, age), true);
+  assertEquals(
+    isPrunableSettledActivity({ ...row, outcome: "failed" }, age),
+    true,
+  );
+  for (const source of ["manual", "auto"] as const) {
+    assertEquals(
+      isPrunableSettledActivity({ ...row, source, outcome: "started" }, age),
+      false,
+    );
+  }
+  assertEquals(
+    isPrunableSettledActivity(
+      { ...row, source: "manual", outcome: "failed" },
+      age,
+    ),
+    false,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, { ...age, excludeSessions: new Set(["s"]) }),
+    false,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, {
+      ...age,
+      excludeRequests: new Set([JSON.stringify(["s", "r"])]),
+    }),
+    false,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, {
+      ...age,
+      excludeRequests: new Set([JSON.stringify(["other", "r"])]),
+    }),
+    true,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, { beforeTimeMs: 10, countEligible: false }),
+    false,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, {
+      beforeTimeMs: 0,
+      countEligible: true,
+      minCountAgeBeforeTimeMs: 10,
+    }),
+    false,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, {
+      beforeTimeMs: 0,
+      countEligible: true,
+      minCountAgeBeforeTimeMs: 11,
+    }),
+    true,
+  );
+  assertEquals(
+    isPrunableSettledActivity(row, { beforeTimeMs: 0, countEligible: true }),
+    true,
+  );
+});
+
+test("activity pruning preserves every blocking journal state and live key while deleting family links", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db, () => 1);
+  function record(
+    session: string,
+    requestID: string,
+    source: "manual" | "auto",
+    outcome: "started" | "confirmed" | "failed",
+  ) {
+    const id = store.start({
+      session,
+      requestID,
+      request: "{}",
+      reply: "once",
+      source,
+    }, ["root"]);
+    if (outcome === "confirmed") store.finish(id, { outcome });
+    if (outcome === "failed") store.finish(id, { outcome, error: "fixture" });
+    return id;
+  }
+  try {
+    const retained = [
+      record("s", "started-auto", "auto", "started"),
+      record("s", "started-manual", "manual", "started"),
+      record("s", "failed-manual", "manual", "failed"),
+      record("s", "started-auto", "auto", "confirmed"),
+      record("s", "started-manual", "manual", "confirmed"),
+      record("s", "failed-manual", "auto", "confirmed"),
+      record("excluded", "any", "auto", "confirmed"),
+      record("s", "live", "auto", "confirmed"),
+    ];
+    const deleted = [
+      record("s", "failed-auto", "auto", "failed"),
+      record("s", "failed-auto", "manual", "confirmed"),
+      record("s", "settled", "manual", "confirmed"),
+      record("other", "live", "auto", "confirmed"),
+    ];
+    const result = store.pruneSettledActivityBatch({
+      beforeID: Number.MAX_SAFE_INTEGER,
+      beforeTimeMs: 2,
+      seenBefore: 0,
+      keepLatest: 0,
+      excludeSessions: new Set(["excluded"]),
+      excludeRequests: new Set([JSON.stringify(["s", "live"])]),
+    });
+    assertEquals(result, {
+      deleted: deleted.length,
+      scanned: 12,
+      nextBeforeID: 1,
+      nextSeen: retained.length,
+      done: true,
+    });
+    assertEquals(
+      store.list(["root"], undefined, 100).map((r) => r.id).sort((a, b) =>
+        a - b
+      ),
+      retained,
+    );
+    assertEquals(
+      Number(
+        db.connection.prepare(
+          "SELECT COUNT(*) AS n FROM permission_activity_family",
+        ).get()!.n,
+      ),
+      retained.length * 2,
+    );
+    for (
+      const requestID of ["started-auto", "started-manual", "failed-manual"]
+    ) {
+      assertEquals(
+        store.states([{
+          session: "s",
+          requestID,
+        }])[JSON.stringify(["s", requestID])],
+        "confirmed",
+      );
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("activity pruning counts retained rows only across age-pruned higher IDs and bounded pages", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  let time = 100;
+  const store = new PermissionStore(db, () => time);
+  try {
+    for (let i = 0; i < 4; i++) {
+      store.finish(start(store, `recent-${i}`), { outcome: "confirmed" });
+    }
+    time = 0;
+    for (let i = 0; i < 3; i++) {
+      store.finish(start(store, `old-${i}`), { outcome: "confirmed" });
+    }
+    let beforeID = Number.MAX_SAFE_INTEGER, seenBefore = 0;
+    const pages = [];
+    for (;;) {
+      const result = store.pruneSettledActivityBatch({
+        beforeID,
+        seenBefore,
+        beforeTimeMs: 50,
+        keepLatest: 2,
+        minCountAgeBeforeTimeMs: 150,
+        limit: 2,
+      });
+      pages.push([result.deleted, result.nextSeen, result.nextBeforeID]);
+      beforeID = result.nextBeforeID;
+      seenBefore = result.nextSeen;
+      if (result.done) break;
+    }
+    assertEquals(pages, [[2, 0, 6], [1, 1, 4], [1, 2, 2], [1, 2, 1]]);
+    assertEquals(
+      store.list(["child"], undefined, 100).map((r) => r.requestID),
+      ["recent-3", "recent-2"],
+    );
+    assertEquals(
+      store.pruneSettledActivityBatch({
+        beforeID: 1,
+        seenBefore: 2,
+        beforeTimeMs: 50,
+        keepLatest: 2,
+        limit: 2,
+      }),
+      { deleted: 0, scanned: 0, nextBeforeID: 1, nextSeen: 2, done: true },
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+test("activity pruning fast path takes no write transaction for recent, excluded or count-protected rows", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db, () => 100);
+  try {
+    store.finish(start(store, "recent"), { outcome: "confirmed" });
+    start(store, "started");
+    const write = db.write;
+    db.write = () => {
+      throw new Error("Unexpected write lock");
+    };
+    try {
+      for (
+        const policy of [
+          { beforeTimeMs: 0, keepLatest: 100 },
+          { beforeTimeMs: 0, keepLatest: 0, allowCountPrune: false },
+          { beforeTimeMs: 0, keepLatest: 0, minCountAgeBeforeTimeMs: 100 },
+          {
+            beforeTimeMs: 200,
+            keepLatest: 0,
+            excludeSessions: new Set(["child"]),
+          },
+          {
+            beforeTimeMs: 200,
+            keepLatest: 0,
+            excludeRequests: new Set([JSON.stringify(["child", "recent"])]),
+          },
+        ]
+      ) {
+        assertEquals(
+          store.pruneSettledActivityBatch({
+            beforeID: Number.MAX_SAFE_INTEGER,
+            seenBefore: 0,
+            ...policy,
+          }).nextSeen,
+          2,
+        );
+      }
+    } finally {
+      db.write = write;
+    }
+    assertThrows(() =>
+      store.pruneSettledActivityBatch({
+        beforeID: 3,
+        seenBefore: 0,
+        beforeTimeMs: 0,
+        keepLatest: -1,
+      }), TypeError);
+    for (const limit of [0, -1, 1.5, Infinity]) {
+      assertThrows(() =>
+        store.pruneSettledActivityBatch({
+          beforeID: 3,
+          seenBefore: 0,
+          beforeTimeMs: 0,
+          keepLatest: 1,
+          limit,
+        }), TypeError);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("activity and family pruning roll back atomically on a failed delete", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  const store = new PermissionStore(db, () => 1);
+  try {
+    store.finish(start(store, "settled", "auto", ["root"]), {
+      outcome: "confirmed",
+    });
+    db.connection.exec(
+      "CREATE TEMP TRIGGER reject_prune BEFORE DELETE ON permission_activity BEGIN SELECT RAISE(ABORT, 'blocked prune'); END",
+    );
+    assertThrows(
+      () =>
+        store.pruneSettledActivityBatch({
+          beforeID: 2,
+          seenBefore: 0,
+          beforeTimeMs: 2,
+          keepLatest: 0,
+        }),
+      Error,
+      "blocked prune",
+    );
+    assertEquals(store.list(["root"], undefined, 10).length, 1);
+    assertEquals(
+      Number(
+        db.connection.prepare(
+          "SELECT COUNT(*) AS n FROM permission_activity_family",
+        ).get()!.n,
+      ),
+      2,
+    );
+  } finally {
+    await db.close();
+  }
+});
+
+test("activity pruning uses indexed PK, three-column request and family seeks without table scans", async () => {
+  const db = new OtkDb(await fixture(), [permissionMigrations], {
+    busyms: 5000,
+  });
+  try {
+    const plans = [
+      [
+        "SELECT id, session, request_id, source, outcome, time FROM permission_activity WHERE id < ? ORDER BY id DESC LIMIT ?",
+        [100, 256],
+        /SEARCH permission_activity USING INTEGER PRIMARY KEY \(rowid<\?\)/,
+      ],
+      [
+        "SELECT 1 FROM permission_activity WHERE session=? AND request_id=? AND outcome IN ('started','failed') AND (outcome='started' OR source='manual') LIMIT 1",
+        ["s", "r"],
+        /SEARCH permission_activity USING INDEX permission_activity_request \(session=\? AND request_id=\? AND outcome=\?\)/,
+      ],
+      [
+        "DELETE FROM permission_activity_family WHERE activity IN (SELECT value FROM json_each(?))",
+        ["[1,2]"],
+        /SEARCH permission_activity_family USING .*INDEX permission_activity_family_activity \(activity=\?\)/,
+      ],
+      [
+        "DELETE FROM permission_activity WHERE id IN (SELECT value FROM json_each(?))",
+        ["[1,2]"],
+        /SEARCH permission_activity USING INTEGER PRIMARY KEY \(rowid=\?\)/,
+      ],
+    ] as const;
+    for (const [sql, args, expected] of plans) {
+      const detail = db.connection.prepare("EXPLAIN QUERY PLAN " + sql).all(
+        ...args,
+      ).map((r) => r.detail).join("\n");
+      assertMatch(detail, expected);
+      assert(
+        !/SCAN permission_activity(?:_family)?(?:\s|$)/.test(detail),
+        detail,
+      );
+    }
+  } finally {
+    await db.close();
+  }
+});
 
 test("permission watermark and manual-start lookup distinguish persisted outcomes", async () => {
   const db = new OtkDb(await fixture(), [permissionMigrations], {
