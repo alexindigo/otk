@@ -3,8 +3,8 @@
 OTK plugins are approved installations with an optional JavaScript server
 runtime and host-rendered declarative composer controls. This describes OTK's
 `manifestVersion: 1` API, not OpenCode's native plugin API. The core provides
-render, panel and tool request handlers and shared data. Browser panel mounting
-and agent tool/skill attachment are not implemented yet. File renderers power
+render, panel and tool request handlers, browser Right Panel tabs and shared
+data. Agent tool/skill attachment is not implemented yet. File renderers power
 both the File Preview dialog and "Open in new tab".
 
 ## Locations and approval
@@ -73,22 +73,124 @@ This complete manifest declares one of the currently supported composer toggles:
 
 Validation is strict, including nested objects: unknown fields are rejected.
 
-| # | Field                    | Contract                                                                                                                                                                                                                                                                                                |
-| - | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1 | `manifestVersion`        | Exactly `1`.                                                                                                                                                                                                                                                                                            |
-| 2 | `id`                     | Matches its directory name and `^[a-z0-9][a-z0-9-]{0,63}$`. Control IDs use the same pattern.                                                                                                                                                                                                           |
-| 3 | `name`, `version`        | Required nonempty printable ASCII, at most 100 and 64 characters. Version is text, not semver-validated.                                                                                                                                                                                                |
-| 4 | `description`, `license` | Optional nonempty printable ASCII, at most 512 and 100 characters.                                                                                                                                                                                                                                      |
-| 5 | `runtime`                | Optional object with optional `server` and `client`. Each declared entry is a contained relative `.js` or `.mjs` path, at most 240 printable ASCII characters. No empty, `.` or `..` segments, backslashes, `:`, `%`, `?` or `#`. Declared files must exist. `client` is validated but not mounted yet. |
-| 6 | `hooks`                  | Optional array of distinct event names; defaults to `[]`.                                                                                                                                                                                                                                               |
-| 7 | `capabilities`           | Optional, default `{ "network": false, "sendPrompt": false }`. When present, `network` must be `false`; `sendPrompt` is boolean, default `false`.                                                                                                                                                       |
-| 8 | `ui.composerControls`    | Optional array, default empty, maximum four controls with distinct IDs. `ui` itself is optional.                                                                                                                                                                                                        |
-| 9 | Control declaration      | Required `id`, `label` (1-80 printable ASCII characters), and the exact `kind`, `slot`, `after`, `icon`, `rootOnly` values shown above. `requiresSettlement` is boolean, default `false`.                                                                                                               |
+| # | Field                    | Contract                                                                                                                                                                                                                                                     |
+| - | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 1 | `manifestVersion`        | Exactly `1`.                                                                                                                                                                                                                                                 |
+| 2 | `id`                     | Matches its directory name and `^[a-z0-9][a-z0-9-]{0,63}$`. Control IDs use the same pattern.                                                                                                                                                                |
+| 3 | `name`, `version`        | Required nonempty printable ASCII, at most 100 and 64 characters. Version is text, not semver-validated.                                                                                                                                                     |
+| 4 | `description`, `license` | Optional nonempty printable ASCII, at most 512 and 100 characters.                                                                                                                                                                                           |
+| 5 | `runtime`                | Optional object with optional `server` and `client`. Each declared entry is a contained relative `.js` or `.mjs` path, at most 240 printable ASCII characters. No empty, `.` or `..` segments, backslashes, `:`, `%`, `?` or `#`. Declared files must exist. |
+| 6 | `hooks`                  | Optional array of distinct event names; defaults to `[]`.                                                                                                                                                                                                    |
+| 7 | `capabilities`           | Optional, default `{ "network": false, "sendPrompt": false }`. When present, `network` must be `false`; `sendPrompt` is boolean, default `false`.                                                                                                            |
+| 8 | `ui.composerControls`    | Optional array, default empty, maximum four controls with distinct IDs. `ui` itself is optional.                                                                                                                                                             |
+| 9 | Control declaration      | Required `id`, `label` (1-80 printable ASCII characters), and the exact `kind`, `slot`, `after`, `icon`, `rootOnly` values shown above. `requiresSettlement` is boolean, default `false`.                                                                    |
 
 Controls appear after the owner indicator in the settings row of saved,
 non-archived root sessions, not drafts or children. A control requiring
 settlement is hidden when the session's harness lacks settlement support.
 Enabling a plugin does not turn its per-session controls on.
+
+## Browser Right Panel tabs
+
+Declare `ui.panels` and `runtime.client` to add tabs to the expanded Right Panel
+header and collapsed rail. A server runtime is optional; client-only panels work
+without a Worker.
+
+```json
+{
+  "manifestVersion": 1,
+  "id": "ticket-board",
+  "name": "Ticket Board",
+  "version": "1",
+  "runtime": { "client": "client.js", "server": "service.js" },
+  "ui": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "Tickets",
+        "description": "Project tickets",
+        "icon": "ticket.svg",
+        "styles": "panel.css"
+      }
+    ]
+  }
+}
+```
+
+At most four panels are allowed, with distinct IDs matching
+`^[a-z0-9][a-z0-9-]{0,31}$`. Titles are 1-60 printable ASCII characters;
+optional descriptions are 1-200. The icon is the built-in Tabler key `baby` or a
+contained relative `.svg` file of at most 32 KiB. Optional `styles` names a
+contained relative `.css` file. Asset paths use the runtime path restrictions
+above. Files must exist when the catalog verifies the installation. Custom SVG
+icons are masks painted with the tab's current text color.
+
+The client ESM module exports `mountPanel(root, ctx)`, optionally async. It
+mounts directly into the supplied light-DOM root and inherits OTK's live CSS
+theme variables. OTK wraps the stylesheet in `@scope` inside that root. Approved
+client code runs with ordinary page authority; this is not a sandbox. Relative
+ESM imports remain relative to the versioned module URL. Use `ctx.assetUrl()`
+for images and other asset references in client code.
+
+```js
+export function mountPanel(root, ctx) {
+  const output = document.createElement("output");
+  root.append(output);
+  async function refresh() {
+    const project = ctx.project();
+    if (!project) return;
+    output.textContent = JSON.stringify(
+      await ctx.call("load", { projectKey: project.projectKey }),
+    );
+  }
+  function failed(cause) {
+    if (!ctx.signal.aborted) output.textContent = cause.message;
+  }
+  ctx.onDataChanged(() => refresh().catch(failed));
+  ctx.onProjectChange(() => refresh().catch(failed));
+  refresh().catch(failed);
+  return () => output.remove();
+}
+```
+
+| #  | Browser context member          | Contract                                                                                                                                                                           |
+| -- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1  | `panelId`, `pluginId`, `source` | Host-assigned identity.                                                                                                                                                            |
+| 2  | `session()`                     | Current `{ sidecarId, sessionID, projectID?, directory? }`, or `undefined`.                                                                                                        |
+| 3  | `onSessionChange(fn)`           | Subscribe to selection changes; returns unsubscribe. Read the initial value with `session()`.                                                                                      |
+| 4  | `project()`                     | Current `{ sidecarId, projectKey, directory, name? }`, or `undefined`. `projectKey` is the selected project directory on that sidecar.                                             |
+| 5  | `onProjectChange(fn)`           | Subscribe to project changes; returns unsubscribe. Read the initial value with `project()`.                                                                                        |
+| 6  | `call(method, params?)`         | Invoke the server's `ctx.panel.handle(method, handler)` through `plugins.panel.call`; resolves to the handler's value. Requires an enabled, active server runtime.                 |
+| 7  | `onDataChanged(fn)`             | Receive this plugin's scoped invalidations and reconnect notifications. Returns unsubscribe. Reread data through a server handler using `ctx.data.project()` or `ctx.data.global`. |
+| 8  | `openFile(path, line?)`         | Resolve file facts in the selected session and open OTK's normal preview. Unavailable targets report through OTK and reject. `line` is a one-based number.                         |
+| 9  | `assetUrl(path)`                | Versioned asset URL using this plugin's owning sidecar and digest.                                                                                                                 |
+| 10 | `signal`, `onDispose(fn)`       | Mount lifetime cancellation and cleanup registration. Subscriptions are automatically detached.                                                                                    |
+
+Switching tabs, collapsing the panel, disabling the plugin or unmounting OTK
+aborts `signal`, removes scoped styles and runs registered cleanup plus any
+cleanup returned by `mountPanel`. Late imports are discarded. Load/mount errors
+remain inside the panel with Retry. Unrelated catalog status changes do not
+remount an open panel. Plugins should preserve important user input in their own
+durable state rather than relying on a mounted DOM node.
+
+The saved view ID is `plugin:<pluginId>:<panelId>`, unchanged by a user override
+of a built-in plugin. A saved plugin tab shows Loading panel while the initial
+catalog loads, rather than flashing Sessions.
+
+Assets use authenticated `GET /api/plugins/<source>/<pluginId>/<digest>/<path>`
+and credentialed cross-origin loading for remote sidecars. Only active enabled,
+unpaused, approved installations with the matching digest are served; symlinks,
+traversal, `manifest.json` and the declared server entry are refused. Responses
+use `Cache-Control: private, max-age=31536000, immutable` and `nosniff`.
+
+`plugins.panel.call` takes `{ source, pluginId, method, params? }` and returns
+`{ value }`. It has a 30-second worker timeout starting when dequeued. Public
+handler failures preserve bounded, redacted reason text. This is a feature-owned
+mutation, not a retained choice: browser checkpoints omit its payload, and
+reconnect never automatically resends missing input. An action interrupted
+before its completion checkpoint reports an unknown outcome rather than
+repeating effects. Confirmed recovery uses a tiny completion receipt, so
+arbitrary handler result values are not persisted or reconstructed.
 
 ## Worker runtime and lifecycle
 
