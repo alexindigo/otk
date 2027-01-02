@@ -24,6 +24,7 @@ import {
   actionButtonDescriptionMode,
   showActionButtonPendingStatus,
 } from "./action-button-status.ts";
+import type { MenuItemBinding } from "./surface/menu-registry.ts";
 
 type ActionPresentation =
   | {
@@ -58,6 +59,7 @@ export default function ActionButton(
     title?: string;
     autofocus?: boolean;
     tabindex?: number;
+    menuItem?: MenuItemBinding;
     descriptionID?: string;
     tooltip?: string;
     statusDescription?: string;
@@ -169,6 +171,7 @@ export default function ActionButton(
     if (trackPending) setPending(true);
     const action = props.hitAction?.(event);
     const result = action ? action.run() : props.action.run();
+    props.menuItem?.onActivate(event);
     void result.then((result) => {
       if (result.kind === "shown") props.onShown?.();
       else if ("feedback" in result) {
@@ -186,6 +189,7 @@ export default function ActionButton(
     ...props.location,
     class: [
       props.location?.class ?? props.selection?.class ?? props.class,
+      props.menuItem?.class,
       unsettledPaint()?.class,
     ].filter(Boolean).join(" ") || undefined,
     style: unsettledPaint()?.style,
@@ -213,12 +217,10 @@ export default function ActionButton(
         unsettled={nativeButton() ? props.unsettled : undefined}
         badge={nativeButton() ? props.badge : undefined}
         href={props.href}
-        role={props.menu?.kind === "command"
-          ? "menuitem"
-          : props.inline
-          ? "button"
-          : undefined}
-        tabindex={props.tabindex ?? (props.inline ? 0 : undefined)}
+        role={props.menuItem?.role ??
+          (props.menu ? "menuitem" : props.inline ? "button" : undefined)}
+        tabindex={props.tabindex ?? props.menuItem?.tabIndex() ??
+          (props.inline ? 0 : undefined)}
         data-inline-action={props.inline ? "true" : undefined}
         aria-haspopup={props.inline?.popup}
         {...tooltip(nativeButton() ? undefined : actionHelp())}
@@ -226,6 +228,9 @@ export default function ActionButton(
           control = element;
           native.ref(element);
           props.ref?.(element);
+          if (element instanceof HTMLButtonElement) {
+            props.menuItem?.ref(element);
+          }
         }}
         {...native.attributes}
         aria-label={props.label}

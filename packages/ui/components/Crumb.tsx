@@ -3,6 +3,7 @@ import { Show } from "solid-js";
 import { MAX_SESSION_TITLE } from "@otk/protocol";
 import type { ActionControl } from "@otk/client";
 import ActionButton from "./ActionButton.tsx";
+import { useMenuItem } from "./surface/menu-registry.ts";
 import { ChevronIcon } from "./ChromeIcons.tsx";
 import { ExecutionLed } from "./ConnectionLight.tsx";
 import { nativeAttributes } from "./native-attributes.ts";
@@ -43,6 +44,11 @@ export default function Crumb(props: {
   onShown?(): void;
 }) {
   const face = () => crumbPresentation(props.item, props.menu, !!props.measure);
+  const menuItem = useMenuItem({
+    label: () => face().title,
+    active: () => !!props.menu && !props.measure,
+    available: () => props.actions.onOpen(props.item).availability().available,
+  });
   const retryLabel = () => crumbRetryLabel(props.item, !!props.measure);
   const compactTitle = () => crumbTitle(face().title, !!props.measure);
   const native = nativeAttributes(() => ({
@@ -132,6 +138,7 @@ export default function Crumb(props: {
             >
               <ActionButton
                 action={props.actions.onOpen(props.item)}
+                menuItem={menuItem}
                 href={props.menu ? undefined : props.item.href}
                 ref={bind}
                 location={face().place}

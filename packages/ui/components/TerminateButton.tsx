@@ -4,6 +4,7 @@ import { createSignal, createUniqueId, onSettled } from "solid-js";
 import { ownedCommand, useCommandPorts } from "../keyboard/context.tsx";
 import ActionButton from "./ActionButton.tsx";
 import { CloseIcon } from "./ChromeIcons.tsx";
+import { useMenuItem } from "./surface/menu-registry.ts";
 
 /** Bind a popover's row controls to the session work owner. */
 export function bindWorkTermination(
@@ -55,12 +56,19 @@ export default function TerminateButton(props: {
   name: string;
   action: ActionControl;
   busy?: boolean;
+  menuItem?: boolean;
 }) {
   const label = () => `Terminate ${props.name}`;
+  const item = useMenuItem({
+    label,
+    active: () => !!props.menuItem,
+    available: () => !props.busy && props.action.availability().available,
+  });
   return (
     <ActionButton
       class="otk-icon-button"
       action={props.action}
+      menuItem={item}
       label={label()}
       title={label()}
       pendingLabel="Terminating..."
