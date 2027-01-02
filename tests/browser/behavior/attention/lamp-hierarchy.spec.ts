@@ -40,7 +40,9 @@ test("attention.lamp-hierarchy-session-own-task-subtree-project-tasks", {
   const directory = entries.find((entry) => entry.id === "tstv1-disp-1")!
     .directory;
   const helperProject = lamp(`[data-project=${JSON.stringify(directory)}]`);
-  await expect(crumb).toHaveAttribute("data-state", "none");
+  await expect(crumb).toHaveAttribute("data-state", "working");
+  await expect(crumb).not.toHaveAttribute("data-running", "true");
+  await expect(crumb.locator(".otk-lamp-orbit")).toHaveCount(0);
   await expect(tab).toHaveAttribute("data-state", "blocked");
   await expect(project).toHaveAttribute("data-state", "blocked");
   // D78/D84: leave only the foreign helper active in the shared task.
@@ -52,7 +54,10 @@ test("attention.lamp-hierarchy-session-own-task-subtree-project-tasks", {
       sessionID,
     });
   }
-  await expect(crumb).toHaveAttribute("data-state", "none");
+  await expect(crumb).toHaveAttribute("data-state", "working");
+  await expect(crumb).not.toHaveAttribute("data-running", "true");
+  await expect(crumb.locator(".otk-lamp-orbit")).toHaveCount(0);
+  await expect(crumb).toHaveAttribute("aria-label", "Working");
   await expect(tab).toHaveAttribute("data-state", "working");
   await expect(project).toHaveAttribute("data-state", "working");
   await expect(helperProject).toHaveAttribute("data-state", "working");
@@ -66,11 +71,16 @@ test("attention.lamp-hierarchy-session-own-task-subtree-project-tasks", {
     await expect(light).toHaveAttribute("data-state", "working");
   }
   await expect(crumb).toBeVisible();
-  await expect(crumb).toHaveAttribute("data-state", "none");
+  await expect(crumb).toHaveAttribute("data-state", "working");
+  await expect(crumb).not.toHaveAttribute("data-running", "true");
+  await expect(crumb.locator(".otk-lamp-orbit")).toHaveCount(0);
   await expect(footer).toBeVisible();
 
   await scenario("release", "tstv1-disp-1");
   await expect(crumb).toHaveAttribute("data-state", "none");
+  await expect(crumb).not.toHaveAttribute("data-running", "true");
+  await expect(crumb.locator(".otk-lamp-orbit")).toHaveCount(0);
+  await expect(crumb).toHaveAttribute("aria-label", "No known activity");
   await expect(tab).toHaveAttribute("data-state", "finished");
   await expect(project).toHaveAttribute("data-state", "none");
   await expect(helperProject).toHaveAttribute("data-state", "finished");

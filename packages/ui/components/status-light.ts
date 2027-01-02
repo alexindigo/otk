@@ -4,6 +4,7 @@ import { entityKey } from "@otk/protocol";
 import {
   createEntityStateStore,
   dependencyLabel,
+  effectiveLampState,
   ENTITY_LABELS,
   type EntityStateStore,
   lamp,
@@ -34,12 +35,15 @@ export function shouldBlinkLightTransition(
   if (prevState === nextState) return false;
   return prevState !== "none" && nextState !== "none";
 }
-/** Non-green lamps render a spinning activity ring while work runs underneath. */
+/** Non-green, non-neutral lamps render a spinning activity ring while work
+ * runs underneath. Neutral ("none") with active work resolves to working
+ * (green), never a grey marble with a spinning ring. */
 export function showRunningRing(
   state: LightState,
   running?: boolean,
 ): boolean {
-  return Boolean(running) && state !== "working";
+  const effective = effectiveLampState(state, Boolean(running));
+  return Boolean(running) && effective !== "working";
 }
 export function lightDescription(
   state: LightState,
@@ -47,10 +51,11 @@ export function lightDescription(
   running = false,
   unsentDrafts = 0,
 ): string {
-  const base = state === "dependencies"
+  const effective = effectiveLampState(state, running);
+  const base = effective === "dependencies"
     ? dependencyLabel(dependencies, unsentDrafts, true)
-    : LIGHT_STATES[state].label;
-  return showRunningRing(state, running) ? `${base}, work running` : base;
+    : LIGHT_STATES[effective].label;
+  return showRunningRing(effective, running) ? `${base}, work running` : base;
 }
 /** Lamps render the entity owner; metadata is never a fallback. */
 export function sessionLight(

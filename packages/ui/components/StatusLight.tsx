@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import "./StatusLight.css" with { type: "text" };
 import { createEffect, createSignal, onCleanup, Show } from "solid-js";
+import { effectiveLampState } from "@otk/client";
 import {
   LIGHT_STATES,
   lightDescription,
@@ -23,7 +24,7 @@ export default function StatusLight(props: {
    * use published verdict transitions and do not supply this input. */
   event?: string | number;
 }): import("solid-js").Element {
-  const state = () => props.state;
+  const state = () => effectiveLampState(props.state, Boolean(props.running));
   const ring = () => showRunningRing(state(), props.running);
   const [blink, setBlink] = createSignal(false);
   const description = () =>

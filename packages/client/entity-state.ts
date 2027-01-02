@@ -281,6 +281,24 @@ export function entityWorking(entry: EntityState | undefined): boolean {
     (entry.evidence?.descendants.working ?? 0) > 0;
 }
 
+/** Project a published state + running-work signal into its displayed lamp
+ * state: active work under a neutral ("none") entity is green ("working"),
+ * never a grey marble with a spinning ring. Higher-priority states (blocked,
+ * finished, dependencies) keep their state and spin underneath. */
+export function effectiveLampState(
+  state: ProjectStatus,
+  running: boolean,
+): ProjectStatus {
+  return state === "none" && running ? "working" : state;
+}
+
+/** Build a projected EntityLamp from one authoritative EntityState. */
+export function entityLamp(entry: EntityState | undefined): EntityLamp {
+  const working = entityWorking(entry);
+  const state = effectiveLampState(entry?.state ?? "none", working);
+  return working ? { state, working: true } : { state };
+}
+
 /** Read a published lamp from the replica or from one of its scoped rosters. */
 export function lamp(publication: EntityLamp | undefined): ProjectStatus;
 export function lamp(
@@ -291,7 +309,13 @@ export function lamp(
   source: EntityStateStore | EntityLamp | undefined,
   key?: string,
 ): ProjectStatus {
-  return source && "state" in source ? source.state : entityState(source, key);
+  if (!source) return "none";
+  if ("state" in source) {
+    return effectiveLampState(source.state, source.working === true);
+  }
+  if (!key || source.isStale) return "none";
+  const entry = source.get(key);
+  return effectiveLampState(entry?.state ?? "none", entityWorking(entry));
 }
 
 /** Read whether work is still running underneath a published lamp or entity. */
@@ -330,8 +354,11 @@ export function combinedLamp(
   store: EntityStateStore,
   keys: readonly string[],
 ): EntityLamp {
-  const state = rollupStatus(...keys.map((key) => lamp(store, key)));
   const working = keys.some((key) => lampRunning(store, key));
+  const state = effectiveLampState(
+    rollupStatus(...keys.map((key) => lamp(store, key))),
+    working,
+  );
   return working ? { state, working: true } : { state };
 }
 

@@ -17,8 +17,8 @@ import type { InboxStatus, OpenedMark, OperationAttention } from "./inbox.ts";
 import {
   combinedLamp,
   createEntityStateStore,
+  entityLamp,
   type EntityStateStore,
-  entityWorking,
 } from "./entity-state.ts";
 import { createStableOrder } from "./stable-order.ts";
 import { sessionTitle } from "./session-title.ts";
@@ -106,14 +106,14 @@ export function projectDraftStripTab(
   const entity = entities.isStale
     ? undefined
     : entities.get(entityKey("session", draft.id));
-  const status = entity?.state ?? "none";
+  const publication = entityLamp(entity);
   return {
     kind: "task",
     id: draft.id,
     title: draft.name ?? draft.label,
     sessions: [],
-    status,
-    lamp: { state: status },
+    status: publication.state,
+    lamp: publication,
     dependencies: entity?.dependencies,
     unsentDrafts: entity?.unsentDrafts,
     task: {
@@ -704,10 +704,11 @@ export function createTabs(
     let changed = structureChanged || orderDirty;
     const rows = launchers.map(({ task, roots, key }): TaskTab => {
       const entity = stale ? undefined : replica.get(key);
-      const status = entity?.state ?? "none",
+      const publication = entityLamp(entity),
+        status = publication.state,
         dependencies = entity?.dependencies,
         unsentDrafts = entity?.unsentDrafts,
-        working = entityWorking(entity);
+        working = publication.working === true;
       const previous = taskRows.get(task.id);
       if (
         previous && sameTask(previous.task, task) &&
@@ -725,7 +726,7 @@ export function createTabs(
         title: task.name,
         sessions: roots.slice(),
         status,
-        lamp: working ? { state: status, working: true } : { state: status },
+        lamp: publication,
         dependencies,
         unsentDrafts,
       };
@@ -952,16 +953,13 @@ export function createTabs(
         const value = replica.isStale
           ? undefined
           : replica.get(entityKey("session", id));
-        const working = entityWorking(value);
         return {
           id,
           title: sessionTitle(
             id,
             byID.get(id)?.title ?? sources?.title?.(id),
           ),
-          lamp: working
-            ? { state: value?.state ?? "none", working: true }
-            : { state: value?.state ?? "none" },
+          lamp: entityLamp(value),
           dependencies: value?.dependencies,
           unsentDrafts: value?.unsentDrafts,
         };

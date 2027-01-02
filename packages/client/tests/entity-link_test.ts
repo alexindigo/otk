@@ -101,7 +101,13 @@ Deno.test("link loss stales every entity consumer, and reconnect waits for accep
       generation: "fresh",
       entityRevision: 5,
       live: true,
-      entities: { "session:s": { ...value, state: "none" } },
+      entities: {
+        "session:s": {
+          ...value,
+          state: "none",
+          counts: { working: 0, blocked: 0, finished: 0, unseen: 0 },
+        },
+      },
     });
     assertEquals(state(), "none");
     servers.update((s) => s.list[0].harness = "connected");
