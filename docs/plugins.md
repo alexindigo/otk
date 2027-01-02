@@ -1,11 +1,11 @@
-# Plugin Foundation v2 Core
+# OTK Plugin Authoring Guide
 
 OTK plugins are approved installations with an optional JavaScript server
 runtime and host-rendered declarative composer controls. This describes OTK's
 `manifestVersion: 1` API, not OpenCode's native plugin API. The core provides
 render, panel and tool request handlers, browser Right Panel tabs and shared
-data. Agent tool/skill attachment is not implemented yet. File renderers power
-both the File Preview dialog and "Open in new tab".
+data, agent tools and skills. File renderers power both the File Preview dialog
+and "Open in new tab".
 
 ## Locations and approval
 
@@ -157,7 +157,7 @@ export function mountPanel(root, ctx) {
 | #  | Browser context member          | Contract                                                                                                                                                                           |
 | -- | ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 1  | `panelId`, `pluginId`, `source` | Host-assigned identity.                                                                                                                                                            |
-| 2  | `session()`                     | Current `{ sidecarId, sessionID, projectID?, directory? }`, or `undefined`.                                                                                                        |
+| 2  | `session()`                     | Current `{ sidecarId, sessionID, projectID?, taskID?, directory? }`, or `undefined`.                                                                                               |
 | 3  | `onSessionChange(fn)`           | Subscribe to selection changes; returns unsubscribe. Read the initial value with `session()`.                                                                                      |
 | 4  | `project()`                     | Current `{ sidecarId, projectKey, directory, name? }`, or `undefined`. `projectKey` is the selected project directory on that sidecar.                                             |
 | 5  | `onProjectChange(fn)`           | Subscribe to project changes; returns unsubscribe. Read the initial value with `project()`.                                                                                        |
@@ -166,6 +166,8 @@ export function mountPanel(root, ctx) {
 | 8  | `openFile(path, line?)`         | Resolve file facts in the selected session and open OTK's normal preview. Unavailable targets report through OTK and reject. `line` is a one-based number.                         |
 | 9  | `assetUrl(path)`                | Versioned asset URL using this plugin's owning sidecar and digest.                                                                                                                 |
 | 10 | `signal`, `onDispose(fn)`       | Mount lifetime cancellation and cleanup registration. Subscriptions are automatically detached.                                                                                    |
+| 11 | `task()`                        | Current `{ sidecarId, taskID, name, directory, projectKey }`, or `undefined`. Available on Task Home and inside a task member session, without requiring a selected session.       |
+| 12 | `onTaskChange(fn)`              | Subscribe to task changes; returns unsubscribe. Read the initial value with `task()`. A task from another sidecar is never exposed.                                                |
 
 Switching tabs, collapsing the panel, disabling the plugin or unmounting OTK
 aborts `signal`, removes scoped styles and runs registered cleanup plus any
@@ -239,21 +241,21 @@ Types and event shapes are defined in
 [`core/plugins/rpc.ts`](../core/plugins/rpc.ts). These are the complete context
 members:
 
-| #  | Member                                                    | Behavior                                                                                                                                                                                                    |
-| -- | --------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 1  | `pluginId`, `source`                                      | Read-only host-assigned identity.                                                                                                                                                                           |
-| 2  | `hooks.on(name, handler)`                                 | Register a sync or async handler for a declared hook; returns an unsubscribe function. Undeclared hooks throw.                                                                                              |
-| 3  | `controls.setTooltipMeta(controlID, sessionID, meta)`     | `Promise<void>`; `meta` is `{ lastPingAt?: number }` with a finite numeric timestamp, or `null` to clear. Only declared control IDs are accepted. Metadata is an in-memory projection, not durable storage. |
-| 4  | `sessionData.get(sessionID)`                              | Resolves to `{ value, revision }` or `null`.                                                                                                                                                                |
-| 5  | `sessionData.set(sessionID, value, options?)`             | Replaces the session's entire JSON value. `options` may contain `expectedRevision`. Resolves to `{ ok: true, revision }` or `{ ok: false, code: "conflict" }`.                                              |
-| 6  | `actions.commitStopDecision(input)`                       | Atomically commits session state and an optional prompt against a live settled occurrence; see below.                                                                                                       |
-| 7  | `diagnostics.warn(message)`                               | `Promise<void>`; host diagnostics redact paths and likely secrets, sanitize text and truncate it to 256 characters. Do not send sensitive data.                                                             |
-| 8  | `timers.setTimeout(fn, ms)`, `timers.setInterval(fn, ms)` | Managed sync or async callbacks; each returns a cancellation function. A rejected timer callback reports worker failure.                                                                                    |
-| 9  | `register(disposer)`                                      | Registers a sync or async cleanup function; returns nothing. Returning a function from `activate` is not a cleanup registration.                                                                            |
-| 10 | `renderers.register(id, handler)`                         | Register a render request handler; returns an unsubscribe function.                                                                                                                                         |
-| 11 | `panel.handle(method, handler)`                           | Register a panel request handler; returns an unsubscribe function.                                                                                                                                          |
-| 12 | `tools.register(name, handler)`                           | Register a tool request handler; returns an unsubscribe function.                                                                                                                                           |
-| 13 | `data.global`, `data.project(projectKey)`                 | Shared scoped JSON storage; see below.                                                                                                                                                                      |
+| #  | Member                                                         | Behavior                                                                                                                                                                                                    |
+| -- | -------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1  | `pluginId`, `source`                                           | Read-only host-assigned identity.                                                                                                                                                                           |
+| 2  | `hooks.on(name, handler)`                                      | Register a sync or async handler for a declared hook; returns an unsubscribe function. Undeclared hooks throw.                                                                                              |
+| 3  | `controls.setTooltipMeta(controlID, sessionID, meta)`          | `Promise<void>`; `meta` is `{ lastPingAt?: number }` with a finite numeric timestamp, or `null` to clear. Only declared control IDs are accepted. Metadata is an in-memory projection, not durable storage. |
+| 4  | `sessionData.get(sessionID)`                                   | Resolves to `{ value, revision }` or `null`.                                                                                                                                                                |
+| 5  | `sessionData.set(sessionID, value, options?)`                  | Replaces the session's entire JSON value. `options` may contain `expectedRevision`. Resolves to `{ ok: true, revision }` or `{ ok: false, code: "conflict" }`.                                              |
+| 6  | `actions.commitStopDecision(input)`                            | Atomically commits session state and an optional prompt against a live settled occurrence; see below.                                                                                                       |
+| 7  | `diagnostics.warn(message)`                                    | `Promise<void>`; host diagnostics redact paths and likely secrets, sanitize text and truncate it to 256 characters. Do not send sensitive data.                                                             |
+| 8  | `timers.setTimeout(fn, ms)`, `timers.setInterval(fn, ms)`      | Managed sync or async callbacks; each returns a cancellation function. A rejected timer callback reports worker failure.                                                                                    |
+| 9  | `register(disposer)`                                           | Registers a sync or async cleanup function; returns nothing. Returning a function from `activate` is not a cleanup registration.                                                                            |
+| 10 | `renderers.register(id, handler)`                              | Register a render request handler; returns an unsubscribe function.                                                                                                                                         |
+| 11 | `panel.handle(method, handler)`                                | Register a panel request handler; returns an unsubscribe function.                                                                                                                                          |
+| 12 | `tools.register(name, handler)`                                | Register `(args, toolCtx) => result` for a declared agent tool; returns an unsubscribe function.                                                                                                            |
+| 13 | `data.global`, `data.project(projectKey)`, `data.task(taskID)` | Shared scoped JSON storage; see below.                                                                                                                                                                      |
 
 Session data is private to `otk-plugin:<source>:<id>`, with one record per
 session. JSON-serialized values are limited to 16 KiB. Revision zero means no
@@ -343,9 +345,10 @@ rendered blocks or exact code lines. Theme changes propagate into embedded
 previews and diagrams. Disabling the plugin restores raw Source and new-tab
 responses; an explicit Source selection survives re-enabling.
 
-Each handler receives one input value and may return a value or a promise. Names
-must be nonempty and unique within each kind; duplicate registration throws.
-Unsubscribing removes only that registration.
+Panel and renderer handlers receive one input value; tool handlers receive
+`(args, toolCtx)`. All may return a value or a promise. Names must be nonempty
+and unique within each kind; duplicate registration throws. Unsubscribing
+removes only that registration.
 
 ```js
 export function activate(ctx) {
@@ -385,11 +388,13 @@ at most 64 keys and clears on digest change or policy restart.
 
 ## Shared scoped data
 
-`ctx.data.global` and `ctx.data.project(projectKey)` expose the same methods.
-They are private to `(source, pluginId)` but shared across the plugin's handlers
-and sessions. A project key is an explicit plugin-selected string, not an
-implicit selected session. Keys must be nonempty, at most 200 characters, with
-no NUL; project keys allow at most 512 characters with the same constraints.
+`ctx.data.global`, `ctx.data.project(projectKey)` and `ctx.data.task(taskID)`
+expose the same methods. They are private to `(source, pluginId)` but shared
+across the plugin's handlers and sessions. A project key is an explicit
+plugin-selected string, not an implicit selected session. Keys must be nonempty,
+at most 200 characters, with no NUL and well-formed UTF-16 (`isWellFormed()`).
+Project keys and task IDs allow at most 512 characters with the same
+constraints.
 
 | # | Method                                   | Result                                                                                              |
 | - | ---------------------------------------- | --------------------------------------------------------------------------------------------------- |
@@ -414,8 +419,9 @@ operation order and contain `{ key, op: "set", revision }` or
 entire batch unchanged.
 
 Storage uses the existing `plugin_storage` table: `data:global:<key>` or
-`data:project:<encodeURIComponent(projectKey)>:<key>`. Permanent session
-deletion touches only `session:` keys, never this shared data.
+`data:project:<encodeURIComponent(projectKey)>:<key>` or
+`data:task:<encodeURIComponent(taskID)>:<key>`. Permanent session deletion
+touches only `session:` keys, never this shared data.
 
 Successful sets, actual deletes and mutating batches publish invalidations only
 after commit. A batch emits one invalidation, not one per key. No-op deletes,
@@ -500,7 +506,7 @@ are for OTK clients, not additional methods on worker `ctx`:
 | 3 | `plugins.control.set`    | `{ source, pluginId, controlId, sessionID, on, expectedRevision? }` -> same identity/choice plus `revision`, without `expectedRevision`. Conflicts are RPC errors.                                          |
 | 4 | `plugins.snapshot` frame | Catalog snapshot plus `t: "plugins.snapshot"`. Summaries contain identity, display metadata, enabled/policy revision, override/approval flags, capabilities, declarations, status and optional `lastError`. |
 | 5 | `plugins.controls` frame | `{ t: "plugins.controls", sessionID: string \| null, catalogRevision, controls }`; each state contains identity, `revision`, `on`, `visible`, `status`, optional `lastPingAt`.                              |
-| 6 | `plugins.data` frame     | `{ t: "plugins.data", source, pluginId, scope, revision }`; scope is `{ kind: "global" }` or `{ kind: "project", projectKey }`.                                                                             |
+| 6 | `plugins.data` frame     | `{ t: "plugins.data", source, pluginId, scope, revision }`; scope is `{ kind: "global" }`, `{ kind: "project", projectKey }` or `{ kind: "task", taskID }`.                                                 |
 
 The client plugin model exposes `onDataChanged(listener)`, returning an
 unsubscribe function. Listeners receive `plugins.data` frames and
@@ -542,3 +548,343 @@ metadata and atomic stop decisions, see
 [`core/plugins/`](../core/plugins/); manifest validation is in `manifest.ts`,
 approval/staging in `catalog.ts`, lifecycle in `host.ts`/`worker-entry.ts`, and
 decision fencing in `supervision-bridge.ts`/`worker-actions.ts`.
+
+## Agent tools and skills
+
+Declare `tools` and register each handler in `activate(ctx)`. A nonempty tools
+array requires `runtime.server`. Skills do not require a Worker: OTK serves
+their approved installation bytes directly.
+
+| # | Declaration         | Validation                                                                                                                                                                                                                |
+| - | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 1 | `tools`             | Optional array, at most 32 unique names matching `^[a-z][a-z0-9_-]{0,47}$`. The combined `otk_<pluginId>_<name>` length must not exceed 64.                                                                               |
+| 2 | Tool `description`  | Required printable ASCII, 1..512 characters.                                                                                                                                                                              |
+| 3 | Tool `inputSchema`  | Required plain JSON object with `type: "object"`, at most 16 KiB UTF-8.                                                                                                                                                   |
+| 4 | Tool `readOnlyHint` | Optional boolean, default false. An annotation, not an authorization boundary.                                                                                                                                            |
+| 5 | `skills`            | Optional array, at most 8 unique names matching the plugin ID pattern.                                                                                                                                                    |
+| 6 | Skill `path`        | Contained relative directory, at most 200 printable ASCII characters. No empty, `.` or `..` segments, trailing slash, backslash, `:`, `%`, `?` or `#`.                                                                    |
+| 7 | `SKILL.md`          | Required valid UTF-8, at most 64 KiB, starting with YAML frontmatter whose `name` matches the declaration and whose nonempty `description` is at most 512 characters. Companion files are captured with the installation. |
+
+Tool handlers receive trusted context:
+
+```ts
+interface ToolContext {
+  sessionID?: string; // OTK-qualified session identity, not a native ID
+  taskID?: string;
+  taskName?: string;
+  directory: string; // Native session location
+  projectKey: string; // Project storage identity, matching panel project context
+  instanceID: string; // Owning host/container harness instance
+}
+```
+
+Tools without session attribution omit the optional fields; never assume a task
+exists. Return JSON, text, or
+`{ content: [{ type: "text", text: "..." }], isError?: boolean }`. Thrown errors
+become bounded `isError: true` results. Calls use the shared Worker FIFO and a
+600-second dequeue timeout; cancellation fences later host effects but cannot
+undo committed writes.
+
+On OpenCode V2, OTK attaches one server named `otk-<pluginId>` per demanded
+instance/directory using Client-MCP WebSockets. Opening, prompting or running a
+session creates demand. When no sessions remain active or subscribed, the
+attachment expires after five minutes. Disable removes it immediately. Worker
+recovery keeps the attachment stable; tool calls return
+`Plugin is restarting; retry shortly.` until it recovers. Native location
+reloads reconnect automatically. Harnesses without tool-host support do not
+receive agent tools; their panels and storage still work.
+
+OpenCode exposes the server as a Code Mode namespace, for example
+`tools["otk-ticketing"].ticket_create(...)`. Native direct tool naming preserves
+the hyphen in `otk-ticketing_ticket_create`; callers should use the tool names
+advertised by their runtime rather than constructing them.
+
+OTK includes skill names/descriptions in MCP `initialize.instructions` and
+automatically adds a read-only `read_skill({ name, file? })` tool unless the
+plugin declared its own. The default file is `SKILL.md`. Companion paths are
+relative to that skill directory; traversal, unknown files and invalid UTF-8 are
+rejected. This works with host and container V2 sessions without editing
+`opencode.jsonc`, enabling experimental flags or restarting the native service.
+These skills are delivered through MCP, not OpenCode's native `/skills` menu.
+
+## Complete Ticketing plugin example
+
+Create these files in `<state-dir>/plugins/ticketing/`, restart OTK to discover
+the directory, then enable **Ticketing** in Settings > Plugins to approve its
+digest. After any edit, enable it again to approve the changed tree.
+
+### `manifest.json`
+
+```json
+{
+  "manifestVersion": 1,
+  "id": "ticketing",
+  "name": "Ticketing",
+  "version": "1.0.0",
+  "description": "A project board shared by people and agents.",
+  "license": "MIT",
+  "runtime": { "server": "service.js", "client": "panel.js" },
+  "ui": {
+    "panels": [{
+      "id": "board",
+      "title": "Tickets",
+      "icon": "ticket.svg",
+      "styles": "panel.css"
+    }]
+  },
+  "tools": [
+    {
+      "name": "ticket_create",
+      "description": "Create a project ticket.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "body": { "type": "string" }
+        },
+        "required": ["title"]
+      }
+    },
+    {
+      "name": "ticket_list",
+      "description": "List project tickets.",
+      "readOnlyHint": true,
+      "inputSchema": { "type": "object" }
+    },
+    {
+      "name": "ticket_update",
+      "description": "Update a ticket status.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["open", "in_progress", "review", "done"]
+          }
+        },
+        "required": ["id", "status"]
+      }
+    }
+  ],
+  "skills": [{ "name": "ticketing", "path": "skills/ticketing" }]
+}
+```
+
+### `service.js`
+
+The shared functions serve both the panel and agent tools. Ticket allocation
+atomically increments a counter and creates the ticket; concurrent updates never
+overwrite another writer.
+
+```js
+export function activate(ctx) {
+  async function createTicket(projectKey, { title, body = "" }) {
+    if (typeof title !== "string" || !title.trim()) {
+      throw new Error("A ticket title is required");
+    }
+    const store = ctx.data.project(projectKey);
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const counter = await store.get("meta:seq");
+      const next = (counter?.value ?? 0) + 1;
+      const ticket = { id: `T-${next}`, title, body, status: "open" };
+      const saved = await store.batch([
+        {
+          op: "set",
+          key: "meta:seq",
+          value: next,
+          expectedRevision: counter?.revision ?? 0,
+        },
+        {
+          op: "set",
+          key: `ticket:${ticket.id}`,
+          value: ticket,
+          expectedRevision: 0,
+        },
+      ]);
+      if (saved.ok) return ticket;
+    }
+    throw new Error("Tickets changed concurrently; retry");
+  }
+  async function listTickets(projectKey) {
+    return (await ctx.data.project(projectKey).list("ticket:", 500)).map((
+      row,
+    ) => row.value);
+  }
+  async function updateTicket(projectKey, { id, status }) {
+    if (!["open", "in_progress", "review", "done"].includes(status)) {
+      throw new Error("Invalid status");
+    }
+    const store = ctx.data.project(projectKey);
+    const current = await store.get(`ticket:${id}`);
+    if (!current) throw new Error("Ticket not found");
+    const ticket = { ...current.value, status };
+    const saved = await store.set(`ticket:${id}`, ticket, {
+      expectedRevision: current.revision,
+    });
+    if (!saved.ok) throw new Error("Ticket changed concurrently; retry");
+    return ticket;
+  }
+  ctx.panel.handle("list", ({ projectKey }) => listTickets(projectKey));
+  ctx.panel.handle(
+    "create",
+    ({ projectKey, ...input }) => createTicket(projectKey, input),
+  );
+  ctx.panel.handle(
+    "update",
+    ({ projectKey, ...input }) => updateTicket(projectKey, input),
+  );
+  ctx.tools.register(
+    "ticket_create",
+    (args, toolCtx) => createTicket(toolCtx.projectKey, args),
+  );
+  ctx.tools.register(
+    "ticket_list",
+    (_args, toolCtx) => listTickets(toolCtx.projectKey),
+  );
+  ctx.tools.register(
+    "ticket_update",
+    (args, toolCtx) => updateTicket(toolCtx.projectKey, args),
+  );
+}
+```
+
+### `panel.js`
+
+This example deliberately keeps typed titles when switching projects or when a
+request fails. Successful submission clears only the submitted title; later
+edits remain intact. Disposal does not discard the saved browser draft.
+
+```js
+export function mountPanel(root, ctx) {
+  const draftKey = `ticketing:${ctx.source}:draft`;
+  const title = document.createElement("input");
+  title.placeholder = "Ticket title";
+  title.setAttribute("aria-label", "Ticket title");
+  title.value = localStorage.getItem(draftKey) ?? "";
+  title.oninput = () => localStorage.setItem(draftKey, title.value);
+  const create = document.createElement("button");
+  create.textContent = "Create ticket";
+  const status = document.createElement("output");
+  const list = document.createElement("div");
+  root.append(title, create, status, list);
+  let generation = 0;
+  function failed(error) {
+    if (!ctx.signal.aborted) status.textContent = error.message;
+  }
+  async function refresh() {
+    const version = ++generation;
+    const project = ctx.project();
+    list.replaceChildren();
+    if (!project) {
+      status.textContent = "Select a project to view tickets.";
+      return;
+    }
+    status.textContent = "Loading tickets...";
+    const tickets = await ctx.call("list", { projectKey: project.projectKey });
+    if (ctx.signal.aborted || version !== generation) return;
+    status.textContent = tickets.length ? "" : "No tickets yet.";
+    list.replaceChildren(...tickets.map((ticket) => {
+      const row = document.createElement("div");
+      row.className = "ticketing-row";
+      const label = document.createElement("span");
+      label.textContent = `${ticket.id}: ${ticket.title}`;
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", `Status for ${ticket.id}`);
+      for (const value of ["open", "in_progress", "review", "done"]) {
+        const option = document.createElement("option");
+        option.value = value;
+        option.textContent = value;
+        select.append(option);
+      }
+      select.value = ticket.status;
+      select.onchange = () => {
+        ctx.call("update", {
+          projectKey: project.projectKey,
+          id: ticket.id,
+          status: select.value,
+        })
+          .then(refresh).catch(failed);
+      };
+      row.append(label, select);
+      return row;
+    }));
+  }
+  create.onclick = async () => {
+    const project = ctx.project();
+    if (!project) return;
+    const submitted = title.value;
+    create.disabled = true;
+    try {
+      await ctx.call("create", {
+        projectKey: project.projectKey,
+        title: submitted,
+      });
+      if (title.value === submitted) {
+        title.value = "";
+        localStorage.removeItem(draftKey);
+      }
+      await refresh();
+    } catch (error) {
+      failed(error);
+    } finally {
+      create.disabled = false;
+    }
+  };
+  ctx.onProjectChange(() => refresh().catch(failed));
+  ctx.onDataChanged(() => refresh().catch(failed));
+  refresh().catch(failed);
+}
+```
+
+### `panel.css`
+
+```css
+.ticketing-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+  padding: var(--space-2);
+  border-bottom: 1px solid var(--otk-border);
+  color: var(--otk-fg);
+}
+```
+
+### `ticket.svg`
+
+```svg
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <path fill="none" stroke="currentColor" stroke-width="2"
+        d="M4 5h16v5a2 2 0 0 0 0 4v5H4v-5a2 2 0 0 0 0-4V5Z"/>
+</svg>
+```
+
+### `skills/ticketing/SKILL.md`
+
+```markdown
+---
+name: ticketing
+description: Create and maintain project tickets while doing work.
+---
+
+Load the board with ticket_list before choosing work. Create a ticket with
+ticket_create before starting new work. Set its status to in_progress, then
+review, and finally done after verification. Never invent completion. Use
+read_skill with file "references/statuses.md" for status definitions.
+```
+
+### `skills/ticketing/references/statuses.md`
+
+```markdown
+# Ticket statuses
+
+open: not started. in_progress: currently being worked on. review: awaiting
+review or final verification. done: completed and verified.
+```
+
+To keep additional task-specific state, use `ctx.data.task(toolCtx.taskID)` when
+`taskID` exists. Browser panels can obtain the same ID from `ctx.task()` or
+`ctx.session()?.taskID` and pass it to their server handlers. Writes to either
+project or task storage publish `plugins.data`, so the open board refreshes
+after agent calls just as it does after human actions.
