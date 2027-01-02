@@ -4,9 +4,13 @@ import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import {
   DigestDb,
+  digestMigrations,
+  DigestStore,
   OtkDb,
+  SharedCheckpointRegistry,
   StorageAvailability,
   StorageFailure,
+  WRITER_AUTOCHECKPOINT_BACKSTOP,
 } from "@otk/store";
 import { test } from "../../../tests/support/resources.ts";
 import {
@@ -135,6 +139,7 @@ test("resolveCheckpointConfig fills defaults and rejects invalid bounds", () => 
   assertEquals(DEFAULT_JOURNAL_SIZE_LIMIT_BYTES, 67_108_864);
   assertEquals(DEFAULT_IDLE_TRUNCATE_MS, 500);
   assertEquals(resolveCheckpointConfig(), {
+    allowOnlineTruncate: false,
     checkpointFrames: DEFAULT_CHECKPOINT_FRAMES,
     truncateFrames: DEFAULT_TRUNCATE_FRAMES,
     journalSizeLimitBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
@@ -151,6 +156,7 @@ test("resolveCheckpointConfig fills defaults and rejects invalid bounds", () => 
       idleTruncateMs: 250,
     }),
     {
+      allowOnlineTruncate: false,
       checkpointFrames: 250,
       truncateFrames: DEFAULT_TRUNCATE_FRAMES,
       journalSizeLimitBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
@@ -184,8 +190,8 @@ test("resolveCheckpointConfig fills defaults and rejects invalid bounds", () => 
   );
 });
 
-test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay defer TRUNCATE until idle", () => {
-  const cfg = resolveCheckpointConfig();
+test("opt-in evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay defer TRUNCATE until idle", () => {
+  const cfg = resolveCheckpointConfig({ allowOnlineTruncate: true });
 
   // Below checkpoint threshold with NOOP support.
   const quiet = { busy: 0, log: 900, checkpointed: 200, walBytes: 4_000_000 };
@@ -301,6 +307,78 @@ test("evaluateCheckpointAction, shouldTruncateWal and nextIdleRetryDelay defer T
   assertEquals(nextIdleRetryDelay(highBytes, cfg, 1, true), 25);
 });
 
+test("PASSIVE-only policy skips completed oversized WALs and tiny commits without idle spin", () => {
+  const config = resolveCheckpointConfig();
+  for (
+    const state of [
+      {
+        busy: 0,
+        log: 5000,
+        checkpointed: 5000,
+        walBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+      },
+      {
+        busy: 1,
+        log: 40000,
+        checkpointed: 40000,
+        walBytes: DEFAULT_BACKPRESSURE_BYTES,
+      },
+      { busy: 0, log: 10, checkpointed: 0, walBytes: 50_000 },
+    ]
+  ) {
+    assertEquals(
+      evaluateCheckpointAction(state, config, true, false).runPassive,
+      false,
+    );
+    assertEquals(nextIdleRetryDelay(state, config, 0, false), undefined);
+    assertEquals(nextIdleRetryDelay(state, config, 0, true), undefined);
+    assertEquals(shouldTruncateWal(state, config, true), false);
+    assertEquals(
+      evaluateCheckpointAction(state, config, true, true).runPassive,
+      true,
+    );
+  }
+  const pinned = {
+    busy: 0,
+    log: 5000,
+    checkpointed: 1000,
+    walBytes: 20_000_000,
+  };
+  assertEquals(nextIdleRetryDelay(pinned, config, 0, false), DEFAULT_IDLE_MS);
+  assertEquals(
+    nextIdleRetryDelay(pinned, config, config.maxIdleRetries, true),
+    undefined,
+  );
+  assertEquals(nextIdleRetryDelay({ ...pinned, log: 40000 }, config, 0), 25);
+  assertEquals(
+    nextIdleRetryDelay(
+      { busy: 1, log: 10, checkpointed: 0, walBytes: 0 },
+      config,
+      0,
+    ),
+    DEFAULT_IDLE_MS,
+  );
+  const oversizedPinned = {
+    ...pinned,
+    walBytes: DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+  };
+  assertEquals(
+    shouldTruncateWal(
+      oversizedPinned,
+      { ...config, allowOnlineTruncate: true },
+      true,
+    ),
+    false,
+  );
+  assertEquals(
+    shouldTruncateWal({ ...oversizedPinned, checkpointed: 5000 }, {
+      ...config,
+      allowOnlineTruncate: true,
+    }, true),
+    true,
+  );
+});
+
 test("openCheckpointConnection enforces WAL mode, mmap_size=0 and journal_size_limit=64MiB", async () => {
   const root = await fixture();
   const deletePath = join(root, "delete.db");
@@ -349,7 +427,7 @@ test("OtkDb enables background checkpointing by default while DigestDb requires 
     assertEquals(
       otk.connection.prepare("PRAGMA wal_autocheckpoint").get()!
         .wal_autocheckpoint,
-      0,
+      WRITER_AUTOCHECKPOINT_BACKSTOP,
     );
     assertEquals(digest.checkpointer, undefined);
     assert(
@@ -416,6 +494,7 @@ test("checkpoint worker defers TRUNCATE until genuine idle and truncates on drai
   const db = new OtkDb(root, [], {
     busyms: 5000,
     checkpoint: {
+      allowOnlineTruncate: true,
       checkpointFrames: 40,
       truncateFrames: 80,
       idleMs: 25,
@@ -467,7 +546,7 @@ test("checkpoint worker defers TRUNCATE until genuine idle and truncates on drai
   }
 });
 
-test("concurrent reader pins WAL safely while writer commits succeed and idle retry truncates after release", async () => {
+test("concurrent reader pins WAL safely while writer commits succeed and idle PASSIVE catches up after release", async () => {
   const root = await fixture();
   const db = new OtkDb(root, [], {
     busyms: 5000,
@@ -516,13 +595,24 @@ test("concurrent reader pins WAL safely while writer commits succeed and idle re
       81,
     );
 
-    // Release reader; the worker's idle retry must truncate WAL automatically without new commits.
+    // Release reader; idle PASSIVE catches up without truncating online.
     reader.exec("COMMIT");
     reader.close();
     reader = undefined;
 
-    await waitFor(() => walFileSize(root) === 0, 4000, 20);
-    assertEquals(walFileSize(root), 0);
+    await waitFor(
+      () => {
+        const row = db.connection.prepare("PRAGMA wal_checkpoint(NOOP)").get()!;
+        return Number(row.checkpointed) >= Number(row.log);
+      },
+      4000,
+      20,
+    );
+    const caughtUp = await db.checkpointer!.check(false);
+    assertEquals(caughtUp.stats.truncateCalls, 0);
+    assert(walFileSize(root) > 0);
+    const drained = await db.drainCheckpoints();
+    assertEquals(drained!.walBytes, 0);
   } finally {
     if (reader) {
       try {
@@ -857,7 +947,7 @@ test("OtkDb restores PRAGMA wal_autocheckpoint=1000 and notifies observerError w
     assertEquals(
       db.connection.prepare("PRAGMA wal_autocheckpoint").get()!
         .wal_autocheckpoint,
-      0,
+      WRITER_AUTOCHECKPOINT_BACKSTOP,
     );
     // Switch journal_mode before lazy worker spawn so real checkpoint-worker init fails.
     db.connection.exec("PRAGMA journal_mode=DELETE");
@@ -874,6 +964,260 @@ test("OtkDb restores PRAGMA wal_autocheckpoint=1000 and notifies observerError w
     );
     assertEquals(observed.length, 1);
   } finally {
+    await db.close();
+  }
+});
+
+test("same-file connections share a checkpoint worker and release each lease only once", async () => {
+  assertEquals(WRITER_AUTOCHECKPOINT_BACKSTOP, 20_000);
+  const root = await fixture();
+  const first = new OtkDb(root, [], { busyms: 0 });
+  const second = new OtkDb(join(root, "."), [], { busyms: 0 });
+  try {
+    assertEquals(first.checkpointer, second.checkpointer);
+    await first.checkpointer!.ready();
+    const released = first.drainCheckpoints();
+    assertEquals(first.drainCheckpoints(), released);
+    assertEquals(await released, undefined);
+    await first.close();
+    assertEquals(second.checkpointer!.isClosed, false);
+    second.transaction(() =>
+      second.connection.exec("CREATE TABLE retained(value)")
+    );
+    await second.checkpointer!.check(true);
+    const last = second.drainCheckpoints();
+    assertEquals(second.drainCheckpoints(), last);
+    assert((await last) !== undefined);
+    assertEquals(second.checkpointer!.isClosed, true);
+  } finally {
+    await first.close();
+    await second.close();
+  }
+});
+
+test("digest deletion and resurrection notify the checkpoint owner after committing", async () => {
+  const db = new DigestDb(await fixture(), [digestMigrations], {
+    busyms: 0,
+    backgroundCheckpoint: true,
+  });
+  const store = new DigestStore(db);
+  const notifications: (number | null)[] = [];
+  const checkpointer = db.checkpointer!;
+  const notify = checkpointer.notifyCommit;
+  try {
+    db.connection.exec(`INSERT INTO digest_sessions
+      (id,provider,directory,project_id,title,time_created,time_updated,archived,state)
+      VALUES ('one','fixture','/p','p','One',1,2,0,'ready')`);
+    checkpointer.notifyCommit = function recordCommittedDeletion() {
+      assertEquals(db.connection.isTransaction, false);
+      notifications.push(store.summary(["one"])[0].deleted_at);
+    };
+    store.markDeleted(["one"], 123, "provider");
+    store.resurrect(["one"]);
+    assertEquals(notifications, [123, null]);
+    assertEquals(store.summary(["one"])[0].state, "digesting");
+  } finally {
+    checkpointer.notifyCommit = notify;
+    await db.close();
+  }
+});
+
+test("constructor failure releases its checkpoint lease even when database cleanup throws", async () => {
+  const root = await fixture();
+  const original = new Error("registration failed");
+  class FailedAvailability extends StorageAvailability {
+    override register(): ReturnType<StorageAvailability["register"]> {
+      throw original;
+    }
+  }
+  const acquire = SharedCheckpointRegistry.prototype.acquire;
+  const close = DatabaseSync.prototype.close;
+  let owned: WalCheckpointController | undefined;
+  try {
+    SharedCheckpointRegistry.prototype.acquire = function captureLease(
+      ...args
+    ) {
+      const lease = acquire.apply(this, args);
+      owned = lease.controller;
+      return lease;
+    };
+    DatabaseSync.prototype.close = function closeThenFail() {
+      close.call(this);
+      throw new Error("cleanup failed");
+    };
+    assertEquals(
+      assertThrows(() =>
+        new OtkDb(root, [], {
+          busyms: 0,
+          availability: new FailedAvailability(),
+        })
+      ),
+      original,
+    );
+  } finally {
+    SharedCheckpointRegistry.prototype.acquire = acquire;
+    DatabaseSync.prototype.close = close;
+  }
+  assert(owned);
+  assertEquals(owned.isClosed, true);
+  const reopened = new OtkDb(root, [], { busyms: 0 });
+  try {
+    assert(reopened.checkpointer !== owned);
+    await reopened.checkpointer!.ready();
+  } finally {
+    await reopened.close();
+  }
+});
+
+test("SharedCheckpointRegistry rejects invalid options without leaking refs and diagnoses conflicts", async () => {
+  const registry = new SharedCheckpointRegistry();
+  const path = join(await fixture(), "otk.db");
+  const first = registry.acquire(path, { checkpointFrames: 42 });
+  assertThrows(
+    () => registry.acquire(path, { checkpointFrames: 0 }),
+    TypeError,
+  );
+  const messages: string[] = [];
+  const second = registry.acquire(
+    path,
+    { checkpointFrames: 43 },
+    (message) => messages.push(message),
+  );
+  assertEquals(second.controller, first.controller);
+  assertEquals(second.controller.config.checkpointFrames, 42);
+  assertEquals(messages, [
+    `WAL checkpoint config conflict for ${path}: reusing active owner config`,
+  ]);
+  await second.release();
+  await first.release();
+  assertEquals(first.controller.isClosed, true);
+  const next = registry.acquire(path, { checkpointFrames: 43 });
+  assert(next.controller !== first.controller);
+  assertEquals(next.controller.config.checkpointFrames, 43);
+  await next.release();
+});
+
+test("SharedCheckpointRegistry keeps identical callback leases independent and failure eviction identity-safe", async () => {
+  const registry = new SharedCheckpointRegistry();
+  const path = join(await fixture(), "not-wal.db");
+  const raw = new DatabaseSync(path);
+  raw.close();
+  let failures = 0;
+  const onError = () => {
+    failures++;
+  };
+  const first = registry.acquire(path, undefined, undefined, onError);
+  const second = registry.acquire(path, undefined, undefined, onError);
+  await first.release();
+  await assertRejects(
+    () => second.controller.ready(),
+    Error,
+    "expected journal_mode=wal",
+  );
+  assertEquals(failures, 1);
+  const fresh = registry.acquire(path);
+  assert(fresh.controller !== second.controller);
+  await second.release();
+  const sameFresh = registry.acquire(path);
+  assertEquals(sameFresh.controller, fresh.controller);
+  await fresh.release();
+  assertEquals(sameFresh.controller.isClosed, false);
+  await sameFresh.release();
+});
+
+test("worker failure restores every connection's autocheckpoint even when one observer throws", async () => {
+  const root = await fixture();
+  const observed: string[] = [];
+  const first = new OtkDb(root, [], {
+    busyms: 0,
+    observerError() {
+      observed.push("first");
+      throw new Error("observer failed");
+    },
+  });
+  const second = new OtkDb(root, [], {
+    busyms: 0,
+    observerError() {
+      observed.push("second");
+    },
+  });
+  let reopened: OtkDb | undefined;
+  try {
+    const NativeWorker = globalThis.Worker;
+    const started: Worker[] = [];
+    let ready: ReturnType<WalCheckpointController["ready"]>;
+    try {
+      globalThis.Worker = class ObservedCheckpointWorker extends NativeWorker {
+        constructor(specifier: string | URL, options?: WorkerOptions) {
+          super(specifier, options);
+          started.push(this);
+        }
+      };
+      ready = first.checkpointer!.ready();
+    } finally {
+      globalThis.Worker = NativeWorker;
+    }
+    await ready;
+    assertEquals(started.length, 1);
+    started[0].onerror!(
+      new ErrorEvent("error", { message: "checkpoint crash" }),
+    );
+    assertEquals(first.checkpointer!.isClosed, true);
+    assertEquals(observed, ["first", "second"]);
+    for (const db of [first, second]) {
+      assertEquals(
+        db.connection.prepare("PRAGMA wal_autocheckpoint").get()!
+          .wal_autocheckpoint,
+        FALLBACK_WAL_AUTOCHECKPOINT,
+      );
+      assertEquals(db.availability.status().degraded, false);
+    }
+    reopened = new OtkDb(root, [], { busyms: 0 });
+    assert(reopened.checkpointer !== first.checkpointer);
+    await first.close();
+    await second.close();
+    await reopened.checkpointer!.ready();
+    assertEquals(reopened.checkpointer!.isClosed, false);
+  } finally {
+    await first.close();
+    await second.close();
+    await reopened?.close();
+  }
+});
+
+test("PASSIVE worker skips unchanged pinned frames after zero-progress forced checks", async () => {
+  const root = await fixture();
+  const db = new OtkDb(root, [], {
+    busyms: 0,
+    checkpoint: { checkpointFrames: 1, idleMs: 10_000 },
+  });
+  let reader: DatabaseSync | undefined;
+  try {
+    db.transaction(() => db.connection.exec("CREATE TABLE pinned(value)"));
+    await db.checkpointer!.ready();
+    await db.checkpointer!.check(true);
+    reader = new DatabaseSync(join(root, "otk.db"), { readOnly: true });
+    reader.exec("BEGIN");
+    reader.prepare("SELECT count(*) FROM pinned").get();
+    db.transaction(() => db.connection.exec("INSERT INTO pinned VALUES(1)"));
+    const forced = await db.checkpointer!.check(true);
+    assert(forced.checkpointed < forced.log);
+    const again = await db.checkpointer!.check(true);
+    assertEquals(again.checkpointed, forced.checkpointed);
+    const skipped = await db.checkpointer!.check(false);
+    assertEquals(skipped.stats.passiveCalls, again.stats.passiveCalls);
+    assertEquals(skipped.stats.truncateCalls, 0);
+    db.transaction(() => db.connection.exec("INSERT INTO pinned VALUES(2)"));
+    const changed = await db.checkpointer!.check(false);
+    assert(changed.stats.passiveCalls > skipped.stats.passiveCalls);
+    reader.exec("COMMIT");
+    reader.close();
+    reader = undefined;
+    const caughtUp = await db.checkpointer!.check(true);
+    assertEquals(caughtUp.checkpointed, caughtUp.log);
+  } finally {
+    if (reader?.isTransaction) reader.exec("ROLLBACK");
+    reader?.close();
     await db.close();
   }
 });

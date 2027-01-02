@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 /** Off-thread SQLite WAL checkpoint policy, protocol and lifecycle controller. */
 import { type StorageProblem, storageProblem } from "./availability.ts";
+import { resolve } from "@std/path";
 
 export const DEFAULT_CHECKPOINT_FRAMES = 1000;
 export const DEFAULT_TRUNCATE_FRAMES = 4096;
@@ -12,6 +13,7 @@ export const DEFAULT_BACKPRESSURE_BYTES = 128 * 1024 * 1024;
 export const DEFAULT_MAX_IDLE_RETRIES = 16;
 
 export interface CheckpointConfig {
+  readonly allowOnlineTruncate: boolean;
   readonly checkpointFrames: number;
   readonly truncateFrames: number;
   readonly journalSizeLimitBytes: number;
@@ -238,6 +240,7 @@ export function resolveCheckpointConfig(
   config?: Partial<CheckpointConfig>,
 ): CheckpointConfig {
   return {
+    allowOnlineTruncate: config?.allowOnlineTruncate ?? false,
     checkpointFrames: positiveInt(
       config?.checkpointFrames,
       DEFAULT_CHECKPOINT_FRAMES,
@@ -300,8 +303,10 @@ export function evaluateCheckpointAction(
   const uncheckpointed = supportsNoop
     ? Math.max(0, state.log - state.checkpointed)
     : state.log;
-  const runPassive = force || backpressure || oversized ||
-    uncheckpointed >= config.checkpointFrames;
+  const needsWork = !supportsNoop || uncheckpointed > 0;
+  const runPassive = force ||
+    uncheckpointed >= config.checkpointFrames ||
+    ((backpressure || oversized) && (config.allowOnlineTruncate || needsWork));
   return { runPassive, backpressure, oversized, uncheckpointed };
 }
 
@@ -310,7 +315,7 @@ export function shouldTruncateWal(
   config: CheckpointConfig,
   isIdle = false,
 ): boolean {
-  if (!isIdle) return false;
+  if (!config.allowOnlineTruncate || !isIdle) return false;
   const oversized = isOversized(state.walBytes, config.journalSizeLimitBytes);
   const backpressure = isBackpressure(state, config);
   const wantsTruncate = state.log >= config.truncateFrames || oversized ||
@@ -326,15 +331,112 @@ export function nextIdleRetryDelay(
 ): number | undefined {
   const oversized = isOversized(state.walBytes, config.journalSizeLimitBytes);
   const backpressure = isBackpressure(state, config);
-  const needsRetry = backpressure || oversized ||
-    state.log >= config.truncateFrames ||
-    Math.max(0, state.log - state.checkpointed) >= config.checkpointFrames;
+  const uncheckpointed = Math.max(0, state.log - state.checkpointed);
+  const needsRetry = config.allowOnlineTruncate
+    ? backpressure || oversized ||
+      state.log >= config.truncateFrames ||
+      uncheckpointed >= config.checkpointFrames
+    : uncheckpointed > 0 && (
+      uncheckpointed >= config.checkpointFrames ||
+      backpressure ||
+      oversized ||
+      state.busy > 0
+    );
   if (!needsRetry || retriesUsed >= config.maxIdleRetries) return undefined;
-  if (!isIdle) return config.idleTruncateMs;
+  if (config.allowOnlineTruncate && !isIdle) return config.idleTruncateMs;
   return backpressure
     ? Math.max(10, Math.floor(config.idleMs / 4))
     : config.idleMs;
 }
+
+export interface CheckpointLease {
+  readonly controller: WalCheckpointController;
+  release(): Promise<CheckpointDrainResult | undefined>;
+}
+
+interface SharedCheckpointEntry {
+  controller: WalCheckpointController;
+  config: CheckpointConfig;
+  refs: number;
+  errorListeners: Map<symbol, (failure: CheckpointWorkerError) => void>;
+}
+
+/** Connections to one file borrow one process-local checkpoint owner. */
+export class SharedCheckpointRegistry {
+  readonly #entries = new Map<string, SharedCheckpointEntry>();
+
+  acquire(
+    dbPath: string,
+    config?: Partial<CheckpointConfig>,
+    diagnostic?: (message: string) => void,
+    onError?: (failure: CheckpointWorkerError) => void,
+  ): CheckpointLease {
+    const key = resolve(dbPath);
+    const requested = config === undefined
+      ? undefined
+      : resolveCheckpointConfig(config);
+    const listenerKey = onError ? Symbol() : undefined;
+    let entry = this.#entries.get(key);
+    if (entry && !entry.controller.isClosed) {
+      if (
+        requested && JSON.stringify(requested) !== JSON.stringify(entry.config)
+      ) {
+        diagnostic?.(
+          `WAL checkpoint config conflict for ${key}: reusing active owner config`,
+        );
+      }
+      entry.refs++;
+      if (listenerKey && onError) {
+        entry.errorListeners.set(listenerKey, onError);
+      }
+    } else {
+      const resolved = requested ?? resolveCheckpointConfig();
+      const created: SharedCheckpointEntry = {
+        config: resolved,
+        refs: 1,
+        errorListeners: new Map(
+          listenerKey && onError ? [[listenerKey, onError]] : [],
+        ),
+        controller: new WalCheckpointController(
+          key,
+          resolved,
+          diagnostic,
+          (failure) => {
+            if (this.#entries.get(key) === created) this.#entries.delete(key);
+            for (const listener of [...created.errorListeners.values()]) {
+              try {
+                listener(failure);
+              } catch (error) {
+                console.error("Checkpoint error listener failed", error);
+              }
+            }
+          },
+        ),
+      };
+      entry = created;
+      this.#entries.set(key, entry);
+    }
+    const acquired = entry;
+    let released: Promise<CheckpointDrainResult | undefined> | undefined;
+    return {
+      controller: acquired.controller,
+      release: () => {
+        if (released) return released;
+        if (listenerKey) acquired.errorListeners.delete(listenerKey);
+        acquired.refs--;
+        if (acquired.refs <= 0) {
+          if (this.#entries.get(key) === acquired) this.#entries.delete(key);
+          released = acquired.controller.drain();
+        } else {
+          released = Promise.resolve(undefined);
+        }
+        return released;
+      },
+    };
+  }
+}
+
+export const sharedCheckpoints = new SharedCheckpointRegistry();
 
 /** Coalesced controller for one background WAL checkpoint worker. */
 export class WalCheckpointController {

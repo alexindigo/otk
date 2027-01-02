@@ -364,14 +364,18 @@ export class DigestStore implements DigestPersistence {
     how: "otk" | "provider",
   ): void {
     validate({ at });
-    this.db.connection.prepare(
-      "UPDATE digest_sessions SET deleted_at=coalesce(deleted_at,?),deleted_how=coalesce(deleted_how,?),revision=revision+1 WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL",
-    ).run(at, how, JSON.stringify(ids));
+    this.transaction(() => {
+      this.db.connection.prepare(
+        "UPDATE digest_sessions SET deleted_at=coalesce(deleted_at,?),deleted_how=coalesce(deleted_how,?),revision=revision+1 WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NULL",
+      ).run(at, how, JSON.stringify(ids));
+    });
   }
   resurrect(ids: readonly string[]): void {
-    this.db.connection.prepare(
-      "UPDATE digest_sessions SET deleted_at=NULL,deleted_how=NULL,state='digesting',revision=revision+1 WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NOT NULL",
-    ).run(JSON.stringify(ids));
+    this.transaction(() => {
+      this.db.connection.prepare(
+        "UPDATE digest_sessions SET deleted_at=NULL,deleted_how=NULL,state='digesting',revision=revision+1 WHERE id IN (SELECT value FROM json_each(?)) AND deleted_at IS NOT NULL",
+      ).run(JSON.stringify(ids));
+    });
   }
   transaction<T>(run: () => T): T {
     // A sink's outer baseline/summary transaction owns commit when present.
