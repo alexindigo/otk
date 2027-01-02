@@ -1,5 +1,11 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertMatch,
+  assertRejects,
+  assertThrows,
+} from "@std/assert";
 import type {
   Adapter,
   AdapterCapabilities,
@@ -106,6 +112,82 @@ Deno.test("host forwards optional agent tool hosting and closes its handles on d
   handle.update({ tools: [] });
   assertEquals(closes, 1);
   assertEquals(updates.length, 1);
+});
+
+Deno.test("tool host identity follows placement lifetime, not connection notifications", async () => {
+  let place = environment;
+  const handles: {
+    input: import("@otk/contract").ToolHostAttachmentInput;
+    closed: number;
+  }[] = [];
+  const signals: AbortSignal[] = [];
+  const f = fixture(undefined, true, () => place, {
+    "tools.host": {
+      attach(input) {
+        const row = { input, closed: 0 };
+        handles.push(row);
+        return {
+          update() {},
+          close() {
+            row.closed++;
+          },
+        };
+      },
+    },
+  });
+  await f.harness.core.start(f.sink);
+  try {
+    const host = f.harness.core.toolHost!;
+    const input: Parameters<typeof host.attach>[0] = {
+      directory: "/work",
+      serverName: "otk-example",
+      serverVersion: "1",
+      tools: [],
+      call(_name, _args, _context, signal) {
+        signals.push(signal);
+        return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+      },
+    };
+    const handle = host.attach(input);
+    await handles[0].input.call(
+      "echo",
+      {},
+      { sessionID: id, directory: "/work" },
+      new AbortController().signal,
+    );
+    f.reporter.status({ state: "reconnecting" });
+    f.reporter.status({ state: "connected" });
+    await f.harness.placeChanged();
+    assert(f.harness.core.toolHost === host);
+    assertEquals(handles[0].closed, 0);
+    assertEquals(signals[0].aborted, false);
+
+    place = { ...environment, epoch: environment.epoch + 1 };
+    const changing = f.harness.placeChanged();
+    assertEquals(f.harness.core.toolHost, undefined);
+    assertEquals(handles[0].closed, 1);
+    assertEquals(signals[0].aborted, true);
+    await changing;
+    const next = f.harness.core.toolHost;
+    assert(next && next !== host);
+    assertThrows(() => host.attach(input), DOMException);
+    next.attach(input);
+    await handles[1].input.call(
+      "echo",
+      {},
+      { sessionID: id, directory: "/work" },
+      new AbortController().signal,
+    );
+    assertEquals(signals[1].aborted, false);
+    handle.close();
+    assertEquals(handles[0].closed, 1);
+    await f.harness.core.stop();
+    assertEquals(f.harness.core.toolHost, undefined);
+    assertEquals(handles[1].closed, 1);
+    assertEquals(signals[1].aborted, true);
+  } finally {
+    await f.harness.core.stop();
+  }
 });
 
 function fixture(

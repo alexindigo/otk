@@ -887,7 +887,7 @@ export class PluginFeature implements FrameSource {
     state: import("@otk/protocol").HarnessState,
   ): void {
     if (state === "connected" || state === "unavailable") {
-      this.tools.connection(instanceID);
+      this.tools.connection(instanceID, state);
     }
   }
   listen(): () => void {

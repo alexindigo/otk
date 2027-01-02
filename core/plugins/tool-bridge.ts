@@ -169,12 +169,17 @@ export class PluginToolBridge {
     this.#scopes.set(key, scope);
     void this.refresh();
   }
-  connection(instanceID: string): void {
-    // A native stop/replacement retires adapter handles, independent of Worker recovery.
-    for (const [key, scope] of this.#scopes) {
-      if (scope.location.instanceID !== instanceID) continue;
-      this.#retire(scope);
-      this.#scopes.delete(key);
+  connection(
+    instanceID: string,
+    state: "connected" | "unavailable",
+  ): void {
+    if (state === "unavailable") {
+      for (const [key, scope] of this.#scopes) {
+        if (scope.location.instanceID !== instanceID) continue;
+        this.#retire(scope);
+        this.#scopes.delete(key);
+      }
+      return;
     }
     for (const id of this.#demand.keys()) this.activity(id);
   }

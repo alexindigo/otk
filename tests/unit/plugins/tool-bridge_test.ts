@@ -400,7 +400,114 @@ Deno.test("skills-only attachment reads captured assets without Worker RPC and r
     await f.bridge.close();
   }
 });
-Deno.test("user override updates the same attachment, native reconnect reattaches, and close cancels idle lifetimes", async () => {
+Deno.test("connected with the same tool host preserves attachments and active calls", async () => {
+  const f = fixture();
+  const reply = Promise.withResolvers<string>();
+  f.result(reply.promise);
+  try {
+    f.bridge.subscriptions("s1", 1);
+    await f.bridge.refresh();
+    const row = f.handles[0];
+    const pending = row.input.call("create", {}, {
+      sessionID: "s1",
+      directory: "/repo",
+    }, new AbortController().signal);
+    assertEquals(f.calls.length, 1);
+    const { signal } = f.calls[0][5] as { signal: AbortSignal };
+    assertEquals(signal.aborted, false);
+    f.bridge.connection("host", "connected");
+    await f.bridge.refresh();
+    assertEquals(f.handles.length, 1);
+    assertEquals(row.closed, 0);
+    assertEquals(signal.aborted, false);
+    reply.resolve("Created across SSE reconnect");
+    assertEquals(
+      await pending,
+      pluginToolResult("Created across SSE reconnect"),
+    );
+  } finally {
+    reply.resolve("cleanup");
+    await f.bridge.close();
+  }
+});
+Deno.test("connected with a replaced tool host retires and reattaches only that instance", async () => {
+  const f = fixture();
+  const attached: HarnessToolAttachment[] = [];
+  const replacement: HarnessToolHost = {
+    attach(input) {
+      attached.push(input);
+      return f.port.attach(input);
+    },
+  };
+  try {
+    f.bridge.subscriptions("s1", 1);
+    f.bridge.observe("s3", true);
+    await f.bridge.refresh();
+    assertEquals(f.handles.length, 2);
+    f.sessions.set("s1", {
+      instanceID: "host",
+      directory: "/repo",
+      toolHost: replacement,
+    });
+    f.bridge.connection("host", "connected");
+    await f.bridge.refresh();
+    assertEquals(f.handles[0].closed, 1);
+    assertEquals(f.handles[1].closed, 0);
+    assertEquals(f.handles.length, 3);
+    assertEquals(attached.length, 1);
+    assert(attached[0] === f.handles[2].input);
+    assertEquals(
+      await attached[0].call("create", {}, {
+        sessionID: "s1",
+        directory: "/repo",
+      }, new AbortController().signal),
+      pluginToolResult({ created: true }),
+    );
+  } finally {
+    await f.bridge.close();
+  }
+});
+Deno.test("unavailable retires handles and active calls until demanded sessions reconnect", async () => {
+  const f = fixture();
+  const reply = Promise.withResolvers<string>();
+  f.result(reply.promise);
+  try {
+    f.bridge.subscriptions("s1", 1);
+    f.bridge.observe("s3", true);
+    await f.bridge.refresh();
+    const row = f.handles[0], location = f.sessions.get("s1")!;
+    const pending = row.input.call("create", {}, {
+      sessionID: "s1",
+      directory: "/repo",
+    }, new AbortController().signal);
+    const { signal } = f.calls[0][5] as { signal: AbortSignal };
+    f.sessions.delete("s1");
+    f.bridge.connection("host", "unavailable");
+    assertEquals(row.closed, 1);
+    assertEquals(signal.aborted, true);
+    reply.resolve("Retired result");
+    assertEquals((await pending).isError, true);
+    await f.bridge.refresh();
+    assertEquals(f.handles.length, 2);
+    assertEquals(f.handles[1].closed, 0);
+    f.sessions.set("s1", location);
+    f.bridge.connection("host", "connected");
+    await f.bridge.refresh();
+    assertEquals(f.handles.length, 3);
+    assertEquals(f.handles[2].closed, 0);
+    assertEquals(
+      await f.handles[2].input.call("create", {}, {
+        sessionID: "s1",
+        directory: "/repo",
+      }, new AbortController().signal),
+      pluginToolResult("Retired result"),
+    );
+  } finally {
+    reply.resolve("cleanup");
+    await f.bridge.close();
+  }
+});
+Deno.test("user override updates the same attachment, unavailable reconnect reattaches, and close cancels idle lifetimes", async () => {
   const f = fixture();
   f.bridge.subscriptions("s1", 1);
   await f.bridge.refresh();
@@ -413,7 +520,8 @@ Deno.test("user override updates the same attachment, native reconnect reattache
     directory: "/repo",
   }, new AbortController().signal);
   assertEquals(f.calls[0][0], "user");
-  f.bridge.connection("host");
+  f.bridge.connection("host", "unavailable");
+  f.bridge.connection("host", "connected");
   await f.bridge.refresh();
   assertEquals(f.handles[0].closed, 1);
   assertEquals(f.handles.length, 2);
