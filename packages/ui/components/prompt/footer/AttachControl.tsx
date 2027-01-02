@@ -26,7 +26,7 @@ export default function AttachControl(props: {
         class="otk-icon-button"
         aria-label="Attach files"
         aria-describedby={props.disabledReason ? description : undefined}
-        disabled={!!props.disabledReason}
+        aria-disabled={props.disabledReason ? "true" : undefined}
         {...tooltip(
           [props.hint, props.disabledReason].filter(Boolean).join(" ") ||
             undefined,

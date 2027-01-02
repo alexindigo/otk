@@ -174,11 +174,11 @@ button:hover {
   background: var(--otk-hover);
   color: var(--otk-fg);
 }
-button:where(:not(.otk-cta-label, .otk-confirm-danger)):active:not(:disabled, [data-primary-action][aria-disabled=true]) {
+button:where(:not(.otk-cta-label, .otk-confirm-danger)):active:not(:disabled, [aria-disabled=true]) {
   transform: var(--button-active-transform, scale(.98));
 }
 button:disabled,
-button[data-primary-action][aria-disabled=true] {
+button[aria-disabled=true] {
   opacity: .5;
   cursor: default;
 }

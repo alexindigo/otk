@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
 import type { PrimaryActionState } from "@otk/client";
-import { primaryIsBusy } from "./prompt/composer-rules.ts";
+import { primaryActionBusy } from "./primary-action-busy.ts";
 import ButtonFace from "./ButtonFace.tsx";
 import type { UnsettledPaint } from "./Unsettled.tsx";
 
@@ -35,7 +35,7 @@ export default function PrimaryAction(props: {
       data-interrupt-confirmation={props.armed || undefined}
       aria-label={props.state.label}
       aria-disabled={props.state.available ? "false" : "true"}
-      aria-busy={primaryIsBusy(props.state) || !!props.unsettled}
+      aria-busy={primaryActionBusy(props.state, props.unsettled)}
       help={[
         props.tooltip ?? props.title,
         props.state.reason ? undefined : props.description,

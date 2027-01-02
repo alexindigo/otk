@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
 import { iconClass } from "../components/icon-size.ts";
+import { primaryActionBusy } from "../components/primary-action-busy.ts";
 
 const read = (path: string) =>
   Deno.readTextFile(new URL(`../${path}`, import.meta.url));
@@ -125,7 +126,20 @@ Deno.test("W3: the button face owns badges and unsettled paint without feature w
   const primary = await read("components/PrimaryAction.tsx");
   assert(primary.includes("unsettled?: UnsettledPaint"));
   assert(primary.includes("unsettled={props.unsettled}"));
-  assert(primary.includes("primaryIsBusy(props.state) || !!props.unsettled"));
+  assert(
+    primary.includes(
+      "aria-busy={primaryActionBusy(props.state, props.unsettled)}",
+    ),
+  );
+});
+
+Deno.test("W3: primary busy state includes unsettled paint without confusing ARIA strings with booleans", () => {
+  const paint = { settled: "var(--fg)", requested: "var(--otk-action-text)" };
+  const settled = { pending: false, progress: "Saving viewed conversation" };
+  assertEquals(primaryActionBusy(settled, paint), "true");
+  assertEquals(primaryActionBusy(settled, undefined), "false");
+  assertEquals(primaryActionBusy({ pending: true }, paint), "true");
+  assertEquals(primaryActionBusy({ pending: true }, undefined), "true");
 });
 
 Deno.test("W3: picker adapters carry unsettled state to the actual interactive or static face", async () => {
@@ -171,8 +185,32 @@ Deno.test("W4: slot feedback stays in one persistent cell and compact reasons st
     attach.includes("[props.hint, props.disabledReason].filter(Boolean).join("),
   );
   assert(!attach.includes("ChromeMeta"));
+  assert(
+    attach.includes(
+      'aria-disabled={props.disabledReason ? "true" : undefined}',
+    ),
+  );
+  assert(!/\sdisabled\s*=/.test(attach));
+  assert(
+    attach.includes(
+      "aria-describedby={props.disabledReason ? description : undefined}",
+    ),
+  );
+  assert(attach.includes("if (!props.disabledReason) fileInput?.click()"));
   assertMatch(
     await read("theme.css"),
     /\.otk-sr-only \{[^}]*position: absolute;[^}]*clip-path: inset\(50%\);[^}]*overflow: hidden;/,
+  );
+});
+
+Deno.test("W4: shared disabled paint and press behavior cover every aria-disabled button", async () => {
+  const theme = await read("theme.css");
+  assertMatch(
+    theme,
+    /button:disabled,\s*button\[aria-disabled="?true"?\] \{\s*opacity: \.5;\s*cursor: default;/,
+  );
+  assertMatch(
+    theme,
+    /button:where\(:not\(\.otk-cta-label, \.otk-confirm-danger\)\):active:not\(:disabled, \[aria-disabled="?true"?\]\)/,
   );
 });
