@@ -322,7 +322,8 @@ export default function SessionView(props: {
     tailNewerPresentation({
       newerMessages: props.transcript?.state.newerMessages,
       messageCount: count(),
-      liveStreaming: cut().ownExecution.active,
+      liveStreaming: liveReplyKey() !== undefined ||
+        progressRecord() !== undefined,
       hasPageError: !!(failures().emptyPage || failures().earlierPage),
     })
   );

@@ -25,6 +25,7 @@ import {
 } from "../components/message-layout.ts";
 import { workRuns } from "../components/work-log.ts";
 import {
+  activeTurnKey,
   countLabel,
   createSessionActivityCut,
   createTranscriptProjection,
@@ -33,6 +34,7 @@ import {
   projectTurnActivity,
   segmentTime,
 } from "@otk/client";
+import { tailNewerPresentation } from "../components/transcript-status.ts";
 import { derivedValue, knownDerived } from "@otk/protocol";
 import { recoveredRetryMessages } from "../../../tests/support/visual-recovered-retry.ts";
 import { rules } from "../../../tests/arch/styles.ts";
@@ -407,6 +409,94 @@ Deno.test("2.481b: a live context record owns progress, never assistant prose st
     progress: true,
     counting: true,
   });
+});
+
+Deno.test("2.481b: running sessions retain newer-message recovery until live content is resident", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../components/SessionView.tsx", import.meta.url),
+  );
+  const file = ts.createSourceFile(
+    "SessionView.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let expression: ts.Expression | undefined;
+  function inspect(node: ts.Node): void {
+    if (
+      ts.isPropertyAssignment(node) &&
+      node.name.getText(file) === "liveStreaming"
+    ) expression = node.initializer;
+    ts.forEachChild(node, inspect);
+  }
+  inspect(file);
+  assertExists(expression);
+  const residentProgress = new Function(
+    "cut",
+    "liveReplyKey",
+    "progressRecord",
+    `return ${expression.getText(file)};`,
+  );
+  const cut = createSessionActivityCut(undefined, undefined, true);
+  const projection = createTranscriptProjection();
+  projection.reset([{
+    id: "old",
+    sessionID: "s",
+    role: "assistant",
+    time: { created: 0, completed: 1 },
+    agent: "build",
+    cost: null,
+    interrupted: false,
+    parts: [],
+    tokens: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cache: { read: null, write: null },
+    },
+  }, {
+    id: "new",
+    sessionID: "s",
+    role: "user",
+    time: { created: 2 },
+    parts: [],
+  }]);
+  const liveReplyKey = () =>
+    activeTurnKey(
+      cut,
+      projection.state.replyIDs,
+      projection.state.repliesByID,
+      projection.state.queuedIDs,
+    );
+  assertEquals(liveReplyKey(), undefined);
+  for (
+    const newerMessages of [
+      { kind: "loading" },
+      { kind: "failed", retry: () => Promise.resolve() },
+    ] as const
+  ) {
+    for (
+      const [reply, record, expected] of [
+        [undefined, undefined, newerMessages.kind],
+        ["reply:new", undefined, "none"],
+        [undefined, "record:active", "none"],
+      ] as const
+    ) {
+      assertEquals(
+        tailNewerPresentation({
+          newerMessages,
+          messageCount: projection.state.messageIDs.length,
+          liveStreaming: residentProgress(
+            () => cut,
+            reply ? () => reply : liveReplyKey,
+            () => record,
+          ),
+        }),
+        expected,
+      );
+    }
+  }
 });
 
 Deno.test("retry evidence stays acquired without becoming transcript records or failed Work strip segments", () => {

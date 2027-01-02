@@ -285,15 +285,14 @@ export function createShellState(
     if (!transcript) return;
     let model = workModels.get(transcript);
     if (!model) {
-      const cut = createMemo(() => activityCut(target));
-      const liveReplyKey = createMemo(() =>
+      // Cached models outlive the computation that first selects them.
+      const liveReplyKey = () =>
         activeTurnKey(
-          cut(),
+          activityCut(target),
           transcript.state.replyIDs,
           transcript.state.repliesByID,
           transcript.state.queuedIDs,
-        )
-      );
+        );
       const prefs = () => toggles.state.prefs;
       const context = () => ({
         directory: entry(target.sidecarId, target.sessionID)?.directory,

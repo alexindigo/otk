@@ -1035,6 +1035,26 @@ Deno.test("2.481b: full and slice caches invalidate on activity changes without 
   );
 });
 
+Deno.test("2.481b: cached shell WorkModel tracks settlement and resume after its reactive owner reruns", async () => {
+  const result = await new Deno.Command(Deno.execPath(), {
+    args: [
+      "run",
+      "--allow-read",
+      "--allow-env",
+      "--conditions=browser",
+      new URL("./fixtures/shell-work-model.ts", import.meta.url).pathname,
+    ],
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  assertEquals(
+    result.code,
+    0,
+    new TextDecoder().decode(result.stderr) +
+      new TextDecoder().decode(result.stdout),
+  );
+});
+
 Deno.test("2.481b: tool presenters declare terminal eligibility and WorkRuns consumes it without part dispatch", async () => {
   const parts = await toolPartRegistry();
   for (
