@@ -301,7 +301,7 @@ export async function discoverV2(
       JSON.stringify(Service.headers(candidate))
   ) {
     throw new HarnessError(
-      "discovery",
+      "discovery-changed",
       `Opencode service registration ${file} at ${candidate.url} changed during discovery; retry the connection.`,
     );
   }

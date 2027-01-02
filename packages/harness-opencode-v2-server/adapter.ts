@@ -393,6 +393,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
   #workObserved = new Set<string>();
   #version = "";
   #generation = 0;
+  #resyncHasProblem = false;
   #readerConnected = false;
   #lists = new V2SessionLists();
   #activityCurrent = false;
@@ -466,7 +467,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.catalogs?.reset();
           config.report.status({
             state: "connected",
-            problem: null,
+            ...(this.#resyncHasProblem ? {} : { problem: null }),
             runtimeVersion: this.#version,
             ...(this.#readerConnected && { readerSetupChanged: true as const }),
           });
@@ -1074,6 +1075,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#cache.clear();
   }
   #resetGeneration(generation: number): void {
+    this.#resyncHasProblem = false;
     this.#activityReviewGuard?.cancel();
     this.#activityReviewGuard = undefined;
     this.#refresh?.cancel();
@@ -2290,6 +2292,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         try {
           signal.throwIfAborted();
           if (!current()) return;
+          this.#resyncHasProblem = false;
           this.#generation = generation;
           this.#reportStream ??= this.config.report.open({}).stream;
           const previousRunning = new Map(this.#running);
@@ -2403,6 +2406,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           }
           for (const id of changedOwners) this.#reportPendingCoverage(id);
           for (const error of errors.values()) {
+            this.#resyncHasProblem = true;
             this.config.report.status({
               problem: {
                 outcome: "unavailable",

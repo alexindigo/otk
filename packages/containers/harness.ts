@@ -463,6 +463,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     let starting: Promise<void> | undefined;
     let startingNow = false;
     let startingFailed = false;
+    let currentAttempt: { cancelled: boolean } | undefined;
     let cancelling: Promise<void> | undefined;
     let retired: Promise<void> | undefined;
     function refresh(): Promise<void> {
@@ -474,9 +475,13 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
         if (shouldCoalescePrimaryRefresh(startingNow, instance.running)) {
           return starting;
         }
-        if (inner.placeChanged) return inner.placeChanged();
+        if (inner.placeChanged) {
+          if (currentAttempt) currentAttempt.cancelled = true;
+          return inner.placeChanged();
+        }
         if (!instance.running) {
           if (startingNow) {
+            if (currentAttempt) currentAttempt.cancelled = true;
             const pending = starting;
             return cancelling = Promise.resolve()
               .then(() => inner.core.stop())
@@ -504,6 +509,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
       const sink = owner.sink;
       startingNow = true;
       startingFailed = false;
+      currentAttempt = { cancelled: false };
       const current = Promise.resolve().then(() => {
         if (!retired) return inner.core.start(sink);
       }).catch((error) => {
@@ -524,10 +530,13 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
         sink,
         activeSessions: inner.activeSessions?.bind(inner),
       };
+      let attempt: typeof currentAttempt;
       try {
-        await refresh();
+        const pending = refresh();
+        attempt = currentAttempt;
+        await pending;
       } catch (error) {
-        if (!instance.running && !retired) return;
+        if (attempt?.cancelled || !instance.running && !retired) return;
         try {
           await stop();
         } catch (cleanup) {

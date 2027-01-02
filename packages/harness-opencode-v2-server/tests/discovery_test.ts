@@ -234,11 +234,12 @@ Deno.test("discovery rejects replacement identity even when endpoint credentials
   };
   try {
     await Deno.writeTextFile(file, JSON.stringify(registration));
-    await assertRejects(
+    const error = await assertRejects(
       () => discoverV2(file),
-      Error,
+      V2NativeError,
       "changed during discovery",
     );
+    assertEquals(error.code, "discovery-changed");
     assertEquals(requests, 2);
   } finally {
     await server.shutdown();

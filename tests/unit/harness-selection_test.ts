@@ -314,16 +314,14 @@ Deno.test("isTransientRegisteredSelectionFailure classifies no-server and change
   );
   assertEquals(
     isTransientRegisteredSelectionFailure(
-      new OperationFailure("unavailable", "discovery", undefined, {
-        reason: "registration changed during discovery; retry",
-      }),
+      new OperationFailure("unavailable", "discovery-changed", undefined),
     ),
     true,
   );
   assertEquals(
     isTransientRegisteredSelectionFailure(
       new OperationFailure("unavailable", "discovery", undefined, {
-        reason: "Stale registration: PID changed",
+        reason: "registration changed during discovery; retry",
       }),
     ),
     false,
@@ -340,6 +338,23 @@ Deno.test("isTransientRegisteredSelectionFailure classifies no-server and change
     isTransientRegisteredSelectionFailure(new Error("plain error")),
     false,
   );
+});
+
+Deno.test("malformed registration under a diagnostic-looking HOME is not transient", async function malformedRegistrationPath() {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "changed during discovery");
+  const file = join(home, ".local/state", composition.hostServiceRecord);
+  try {
+    await Deno.mkdir(dirname(file), { recursive: true });
+    await Deno.writeTextFile(file, "{malformed");
+    await assertRejects(
+      () => selectHarness({ ...cfg().harness, type: "auto" }, { HOME: home }),
+      Error,
+      "Malformed",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
 });
 
 Deno.test("registered host selection supervises transient probe failures and keeps permanent rejections", async () => {

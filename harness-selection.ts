@@ -230,10 +230,7 @@ export async function selectStartupHarness(
 export function isTransientRegisteredSelectionFailure(error: unknown): boolean {
   const failure = hostedFailure(error);
   if (!(failure instanceof OperationFailure)) return false;
-  if (failure.code === "no-server") return true;
-  return failure.code === "discovery" &&
-    typeof failure.facts?.reason === "string" &&
-    failure.facts.reason.includes("changed during discovery");
+  return failure.code === "no-server" || failure.code === "discovery-changed";
 }
 
 /** Application boundary owns paths/config; no adapter reads process env. */

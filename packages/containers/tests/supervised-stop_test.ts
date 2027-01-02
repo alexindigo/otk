@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertRejects } from "@std/assert";
+import {
+  assert,
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+} from "@std/assert";
 import { join } from "@std/path";
 import type { Harness, HarnessSink } from "@otk/harness";
 import { bounded } from "../../../tests/support/resources.ts";
@@ -33,6 +38,7 @@ async function withBundledFixture(
   run: (value: {
     root: string;
     config: Awaited<ReturnType<typeof dockerConfig>>;
+    template: ContainerTemplate;
   }) => Promise<void>,
 ) {
   const root = await Deno.makeTempDir();
@@ -54,7 +60,7 @@ async function withBundledFixture(
       "work",
       env,
     );
-    await run({ root, config });
+    await run({ root, config, template });
   } finally {
     await Deno.remove(root, { recursive: true });
   }
@@ -259,7 +265,9 @@ Deno.test("createDockerPlace stopContainer cancels blocking inner.core.start via
             placeChangedCalls++;
             if (currentAbort && !currentAbort.signal.aborted) {
               currentAbort.abort();
-            } else if (startAttempts === 1) {
+            } else if (
+              startAttempts === 1 && fake.container.State.Running
+            ) {
               // Container restarted: re-enter start cleanly.
               startAttempts++;
               secondEntered.resolve();
@@ -279,6 +287,7 @@ Deno.test("createDockerPlace stopContainer cancels blocking inner.core.start via
       );
       await bounded("primary.core.start resolves cleanly on halt", starting);
       assertEquals(fake.container.State.Running, false);
+      assertEquals(startAttempts, 1);
       assertEquals(placeChangedCalls >= 1, true);
       await bounded(
         "startContainer reattaches primary",
@@ -287,6 +296,157 @@ Deno.test("createDockerPlace stopContainer cancels blocking inner.core.start via
       await bounded("second start observed", secondEntered.promise);
       assertEquals(fake.container.State.Running, true);
       assertEquals(startAttempts, 2);
+    } finally {
+      await primary.core.stop();
+      await place.stopPlace();
+    }
+  }));
+
+Deno.test("template replacement survives late rejection of a cancelled primary start", async function cancelledStartReplacement() {
+  for (const cancellation of ["placeChanged", "stop"] as const) {
+    await withBundledFixture(async ({ root, config, template }) => {
+      const fake = await recordedContainer(config);
+      const firstEntered = Promise.withResolvers<void>();
+      const firstStart = Promise.withResolvers<void>();
+      const replacementAttached = Promise.withResolvers<void>();
+      let cancelled = false;
+      let stopCalls = 0;
+      let startAttempts = 0;
+      let attachedService: string | undefined;
+      let currentPort = 41414;
+      const replacement = "localhost/replacement:latest";
+      const runner: PodmanRunner = async (args, opts) => {
+        if (args[0] === "port") return published(currentPort);
+        const result = await fake.runner(args, opts);
+        if (args[0] === "run") currentPort = 42424;
+        return result;
+      };
+      const place = createDockerPlace({
+        config,
+        statePath: root,
+        attachOnly: true,
+        runner,
+        fetcher: () => Promise.resolve(info()),
+        inspectActivity: () => Promise.resolve(0),
+        loadTemplates: () =>
+          Promise.resolve([{
+            name: template.name,
+            template: validateContainerTemplate(
+              { ...template, image: replacement },
+              template.name,
+            ),
+          }]),
+      });
+      async function attachReplacement() {
+        if (cancelled && fake.container.State.Running) {
+          attachedService = await Deno.readTextFile(
+            dockerPaths(config).activeServiceFile,
+          );
+          replacementAttached.resolve();
+        }
+      }
+      const primary = place.createPrimaryHarness(() =>
+        stubInner(
+          {
+            start() {
+              startAttempts++;
+              if (startAttempts === 1) {
+                firstEntered.resolve();
+                return firstStart.promise;
+              }
+              return attachReplacement();
+            },
+            stop() {
+              stopCalls++;
+              cancelled = true;
+              attachedService = undefined;
+              return Promise.resolve();
+            },
+          },
+          cancellation === "placeChanged"
+            ? {
+              placeChanged() {
+                if (!fake.container.State.Running) {
+                  cancelled = true;
+                  return firstStart.promise.catch(() => {}).then(
+                    attachReplacement,
+                  );
+                }
+                return attachReplacement();
+              },
+            }
+            : {},
+        )
+      );
+      let starting: Promise<void> | undefined;
+      try {
+        await place.startPlace();
+        starting = primary.core.start(sink);
+        void starting.catch(() => {});
+        await bounded("original start entered", firstEntered.promise);
+        await bounded("replacement admitted", place.applyContainerTemplate());
+        assertEquals(cancelled, true);
+        assertEquals(fake.container.State.Running, true);
+        assertEquals(
+          fake.calls.some((args) =>
+            args[0] === "run" && args.includes(replacement)
+          ),
+          true,
+        );
+        const stopsBeforeRejection = stopCalls;
+        firstStart.reject(new Error("cancelled original start rejected late"));
+        await bounded("cancelled start settles cleanly", starting);
+        await bounded(
+          `${cancellation} primary attaches replacement`,
+          replacementAttached.promise,
+        );
+        assertStringIncludes(attachedService ?? "", "http://127.0.0.1:42424");
+        assertEquals(stopCalls, stopsBeforeRejection);
+        assertEquals(startAttempts, cancellation === "stop" ? 2 : 1);
+      } finally {
+        firstStart.reject(new Error("cleanup"));
+        await starting?.catch(() => {});
+        await primary.core.stop();
+        await place.stopPlace();
+      }
+    });
+  }
+});
+
+Deno.test("uncancelled primary start failure retires the primary while the container is running", () =>
+  withBundledFixture(async ({ root, config }) => {
+    const fake = await recordedContainer(config);
+    const failure = new Error("startup failed");
+    let stopCalls = 0;
+    const place = createDockerPlace({
+      config,
+      statePath: root,
+      attachOnly: true,
+      runner: fake.runner,
+      fetcher: () => Promise.resolve(info()),
+    });
+    const primary = place.createPrimaryHarness(() =>
+      stubInner({
+        start: () => Promise.reject(failure),
+        stop() {
+          stopCalls++;
+          return Promise.resolve();
+        },
+      })
+    );
+    try {
+      await place.startPlace();
+      assertEquals(
+        await assertRejects(() => primary.core.start(sink)),
+        failure,
+      );
+      assertEquals(fake.container.State.Running, true);
+      assertEquals(stopCalls, 1);
+      await assertRejects(
+        () => primary.core.start(sink),
+        Error,
+        "already attached or retired",
+      );
     } finally {
       await primary.core.stop();
       await place.stopPlace();

@@ -1255,6 +1255,100 @@ Deno.test("OpencodeV2ServerAdapter supervised startup resolves immediately, gate
   }
 });
 
+Deno.test("OpencodeV2ServerAdapter recovery clears old problems but preserves current resync inventory problems", async function resyncProblemOwnership() {
+  const root = await Deno.makeTempDir();
+  const serviceFile = `${root}/service.json`;
+  const location = { directory: "/repo" };
+  let mode: "denied" | "healthy" | "permission" | "form" = "denied";
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    (request) => {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/debug/location") return Response.json([location]);
+      if (
+        path === "/api/shell" || path === "/api/permission/request" ||
+        path === "/api/form"
+      ) {
+        if (
+          (mode === "permission" && path === "/api/permission/request") ||
+          (mode === "form" && path === "/api/form")
+        ) return new Response("inventory unavailable", { status: 503 });
+        return Response.json({ location, data: [] });
+      }
+      if (path === "/api/event") {
+        if (mode === "denied") return new Response("denied", { status: 401 });
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(
+                'data: {"type":"server.connected","data":{}}\n\n',
+              ));
+              request.signal.addEventListener("abort", () => {
+                try {
+                  controller.close();
+                } catch { /* already closed */ }
+              }, { once: true });
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    },
+  );
+  const { port, statuses } = recordingReportPort();
+  const adapter = new OpencodeV2ServerAdapter({
+    serviceFile,
+    superviseStartup: true,
+    harness: { requestms: 5000, reconnectmax: 1, heartbeattimeout: 45 },
+    messages: testMessagePolicy,
+    report: port,
+  });
+  const call = { signal: new AbortController().signal };
+  try {
+    await Deno.writeTextFile(
+      serviceFile,
+      JSON.stringify({
+        url: `http://127.0.0.1:${server.addr.port}`,
+        version: "2.2.6",
+        pid: 42,
+      }),
+    );
+    await adapter.start(
+      { environment: { id: "env-1", epoch: 1, facets: {} }, settings: {} },
+      call,
+    );
+    await until(() => statuses.some((entry) => entry.state === "unavailable"));
+    assertEquals(statuses.at(-1)?.problem?.code, "authentication");
+    for (const next of ["healthy", "permission", "form", "healthy"] as const) {
+      await adapter.stream.stop();
+      mode = next;
+      const before = statuses.length;
+      await adapter.stream.start();
+      const reports = statuses.slice(before);
+      assertEquals(reports.at(-1)?.state, "connected");
+      if (next === "healthy") {
+        assertEquals(reports.at(-1)?.problem, null);
+      } else {
+        assertEquals(
+          reports.find((entry) => entry.problem)?.problem?.code,
+          `inventory.${next}`,
+        );
+        assertEquals(reports.at(-1)?.problem, undefined);
+        assertEquals(reports.some((entry) => entry.problem === null), false);
+      }
+    }
+  } finally {
+    await adapter.stop({}, call);
+    await server.shutdown();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
 Deno.test("OpencodeV2ServerAdapter supervised permanent 401/403/404 stops retrying, reports unavailable, and keeps pending lists unavailable", async () => {
   for (const status of [401, 403, 404] as const) {
     const root = await Deno.makeTempDir();
