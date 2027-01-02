@@ -15,6 +15,140 @@ import { projectStatusTimer, sidebarTimer } from "../sidebar-timer.ts";
 import type { MergedMetadata } from "../index.ts";
 import { shellEntry } from "./shell-fixture.ts";
 
+function prunedChildProjection() {
+  const summary = (directory: string): ProjectSummary => ({
+    directory,
+    status: "none",
+    unseenCount: 0,
+    sessionCount: directory === "/child" ? 0 : 1,
+    hasSessions: directory !== "/child",
+    lastActivity: 1,
+    authority: "current",
+    archived: directory === "/child",
+    availability: directory === "/child" ? "removed" : "present",
+    scopes: directory === "/child" ? ["/child", "/child/src"] : [directory],
+    topology: {
+      repoID: "repo",
+      canonicalRoot: directory === "/child" ? "/root" : directory,
+      leafDirectory: directory,
+    },
+  });
+  let snapshot: InboxSnapshot = {
+    projects: [],
+    tasks: [],
+    seen: {},
+    finishes: {},
+    pathTemplates: [],
+    summaries: Object.fromEntries(
+      ["/root", "/other", "/child"].map((d) => [d, summary(d)]),
+    ),
+  };
+  const values: Record<string, EntityState> = {};
+  const entities = createEntityStateStore({ read: () => values });
+  const projection = createProjectProjection({
+    entry: () => undefined,
+    entities: () => entities,
+  });
+  projection.inbox(snapshot);
+  return {
+    projection,
+    values,
+    get snapshot() {
+      return snapshot;
+    },
+    update(child?: ProjectSummary, baseline = true) {
+      const summaries = { ...snapshot.summaries };
+      if (child) summaries["/child"] = child;
+      else delete summaries["/child"];
+      snapshot = { ...snapshot, summaries };
+      return projection.inbox(
+        snapshot,
+        baseline ? undefined : {
+          baseline: false,
+          projects: ["/child"],
+          sessions: [],
+          tasks: false,
+          discovery: false,
+        },
+      );
+    },
+  };
+}
+
+for (
+  const field of [
+    "archived",
+    "availability",
+    "canonicalRoot",
+    "scopes",
+    "removed",
+  ] as const
+) {
+  for (const baseline of field === "removed" ? [true] : [true, false]) {
+    Deno.test(`summary-only child ${field} ${baseline ? "baseline" : "delta"} changes invalidate its canonical roots without zombie projects`, () => {
+      const f = prunedChildProjection(), p = f.projection;
+      assertEquals(p.row("/child", 0), undefined);
+      const before = p.input("/root").version!,
+        other = p.input("/other").version!;
+      const child = f.snapshot.summaries!["/child"];
+      f.update(
+        field === "removed" ? undefined : {
+          ...child,
+          ...(field === "archived" ? { archived: false } : {}),
+          ...(field === "availability"
+            ? { availability: "present" as const }
+            : {}),
+          ...(field === "canonicalRoot"
+            ? { topology: { ...child.topology!, canonicalRoot: "/other" } }
+            : {}),
+          ...(field === "scopes" ? { scopes: ["/child", "/child/new"] } : {}),
+        },
+        baseline,
+      );
+      assertEquals(p.input("/root").version! > before, true);
+      if (field === "canonicalRoot") {
+        assertEquals(p.input("/other").version! > other, true);
+      }
+      if (field === "archived") {
+        assertEquals(p.input("/root").discoveredDirectories, [
+          "/child",
+          "/child/src",
+          "/root",
+        ]);
+      }
+      assertEquals(p.row("/child", 0), undefined);
+      p.inbox(f.snapshot);
+      assertEquals(p.row("/child", 0), undefined);
+      assertEquals(p.scopes("/root"), ["/root"]);
+    });
+  }
+}
+
+for (const key of ["checkout", "project", "all"] as const) {
+  Deno.test(`summary-only child ${key} entity invalidation refreshes parent membership and native scopes`, () => {
+    const f = prunedChildProjection(), p = f.projection;
+    const before = p.input("/root").version!;
+    const entityKind = key === "project" ? "project" : "checkout";
+    f.values[entityKey(entityKind, "/child")] = {
+      ...presentedEntity(entityKind, "/child", "finished"),
+      liveWork: true,
+    };
+    p.entities(key === "all" ? "all" : [entityKey(key, "/child")]);
+    assertEquals(p.input("/root").version! > before, true);
+    assertEquals(p.contributingLeaves("/root"), ["/root", "/child"]);
+    assertEquals(p.sessionMapScopes("/root"), [
+      "/child",
+      "/child/src",
+      "/root",
+    ]);
+    assertEquals(
+      p.input("/root").discoveredDirectories,
+      p.sessionMapScopes("/root"),
+    );
+    assertEquals(p.row("/child", 0), undefined);
+  });
+}
+
 Deno.test("D79: run and attention timers format the same duration identically", () => {
   const start = 1234;
   for (

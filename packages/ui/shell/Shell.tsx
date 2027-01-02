@@ -1724,6 +1724,8 @@ export default function Shell(
                                       resources.entities(owner.sidecarId),
                                     );
                                   const mapSession = (id: string) => {
+                                    const projected = projectMap()?.session(id);
+                                    if (projected) return projected;
                                     const outcome = home();
                                     const listed = outcome.kind === "map"
                                       ? outcome.sessions.value?.find((

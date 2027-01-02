@@ -7,6 +7,7 @@ import {
 } from "@otk/protocol";
 import type { InboxProject } from "./inbox.ts";
 export { effectiveProjectInactive, type ProjectPlacement, projectPlacement };
+export { contributingProjectLeaves, isCheckoutArchived } from "@otk/protocol";
 
 /** Source provenance never decides presentation groups. */
 export function projectGroup(

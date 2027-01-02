@@ -24,6 +24,7 @@ import { hashFor, route, sameSessionIdentity } from "../session.ts";
 import {
   pendingSelectionChangesPane,
   resolveAssignedTask,
+  resolveTaskSelectionTarget,
   shouldSkipRedundantExplicitRevisit,
 } from "../shell-navigation.ts";
 import {
@@ -35,6 +36,59 @@ import {
 
 const settled = (): Promise<void> =>
   new Promise((resolve) => setTimeout(resolve, 0));
+
+Deno.test("resolveTaskSelectionTarget preserves unknown tasks and resolves known checkout ownership", () => {
+  const project = { sidecarId: "local", directory: "/root" };
+  assertStrictEquals(
+    resolveTaskSelectionTarget(project, undefined, () => "/wrong"),
+    project,
+  );
+  assertEquals(
+    resolveTaskSelectionTarget(project, { directory: "/root" }, (d) => d),
+    project,
+  );
+  assertEquals(
+    resolveTaskSelectionTarget(
+      project,
+      { directory: "/child/src" },
+      () => "/child",
+    ),
+    { sidecarId: "local", directory: "/child" },
+  );
+});
+
+for (const retainedOnly of [false, true]) {
+  Deno.test(`selectTask routes child-worktree ownership from ${retainedOnly ? "allTasks only" : "published tasks"}`, async () => {
+    const f = fixture();
+    const project = { sidecarId: "local", directory: "/p" };
+    const task = shellTask("child-task", [], "/child/src");
+    try {
+      await settled();
+      const model = f.resources.inbox("local");
+      f.resources.receive("local", {
+        t: "inbox.snapshot",
+        generation: "child-task",
+        revision: 0,
+        inbox: { ...model.state.inbox, tasks: retainedOnly ? [] : [task] },
+      });
+      if (retainedOnly) {
+        model.allTasks = () => [task];
+        model.projectTasks = () => undefined;
+        assertEquals(model.state.inbox.tasks, []);
+      }
+      f.resources.projectDirectory = (_sidecar, directory) =>
+        directory === "/child/src" ? "/child" : directory;
+      f.reply((_sidecar, method) =>
+        Promise.resolve(method === "tasks.select" ? { task } : null)
+      );
+      await f.navigation.selectTask(project, task.id);
+      await settled();
+      assertEquals(f.location.hash, "#project/local/%2Fchild");
+    } finally {
+      f.stop();
+    }
+  });
+}
 
 Deno.test("project landing distinguishes an unselected project from a held default lookup", () => {
   const contents = ["loading", "empty", "items"] as const;

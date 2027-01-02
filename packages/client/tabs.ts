@@ -8,8 +8,10 @@ import type {
   TaskRecord,
 } from "@otk/protocol";
 import {
+  type DiscoveredRoot,
   discoveredRootID,
   entityKey,
+  projectSessionHierarchy,
   type SessionHierarchyNode,
   taskEntityID,
 } from "@otk/protocol";
@@ -147,11 +149,11 @@ export interface SessionMapFilterCounts {
   hiddenSubCounts: Map<string, number>;
 }
 /** Archived roots and idle roots explicitly lacking an open mark (opened: false)
- * live under Closed (N); active attention keeps unarchived roots visible. */
+ * live under Closed (N); active attention always keeps roots visible. */
 export function sessionMapClosed(
   session: Pick<SessionMapSession, "archived" | "opened" | "active">,
 ): boolean {
-  return !!session.archived || session.opened === false && !session.active;
+  return !session.active && (!!session.archived || session.opened === false);
 }
 type MapBranch = {
   root: SessionMapSession;
@@ -267,6 +269,77 @@ export interface ProjectSessionMap {
   discovered: SessionMapSession[];
   taskHistory: { task: TaskRecord; sessions: SessionMapSession[] }[];
   filterCounts: SessionMapFilterCounts;
+}
+
+/** Assemble one deduplicated Session map across contributing checkout leaves. */
+export function collectSessionMapInputs(input: {
+  directory: string;
+  directories: readonly string[];
+  tasks: readonly TaskRecord[];
+  listed: readonly SessionMapSession[];
+  entries: readonly SessionMapSession[];
+  discoveredRoots: ReadonlyMap<string, DiscoveredRoot>;
+  opened: ReadonlySet<string>;
+  isActive(sessionID: string): boolean;
+  sessionRecord?(
+    sessionID: string,
+  ): Pick<SessionMapSession, "title" | "archived"> | undefined;
+}): {
+  project: { directory: string; directories: readonly string[] };
+  tasks: TaskRecord[];
+  sessions: SessionMapSession[];
+  sessionsByID: ReadonlyMap<string, SessionMapSession>;
+} {
+  const tasksByID = new Map<string, TaskRecord>();
+  for (const task of input.tasks) tasksByID.set(task.id, task);
+  const known = new Map<string, SessionMapSession>();
+  for (const session of input.listed) known.set(session.id, session);
+  if (input.sessionRecord) {
+    for (const [id, session] of known) {
+      const record = input.sessionRecord(id);
+      if (!record) continue;
+      known.set(id, {
+        ...session,
+        ...(record.title ? { title: record.title } : {}),
+        ...(record.archived !== undefined ? { archived: record.archived } : {}),
+      });
+    }
+  }
+  for (const session of input.entries) known.set(session.id, session);
+  const rootHierarchy = projectSessionHierarchy([
+    ...input.discoveredRoots.values(),
+  ], []);
+  for (const root of input.discoveredRoots.values()) {
+    const existing = known.get(root.id);
+    const record = existing ? undefined : input.sessionRecord?.(root.id);
+    known.set(root.id, {
+      ...existing,
+      ...root,
+      ...(!root.title && record?.title ? { title: record.title } : {}),
+      ...(record?.archived !== undefined ? { archived: record.archived } : {}),
+      hierarchy: rootHierarchy.get(root.id),
+    });
+  }
+  const sessionsByID = new Map<string, SessionMapSession>();
+  const sessions: SessionMapSession[] = [];
+  for (const session of known.values()) {
+    const unified: SessionMapSession = {
+      ...session,
+      opened: input.opened.has(session.id),
+      active: input.isActive(session.id),
+    };
+    sessions.push(unified);
+    sessionsByID.set(unified.id, unified);
+  }
+  return {
+    project: {
+      directory: input.directory,
+      directories: [...new Set([input.directory, ...input.directories])],
+    },
+    tasks: [...tasksByID.values()],
+    sessions,
+    sessionsByID,
+  };
 }
 
 /** Partition owner-current metadata and opened marks, never infer activity from
@@ -431,6 +504,8 @@ export interface TabInput {
   directory: string;
   /** Resolved checkout membership supplied by the shared project owner. */
   directories?: readonly string[];
+  /** Contributing scopes for Session map attention, separate from task tabs. */
+  discoveredDirectories?: readonly string[];
   entries: readonly (IndexMetadata & OperationAttention)[];
   /** Borrowed cross-project ancestor context, never another metadata store. */
   context?: readonly (IndexMetadata & OperationAttention)[];
@@ -753,7 +828,10 @@ export function createTabs(
   function discovered(): DiscoveredTab | undefined {
     void store.state.revision;
     const replica = entities();
-    const keys = discoveredScopes(input.directory, input.directories);
+    const keys = discoveredScopes(
+      input.directory,
+      input.discoveredDirectories ?? input.directories,
+    );
     const roots = discoveredMembership(replica, keys);
     const sessions = [...roots.keys()];
     const count = sessions.length;

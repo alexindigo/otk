@@ -18,6 +18,7 @@ import {
 } from "@otk/client";
 import { projectSessionHierarchy, type TaskRecord } from "@otk/protocol";
 import { presentedEntity } from "../entity-state.ts";
+import { collectSessionMapInputs, sessionMapClosed } from "../tabs.ts";
 
 const task: TaskRecord = {
   id: "feats",
@@ -108,6 +109,93 @@ Deno.test("Map offers share honest opened, closed and archived faces", () => {
     status: "Closed",
     action: "Reopen",
   });
+});
+
+Deno.test("active attention is never hidden under Closed, including archived roots", () => {
+  for (const archived of [false, true]) {
+    assertEquals(
+      sessionMapClosed({ archived, opened: false, active: true }),
+      false,
+    );
+  }
+  assertEquals(
+    sessionMapFace({ archived: true, opened: false, active: true }),
+    {
+      status: "Archived",
+      action: "Reopen",
+    },
+  );
+});
+
+Deno.test("collectSessionMapInputs owns deduplicated cross-checkout tasks, rows, records and lookup", () => {
+  const childTask = {
+    ...task,
+    id: "child",
+    directory: "/child",
+    sessions: ["opened"],
+  };
+  const listed = [{
+    id: "opened",
+    directory: "/child",
+    title: "Listed",
+    timeCreated: 1,
+  }];
+  const hierarchy = projectSessionHierarchy(listed, [childTask]);
+  const roots = [
+    {
+      id: "live-title",
+      directory: "/child",
+      title: "Live",
+      timeCreated: 4,
+      timeUpdated: 5,
+    },
+    {
+      id: "empty-title",
+      directory: "/child",
+      title: "",
+      timeCreated: 6,
+      timeUpdated: 7,
+    },
+  ];
+  const input = collectSessionMapInputs({
+    directory: "/project",
+    directories: ["/project", "/child", "/child"],
+    tasks: [childTask, childTask],
+    listed: listed.map((session) => ({
+      ...session,
+      hierarchy: hierarchy.get(session.id),
+    })),
+    entries: listed.map((session) => ({
+      ...session,
+      title: "Indexed",
+      hierarchy: hierarchy.get(session.id),
+    })),
+    discoveredRoots: new Map(roots.map((root) => [root.id, root])),
+    opened: new Set(["opened"]),
+    sessionRecord: () => ({ title: "Cached", archived: true }),
+    isActive: (id) => id !== "opened",
+  });
+  assertEquals(input.tasks, [childTask]);
+  assertEquals(input.project.directories, ["/project", "/child"]);
+  assertEquals(input.sessions.length, 3);
+  assertEquals([...input.sessionsByID.values()], input.sessions);
+  assertEquals(input.sessionsByID.get("opened")?.opened, true);
+  assertEquals(input.sessionsByID.get("opened")?.title, "Indexed");
+  assertEquals(input.sessionsByID.get("live-title")?.title, "Live");
+  assertEquals(input.sessionsByID.get("empty-title")?.title, "Cached");
+  for (const id of ["live-title", "empty-title"]) {
+    assertEquals(input.sessionsByID.get(id)?.archived, true);
+    assertEquals(input.sessionsByID.get(id)?.active, true);
+  }
+  const map = projectSessionMap(input.project, input.tasks, input.sessions);
+  assertEquals(map.openedTasks[0].task.id, "child");
+  assertEquals(map.discovered.map((s) => s.id), ["live-title", "empty-title"]);
+  assertEquals(
+    sessionMapRows(input.project, map).filter((r) => r.kind === "session").map((
+      r,
+    ) => r.id),
+    ["opened", "live-title", "empty-title"],
+  );
 });
 
 Deno.test("failed Task Map retries the same catalog read", async () => {

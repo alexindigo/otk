@@ -1,12 +1,81 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
-import { inboxRequestMetadata } from "@otk/protocol";
+import {
+  entityKey,
+  inboxRequestMetadata,
+  type ProjectSummary,
+} from "@otk/protocol";
+import { createEntityStateStore, projectContributingLeaves } from "@otk/client";
+import { presentedEntity } from "../entity-state.ts";
 import {
   childLiftsInactiveParent,
   placeProjectRow,
   projectBranchPlacement,
   projectPlacement,
 } from "../project-placement.ts";
+
+Deno.test("projectContributingLeaves exports the same archive/live-work boundary as server rollups", () => {
+  const summaries = Object.fromEntries(
+    ["/repo", "/live", "/old"].map((directory) => [
+      directory,
+      {
+        directory,
+        status: "none",
+        unseenCount: 0,
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current",
+        archived: directory === "/old",
+        availability: directory === "/old" ? "removed" : "present",
+        topology: {
+          repoID: "repo",
+          canonicalRoot: "/repo",
+          leafDirectory: directory,
+        },
+      } satisfies ProjectSummary,
+    ]),
+  );
+  assertEquals(projectContributingLeaves("/repo", summaries), [
+    "/repo",
+    "/live",
+  ]);
+  assertEquals(projectContributingLeaves("/old", summaries), ["/old"]);
+  for (const kind of ["checkout", "project"] as const) {
+    for (
+      const status of [
+        "none",
+        "finished",
+        "working",
+        "blocked",
+        "dependencies",
+      ] as const
+    ) {
+      const store = createEntityStateStore({
+        read: () => ({
+          [entityKey(kind, "/old")]: presentedEntity(kind, "/old", status),
+        }),
+      });
+      assertEquals(
+        projectContributingLeaves("/repo", summaries, store).includes("/old"),
+        status !== "none" && status !== "finished",
+      );
+    }
+    const store = createEntityStateStore({
+      read: () => ({
+        [entityKey(kind, "/old")]: {
+          ...presentedEntity(kind, "/old", "finished"),
+          liveWork: true,
+        },
+      }),
+    });
+    store.stale(true);
+    assertEquals(projectContributingLeaves("/repo", summaries, store), [
+      "/repo",
+      "/live",
+      "/old",
+    ]);
+  }
+});
 
 Deno.test("placement keeps unproven lifecycle live and respects manual inactivity", () => {
   for (const availability of ["present", "unknown"] as const) {

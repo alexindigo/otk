@@ -117,6 +117,7 @@ import {
 } from "./progress.ts";
 import {
   type ClientTabs,
+  collectSessionMapInputs,
   createTabs,
   projectSessionMap,
   sessionMapRows,
@@ -130,7 +131,6 @@ import {
 } from "./task-actions.ts";
 import { createProjectNameWrites } from "./project-name-writes.ts";
 import type { SessionListRow } from "./session-tree.ts";
-import { projectSessionHierarchy } from "@otk/protocol";
 import { createServerSessionRows } from "./server-session-rows.ts";
 import {
   discoveredMembership,
@@ -480,6 +480,7 @@ export interface ServerResources {
     filters?: import("./tabs.ts").SessionMapFilters,
   ): ReadState<SessionListRow[]> & {
     filterCounts: import("./tabs.ts").SessionMapFilterCounts;
+    session(id: string): import("./tabs.ts").SessionMapSession | undefined;
   };
   projectContents(project: ProjectSelection): CollectionState;
   sessionCollection(project: ProjectSelection, query?: string): {
@@ -2677,6 +2678,9 @@ export function createServerResources(o: {
       },
       directory: base.directory,
       directories: base.directories,
+      get discoveredDirectories() {
+        return base.discoveredDirectories;
+      },
       context: [...context.values()],
       get membershipPending() {
         return inbox(p.sidecarId).projectTasks(base.directory) === undefined;
@@ -3609,12 +3613,29 @@ export function createServerResources(o: {
       // collection demand so hidden helper matches cannot create a second list.
       const base = sessionCollection(project);
       const entities = input.entities ?? tabs(project).entities();
+      const owner = projectOwner(project.sidecarId);
+      const leaves = owner.contributingLeaves(input.directory);
       const directories = [
-        ...new Set([input.directory, ...input.directories ?? []]),
+        ...new Set([
+          input.directory,
+          ...input.directories ?? [],
+          ...owner.sessionMapScopes(input.directory),
+        ]),
       ];
+      const leafInputs = leaves.map((leaf) =>
+        leaf === input.directory
+          ? input
+          : tabInput({ sidecarId: project.sidecarId, directory: leaf })
+      );
+      const inboxModel = inbox(project.sidecarId);
+      const rawTasks = [
+        ...leafInputs.flatMap((leafInput) => leafInput.inbox.tasks),
+        ...inboxModel.state.inbox.tasks,
+      ];
+      const taskIDs = [...new Set(rawTasks.map((task) => task.id))];
       const roots = discoveredMembership(
         entities,
-        discoveredScopes(input.directory, input.directories),
+        discoveredScopes(input.directory, directories),
       );
       // List rows are usable before index admission. Keep their published
       // hierarchy; the index enriches and overrides them when it arrives.
@@ -3626,39 +3647,42 @@ export function createServerResources(o: {
           )
         ),
         ...listOwner(project.sidecarId).peek(directories),
-        ...input.inbox.tasks.flatMap((task) =>
-          taskMapOwners.get(JSON.stringify([project.sidecarId, task.id]))
+        ...taskIDs.flatMap((taskID) =>
+          taskMapOwners.get(JSON.stringify([project.sidecarId, taskID]))
             ?.resource.state.value ?? []
         ),
       ];
-      const known = new Map<string, import("./tabs.ts").SessionMapSession>(
-        [...listed, ...(input.context ?? input.entries)].map((
-          session,
-        ) => [session.id, session]),
+      const opened = new Set<string>(
+        inboxModel.openedMarks(project.directory).keys(),
       );
-      const rootHierarchy = projectSessionHierarchy([...roots.values()], []);
-      for (const root of roots.values()) {
-        known.set(root.id, {
-          ...known.get(root.id),
-          ...root,
-          hierarchy: rootHierarchy.get(root.id),
-        });
+      for (const leaf of leaves) {
+        for (const id of inboxModel.openedMarks(leaf).keys()) opened.add(id);
       }
-      const opened = inbox(project.sidecarId).openedMarks(project.directory);
-      const sessions = [...known.values()].map((session) => ({
-        ...session,
-        opened: opened.has(session.id),
-        active: entityRequiresVisibility(
-          entities.get(entityKey("session", session.id)),
+      const collected = collectSessionMapInputs({
+        directory: input.directory,
+        directories,
+        tasks: rawTasks,
+        listed,
+        entries: leafInputs.flatMap((leafInput) =>
+          leafInput.context ?? leafInput.entries
         ),
-      }));
+        discoveredRoots: roots,
+        opened,
+        sessionRecord: (sessionID) =>
+          sessionFacts.get(project.sidecarId, sessionID),
+        isActive: (sessionID) =>
+          entityRequiresVisibility(
+            entities.get(entityKey("session", sessionID)),
+          ),
+      });
       const map = projectSessionMap(
-        input,
-        input.inbox.tasks,
-        sessions,
+        collected.project,
+        collected.tasks,
+        collected.sessions,
         filters,
       );
-      const value = sessionMapRows(input, map, query);
+      const value = sessionMapRows(collected.project, map, query);
+      const session = (id: string) => collected.sessionsByID.get(id);
       const read = base.state;
       return read.tag === "ready" || read.tag === "empty"
         ? {
@@ -3670,10 +3694,11 @@ export function createServerResources(o: {
             : "empty",
           value,
           filterCounts: map.filterCounts,
+          session,
         }
         : read.tag === "unsupported"
-        ? { ...read, filterCounts: map.filterCounts }
-        : { ...read, value, filterCounts: map.filterCounts };
+        ? { ...read, filterCounts: map.filterCounts, session }
+        : { ...read, value, filterCounts: map.filterCounts, session };
     },
     taskSessionMap(project, taskID) {
       const { sidecarId } = project;
@@ -4016,6 +4041,7 @@ export function createServerResources(o: {
       void input.entries;
       void input.taskActivity;
       void input.inbox;
+      void input.discoveredDirectories;
       return input;
     },
     bindTaskNavigation(navigation) {

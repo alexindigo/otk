@@ -33,6 +33,7 @@ import {
   type ProgressFacts,
   projectSessionHierarchy,
   type ProjectStatus,
+  type ProjectSummary,
   type ServerFrame,
   taskEntityID,
 } from "@otk/protocol";
@@ -2037,6 +2038,199 @@ Deno.test("Project Map shows roster-only discovery alongside opened task and tas
       ["not-indexed"],
     );
     assertEquals(read.filterCounts.closedCount, 1);
+  } finally {
+    f.resources.stop();
+  }
+});
+
+Deno.test("wakaba project map, session lookup and discovered lamp share contributing leaves without mixing task tabs", () => {
+  const f = fixture();
+  const root = "/wakaba",
+    live = "/wakaba.goodies-look",
+    old = "/wakaba.home-domains-look";
+  const project = { sidecarId: "local", directory: root };
+  const tasks = [
+    {
+      id: "main",
+      directory: root,
+      name: "Main",
+      order: 0,
+      sessions: ["main-session"],
+    },
+    {
+      id: "child-task",
+      directory: live,
+      name: "Child",
+      order: 1,
+      sessions: ["child-opened"],
+    },
+  ];
+  const rows = [
+    entry("main-session", root),
+    entry("child-opened", live),
+    { ...entry("found3", live), archived: true },
+  ];
+  const hierarchy = projectSessionHierarchy(rows, tasks);
+  const summary = (directory: string): ProjectSummary => ({
+    directory,
+    archived: directory === old,
+    availability: directory === old ? "removed" : "present",
+    hasSessions: true,
+    status: "none",
+    unseenCount: 0,
+    sessionCount: 1,
+    lastActivity: 2,
+    authority: "current",
+    scopes: [directory],
+    topology: {
+      repoID: "wakaba",
+      canonicalRoot: root,
+      leafDirectory: directory,
+      ...(directory === root ? {} : { parentDirectory: root }),
+    },
+  });
+  const discovered = (directory: string, ids: string[]): EntityState => {
+    const id = taskEntityID("discovered", directory);
+    return {
+      ...presentedEntity("task", id, "finished", true),
+      discovered: {
+        roots: ids.length,
+        members: ids.length,
+        roster: ids.map((id) => discoveredRoot(entry(id, directory))),
+      },
+    };
+  };
+  try {
+    f.resources.scope(project);
+    const epoch = f.connections.get("local")!.viewEpoch;
+    f.receive("local", {
+      t: "index.snapshot",
+      rev: 0,
+      epoch,
+      entries: rows.map((row) => ({
+        ...row,
+        hierarchy: hierarchy.get(row.id),
+      })),
+    });
+    f.receive("local", {
+      t: "inbox.snapshot",
+      generation: "wakaba",
+      revision: 0,
+      summaryRevision: 0,
+      entityRevision: 0,
+      epoch,
+      inbox: {
+        projects: [],
+        tasks,
+        seen: {},
+        finishes: {},
+        pathTemplates: [],
+        summaries: Object.fromEntries(
+          [root, live, old].map((d) => [d, summary(d)]),
+        ),
+        entities: {
+          [entityKey("project", root)]: presentedEntity(
+            "project",
+            root,
+            "finished",
+            true,
+          ),
+          [entityKey("checkout", old)]: presentedEntity(
+            "checkout",
+            old,
+            "finished",
+            true,
+          ),
+          [entityKey("session", "main-session")]: {
+            ...sessionEntity("main-session", { state: "working", terminal: 0 }),
+            opened: true,
+          },
+          [entityKey("session", "child-opened")]: {
+            ...sessionEntity("child-opened", { state: "none", terminal: 0 }),
+            opened: true,
+          },
+          ...Object.fromEntries(
+            ["found1", "found2", "found3", "old-found", "nested-found"].map((
+              id,
+            ) => [
+              entityKey("session", id),
+              sessionEntity(id, {
+                state: "finishedUnseen",
+                terminal: 10,
+                unseen: true,
+              }),
+            ]),
+          ),
+          [entityKey("task", taskEntityID("discovered", live))]: discovered(
+            live,
+            ["found1", "found2", "found3"],
+          ),
+          [entityKey("task", taskEntityID("discovered", old))]: discovered(
+            old,
+            ["old-found"],
+          ),
+          [entityKey("task", taskEntityID("discovered", live + "/src"))]:
+            discovered(live + "/src", ["nested-found"]),
+        },
+      },
+    });
+    const map = f.resources.projectSessionMapCollection(project);
+    assertEquals(
+      map.value?.filter((r) => r.kind === "session").map((r) => r.id).sort(),
+      ["main-session", "child-opened", "found1", "found2", "found3"].sort(),
+    );
+    assertEquals(map.session("child-opened")?.opened, true);
+    assertEquals(map.session("found1")?.title, "found1");
+    assertEquals(map.session("found1")?.timeCreated, 1);
+    assertEquals(map.session("found1")?.active, true);
+    assertEquals(map.session("found3")?.archived, true);
+    assertEquals(map.session("found3")?.active, true);
+    assertEquals(map.session("old-found"), undefined);
+    assertEquals(f.resources.tabs(project).taskTabs().map((t) => t.id), [
+      "main",
+    ]);
+    assertEquals(f.resources.tabs(project).discovered()?.count, 3);
+    assertEquals(f.resources.tabs(project).discovered()?.status, "finished");
+    const before = f.resources.tabSnapshot(project);
+    f.receive("local", {
+      t: "inbox.summaries",
+      generation: "wakaba",
+      from: 0,
+      revision: 1,
+      summaries: [{ ...summary(live), scopes: [live, live + "/src"] }],
+    });
+    const after = f.resources.tabSnapshot(project);
+    assertNotStrictEquals(after, before);
+    assertEquals(
+      after.discoveredDirectories,
+      [root, live, live + "/src"].sort(),
+    );
+    assertEquals(f.resources.tabs(project).discovered()?.count, 4);
+    assertEquals(f.resources.tabs(project).taskTabs().map((t) => t.id), [
+      "main",
+    ]);
+    f.receive("local", {
+      t: "inbox.entities",
+      generation: "wakaba",
+      entityRevision: 1,
+      entities: {
+        [entityKey("checkout", old)]: {
+          ...presentedEntity("checkout", old, "working"),
+          liveWork: true,
+        },
+      },
+    });
+    assertEquals(
+      f.resources.projectSessionMapCollection(project).session("old-found")
+        ?.active,
+      true,
+    );
+    assertEquals(f.resources.tabs(project).discovered()?.count, 5);
+    assertEquals(
+      f.resources.projectSessionMapCollection({ ...project, directory: old })
+        .session("old-found")?.id,
+      "old-found",
+    );
   } finally {
     f.resources.stop();
   }

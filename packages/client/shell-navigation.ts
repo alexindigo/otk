@@ -114,6 +114,19 @@ export interface HistoryTarget {
   state: "live" | "deleted" | "unavailable" | "page" | "unknown";
 }
 
+/** A Session map task opens in its owning checkout, not the map's parent. */
+export function resolveTaskSelectionTarget(
+  project: ProjectSelection,
+  task: Pick<TaskRecord, "directory"> | undefined,
+  resolveDirectory: (directory: string) => string,
+): ProjectSelection {
+  if (!task) return project;
+  return {
+    sidecarId: project.sidecarId,
+    directory: resolveDirectory(task.directory),
+  };
+}
+
 export function historyTarget(
   history: NavigationHistory,
   direction: "back" | "forward",
@@ -3218,7 +3231,18 @@ export function createShellNavigation(o: {
       });
     },
     selectTask(project, id) {
-      navigation.open(projectHash(project), undefined, {
+      const task = findTask(project, id) ??
+        resources.inbox(project.sidecarId).allTasks?.().find((candidate) =>
+          candidate.id === id
+        );
+      const target = resolveTaskSelectionTarget(
+        project,
+        task,
+        (directory) =>
+          resources.projectDirectory?.(project.sidecarId, directory) ??
+            directory,
+      );
+      navigation.open(projectHash(target), undefined, {
         page: true,
         taskID: id,
       });

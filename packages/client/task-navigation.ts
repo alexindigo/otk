@@ -404,7 +404,9 @@ export function sessionMapFace(
       : session && sessionMapClosed(session)
       ? "Closed"
       : "",
-    action: session && sessionMapClosed(session) ? "Reopen" : "Open",
+    action: session && (session.archived || sessionMapClosed(session))
+      ? "Reopen"
+      : "Open",
   };
 }
 export interface TaskNavigation {

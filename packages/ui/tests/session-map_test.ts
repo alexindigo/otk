@@ -226,6 +226,16 @@ Deno.test("task home owns attention for both map counts and rendered rows, witho
     shell.indexOf("const mapScope ="),
   );
   assertStringIncludes(metadata, "entityRequiresVisibility(");
+  assertStringIncludes(
+    metadata,
+    "const projected = projectMap()?.session(id);",
+  );
+  assertStringIncludes(metadata, "if (projected) return projected;");
+  assertEquals(
+    metadata.indexOf("projectMap()?.session(id)") <
+      metadata.indexOf("const outcome = home()"),
+    true,
+  );
   assertEquals(metadata.includes(".isStale"), false);
 });
 

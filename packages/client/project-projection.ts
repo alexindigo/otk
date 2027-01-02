@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  contributingProjectLeaves,
   entityKey,
   type InboxSnapshot,
+  isCheckoutArchived,
   type ProjectRecord,
   type ProjectStatus,
   type ProjectSummary,
@@ -30,6 +32,30 @@ export interface ProjectProjectionRow extends InboxProject {
   sessionIDs: string;
   sessionCount: number | null;
   summary?: ProjectSummary;
+}
+
+/** Resolve project attention membership using the shared checkout placement. */
+export function projectContributingLeaves(
+  directory: string,
+  summaries: Readonly<Record<string, ProjectSummary>>,
+  entities?: Pick<EntityStateStore, "get">,
+): string[] {
+  const leaves = new Set<string>([directory]);
+  for (const [leaf, summary] of Object.entries(summaries)) {
+    if (summary.topology?.canonicalRoot === directory) leaves.add(leaf);
+  }
+  return contributingProjectLeaves(directory, leaves, (leaf) => {
+    const summary = summaries[leaf];
+    if (!summary) return false;
+    const entity = entities?.get(entityKey("checkout", leaf)) ??
+      entities?.get(entityKey("project", leaf));
+    return isCheckoutArchived({
+      lifecycle: summary,
+      status: entity?.state ?? "none",
+      dependencies: entity?.dependencies,
+      liveWork: entity?.liveWork,
+    });
+  });
 }
 
 /** One sidecar's keyed metadata contributions. Digests never enter this owner. */
@@ -102,11 +128,20 @@ export function createProjectProjection(o: {
     return [
       ...new Set([
         directory,
-        ...p?.summary?.scopes ?? [],
+        ...(p?.summary ?? summaries[directory])?.scopes ?? [],
         ...[...p?.members.values() ?? []].map((e) => e.directory),
         ...p?.tasks.map((t) => t.directory) ?? [],
       ]),
     ].sort();
+  };
+  const contributingLeaves = (directory: string): readonly string[] => {
+    const resolved = resolve(directory);
+    void clock.state.revision;
+    return projectContributingLeaves(resolved, summaries, o.entities?.());
+  };
+  const sessionMapScopes = (directory: string): readonly string[] => {
+    const leaves = contributingLeaves(directory);
+    return [...new Set(leaves.flatMap((leaf) => scopes(leaf)))].sort();
   };
   const visible = new Set<string>();
   const ensure = (directory: string) => {
@@ -242,6 +277,8 @@ export function createProjectProjection(o: {
     update,
     resolve,
     scopes,
+    contributingLeaves,
+    sessionMapScopes,
     label(directory: string) {
       return label(resolve(directory));
     },
@@ -263,6 +300,9 @@ export function createProjectProjection(o: {
           version: clock.state.keys[directory] ?? 0,
           directory,
           directories: scopes(directory),
+          get discoveredDirectories() {
+            return sessionMapScopes(directory);
+          },
           get entries() {
             void clock.state.keys[directory];
             const current = ensure(directory);
@@ -303,19 +343,27 @@ export function createProjectProjection(o: {
     inbox(next: InboxSnapshot, changes?: InboxChanges) {
       const dirty = new Set<string>();
       const repos = new Set<string>();
+      const previousSummaries = summaries;
       summaries = next.summaries ?? {};
       directoryIndex = createProjectDirectoryIndex(summaries);
       for (
         const directory of !changes || changes.baseline
-          ? new Set([...projects.keys(), ...Object.keys(next.summaries ?? {})])
+          ? new Set([
+            ...projects.keys(),
+            ...Object.keys(previousSummaries),
+            ...Object.keys(next.summaries ?? {}),
+          ])
           : changes.projects
       ) {
-        const p = ensure(directory), summary = next.summaries?.[directory];
+        const existing = projects.get(directory);
+        const summary = next.summaries?.[directory];
+        const previousSummary = existing?.summary ??
+          previousSummaries[directory];
         if (
           JSON.stringify([
-            p.summary?.topology,
-            p.summary?.scopes,
-            p.summary?.memberships,
+            previousSummary?.topology,
+            previousSummary?.scopes,
+            previousSummary?.memberships,
           ]) !==
             JSON.stringify([
               summary?.topology,
@@ -323,19 +371,48 @@ export function createProjectProjection(o: {
               summary?.memberships,
             ])
         ) {
-          for (const topology of [p.summary?.topology, summary?.topology]) {
+          for (
+            const topology of [previousSummary?.topology, summary?.topology]
+          ) {
             if (topology) repos.add(topology.repoID);
           }
           for (
             const membership of [
-              ...p.summary?.memberships ?? [],
+              ...previousSummary?.memberships ?? [],
               ...summary?.memberships ?? [],
             ]
           ) repos.add(membership.repoID);
         }
-        if (JSON.stringify(p.summary) !== JSON.stringify(summary)) {
+        const summaryChanged =
+          JSON.stringify(previousSummary) !== JSON.stringify(summary);
+        if (
+          summaryChanged || (existing &&
+            JSON.stringify(existing.summary) !== JSON.stringify(summary))
+        ) {
+          const p = existing ?? ensure(directory);
           p.summary = summary;
           dirty.add(directory);
+        }
+        if (summaryChanged) {
+          const rollupChanged =
+            previousSummary?.archived !== summary?.archived ||
+            previousSummary?.availability !== summary?.availability ||
+            previousSummary?.topology?.canonicalRoot !==
+              summary?.topology?.canonicalRoot ||
+            JSON.stringify(previousSummary?.scopes) !==
+              JSON.stringify(summary?.scopes);
+          if (rollupChanged) {
+            for (
+              const root of [
+                previousSummary?.topology?.canonicalRoot,
+                summary?.topology?.canonicalRoot,
+              ]
+            ) {
+              if (root && root !== directory && projects.has(root)) {
+                dirty.add(root);
+              }
+            }
+          }
         }
       }
       const reroute = repos.size > 0;
@@ -443,11 +520,23 @@ export function createProjectProjection(o: {
     /** Rows re-read the entity states the inbox accepted for them. */
     entities(keys: readonly string[] | "all") {
       const dirty = new Set<string>();
-      const prefix = entityKey("project", "");
+      const projectPrefix = entityKey("project", "");
+      const checkoutPrefix = entityKey("checkout", "");
+      const matches = (directory: string) =>
+        keys === "all" || keys.includes(projectPrefix + directory) ||
+        keys.includes(checkoutPrefix + directory);
       for (const directory of projects.keys()) {
-        if (keys === "all" || keys.includes(prefix + directory)) {
-          dirty.add(directory);
-        }
+        if (!matches(directory)) continue;
+        dirty.add(directory);
+        const root = (projects.get(directory)?.summary ?? summaries[directory])
+          ?.topology?.canonicalRoot;
+        if (root && root !== directory && projects.has(root)) dirty.add(root);
+      }
+      for (const [directory, summary] of Object.entries(summaries)) {
+        if (!matches(directory)) continue;
+        if (projects.has(directory)) dirty.add(directory);
+        const root = summary.topology?.canonicalRoot;
+        if (root && root !== directory && projects.has(root)) dirty.add(root);
       }
       publish(dirty);
     },
