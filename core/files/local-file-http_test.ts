@@ -7,8 +7,124 @@ import { cfg } from "../../tests/unit/core/support.ts";
 import { LocalFiles } from "./local-files.ts";
 import { LocalFileHttp, matchesIfNoneMatch } from "./local-file-http.ts";
 import { InlineImages } from "./inline-images.ts";
+import type { FileRendererPort } from "./local-file-http.ts";
 
 const limits = { maxbytes: 1024, maxpixels: 1000 };
+
+Deno.test("rendered file shells release admission, preserve logical paths, inert payloads and raw validators", async () => {
+  const root = await Deno.makeTempDir();
+  const reads = new ReadAdmission(undefined, 1);
+  const renderer = {
+    source: "builtin" as const,
+    pluginId: "markdown-renderer",
+    rendererId: "markdown",
+    label: "Markdown",
+    supportsLineHighlight: true,
+    maxRenderBytes: 2 * 1024 * 1024,
+  };
+  let outcome: Awaited<ReturnType<FileRendererPort["render"]>> = {
+    kind: "rendered",
+    renderer,
+    html: "<h1>Rendered</h1></script><script>bad()</script>",
+  };
+  let rendered = 0;
+  await Deno.writeTextFile(
+    join(root, "preview.html"),
+    '<html><head><script src="./assets/preview.js"></script></head><body></body></html>',
+  );
+  const service = new LocalFileHttp({
+    reads,
+    limits,
+    staticRoot: root,
+    theme: () => ({ theme: "otk-dark" }),
+    directory: () => Promise.resolve("/logical/work"),
+    files: {
+      fileBytes: () =>
+        Promise.resolve({
+          bytes: new TextEncoder().encode("# Raw"),
+          mime: "text/plain; charset=utf-8",
+          name: "plan.md",
+          resolved: "/private/home/plan.md",
+          logicalPath: "/logical/work/link/plan.md",
+          etag: '"hash"',
+        }),
+    },
+    renderer: {
+      match: () => renderer,
+      async render() {
+        const release = await reads.acquire(
+          new AbortController().signal,
+          true,
+          undefined,
+          "interactive",
+        );
+        release();
+        rendered++;
+        return outcome;
+      },
+    },
+  });
+  try {
+    const query = await service.response(
+      new Request(
+        "http://test/sidecars/box/api/local-file?session=tstv1-fixture&path=link%2Fplan.md",
+      ),
+    );
+    assertEquals(query.status, 302);
+    assertEquals(
+      query.headers.get("location"),
+      "http://test/sidecars/box/api/local-file/tstv1-fixture/logical/work/link/plan.md",
+    );
+    assertEquals(rendered, 0);
+    const url = query.headers.get("location")!;
+    const response = await service.pathResponse(
+      new Request(url, { headers: { "If-None-Match": '"hash"' } }),
+    );
+    assertEquals(response.status, 200);
+    assertEquals(response.headers.get("cache-control"), "private, no-store");
+    assertEquals(response.headers.get("etag"), null);
+    const text = await response.text();
+    assert(text.includes("\\u003c/script>"));
+    assert(text.includes("../../../../../../assets/preview.js"));
+    assert(!text.includes("<base"));
+    for (const suffix of ["?raw=1", "?download=1"]) {
+      const raw = await service.pathResponse(new Request(url + suffix));
+      assertEquals(raw.headers.get("etag"), '"hash"');
+      assertEquals(await raw.text(), "# Raw");
+      const cached = await service.pathResponse(
+        new Request(url + suffix, { headers: { "If-None-Match": '"hash"' } }),
+      );
+      assertEquals(cached.status, 304);
+    }
+    for (
+      const next of [{ kind: "error", reason: "Unavailable" }, {
+        kind: "too-large",
+        maxBytes: renderer.maxRenderBytes,
+      }] as const
+    ) {
+      outcome = next;
+      const response = await service.pathResponse(new Request(url));
+      assertEquals(response.status, 200);
+      assertEquals(
+        response.headers.get("content-type"),
+        "text/html; charset=utf-8",
+      );
+      assert((await response.text()).includes("sourceFallback"));
+    }
+    outcome = { kind: "abstain" };
+    const raw = await service.pathResponse(new Request(url));
+    assertEquals(raw.headers.get("etag"), '"hash"');
+    assertEquals(await raw.text(), "# Raw");
+    for (const suffix of ["?raw=2", "?raw=1&raw=1", "?download=0"]) {
+      assertEquals(
+        (await service.pathResponse(new Request(url + suffix))).status,
+        400,
+      );
+    }
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
 const png = Uint8Array.from(
   atob(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",

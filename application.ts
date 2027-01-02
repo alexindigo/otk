@@ -838,6 +838,12 @@ export async function startApplication(
       limits: cfg.images,
       reads: fileReads,
       directory: fileDirectory,
+      renderer: plugins.fileRendererPort(),
+      staticRoot,
+      theme: () => ({
+        theme: prefs.get().theme,
+        systemLight: prefs.get().systemLightTheme,
+      }),
     });
     const inlineImages = new InlineImages({
       files,

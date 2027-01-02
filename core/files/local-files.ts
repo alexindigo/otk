@@ -54,6 +54,7 @@ export type LocalFileBytes =
     mime: string;
     name: string;
     resolved: string;
+    logicalPath: string;
     etag: string;
   }
   | { reason: "outside" | "denied" | "missing" | "too-large" | "binary" };
@@ -1086,6 +1087,7 @@ export class LocalFiles {
         mime: raw ? "text/plain; charset=utf-8" : mime,
         name: basename(target.lexical),
         resolved: target.real,
+        logicalPath: target.lexical,
         etag,
       };
     } catch {

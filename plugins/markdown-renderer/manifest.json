@@ -1,0 +1,17 @@
+{
+  "manifestVersion": 1,
+  "id": "markdown-renderer",
+  "name": "Markdown Renderer",
+  "version": "1.0.0",
+  "description": "Renders Markdown files in File Preview and browser tabs.",
+  "license": "LGPL-3.0-only",
+  "runtime": { "server": "service.js" },
+  "fileRenderers": [
+    {
+      "id": "markdown",
+      "label": "Markdown",
+      "extensions": [".md", ".markdown"],
+      "supportsLineHighlight": true
+    }
+  ]
+}

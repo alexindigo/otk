@@ -213,7 +213,10 @@ export async function babysitterFixture(options: {
   }
   async function ready() {
     await until(
-      () => feature.host.statuses().some((row) => row.status === "ready"),
+      () =>
+        feature.host.statuses().some((row) =>
+          row.pluginId === "session-babysitter" && row.status === "ready"
+        ),
       evidence,
     );
     await feature.bridge.idle();

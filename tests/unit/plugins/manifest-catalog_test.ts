@@ -15,6 +15,58 @@ import {
 import { tempDir, test } from "../../support/resources.ts";
 import { fixtureManifest, writePlugin } from "./fixtures.ts";
 
+Deno.test("file renderer declarations normalize extensions without excluding other capabilities", () => {
+  const decl = {
+    id: "markdown",
+    label: "Markdown",
+    extensions: [".MD", ".markdown"],
+  };
+  const parsed = validateManifest({
+    ...fixtureManifest(),
+    fileRenderers: [decl],
+  }, "example");
+  assertEquals(parsed.fileRenderers, [{
+    ...decl,
+    extensions: [".md", ".markdown"],
+    supportsLineHighlight: false,
+  }]);
+  assertEquals(parsed.capabilities.sendPrompt, true);
+  assertEquals(parsed.ui.composerControls.length, 1);
+  for (
+    const fileRenderers of [
+      null,
+      {},
+      Array(5).fill(decl),
+      [{ ...decl, id: "../bad" }],
+      [decl, decl],
+      [{ ...decl, label: "\n" }],
+      [{ ...decl, label: "x".repeat(81) }],
+      [{ ...decl, extensions: [] }],
+      [{ ...decl, extensions: ["md"] }],
+      [{ ...decl, extensions: [".md", ".MD"] }],
+      [{ ...decl, extensions: Array(17).fill(".md") }],
+      [{ ...decl, extensions: [".with/slash"] }],
+      [{ ...decl, supportsLineHighlight: 1 }],
+      [{ ...decl, unknown: true }],
+    ]
+  ) {
+    assertThrows(
+      () =>
+        validateManifest({ ...fixtureManifest(), fileRenderers }, "example"),
+      TypeError,
+    );
+  }
+  assertThrows(
+    () =>
+      validateManifest({
+        ...fixtureManifest(),
+        runtime: {},
+        fileRenderers: [decl],
+      }, "example"),
+    TypeError,
+  );
+});
+
 Deno.test("manifest validates identity, paths, capabilities, hooks and bounded declarations", () => {
   const valid = validateManifest(fixtureManifest(), "example");
   assertEquals(valid.id, "example");

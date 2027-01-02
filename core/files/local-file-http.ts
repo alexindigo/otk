@@ -2,6 +2,7 @@
 import { HarnessError, type ReadAdmission } from "@otk/harness";
 import {
   decodeLocalFilePathSegments,
+  type EffectiveFileRenderer,
   encodeLocalFilePathSegments,
   LOCAL_FILE_QUERY_PARAM,
   LOCAL_FILE_ROUTE,
@@ -10,9 +11,38 @@ import {
 import { sessionID } from "../ws/params.ts";
 import {
   type ImageLimits,
+  type LocalFileBytes,
   type LocalFiles,
   validateLocalPath,
 } from "./local-files.ts";
+import { previewShell } from "./preview-shell.ts";
+
+export interface FileRendererPort {
+  match(name: string): EffectiveFileRenderer | undefined;
+  render(
+    input: { name: string; text: string; sha256: string },
+    signal: AbortSignal,
+  ): Promise<
+    | {
+      kind: "rendered";
+      renderer: EffectiveFileRenderer;
+      html: string;
+      title?: string;
+    }
+    | { kind: "abstain" }
+    | { kind: "too-large"; maxBytes: number }
+    | { kind: "error"; reason: string }
+  >;
+}
+export function rawFileQuery(query: URLSearchParams): boolean | undefined {
+  for (const key of ["raw", "download"]) {
+    if (
+      query.has(key) &&
+      (query.getAll(key).length !== 1 || query.get(key) !== "1")
+    ) return;
+  }
+  return query.has("raw") || query.has("download");
+}
 
 const ERROR_HEADERS = {
   "X-Content-Type-Options": "nosniff",
@@ -56,6 +86,9 @@ export class LocalFileHttp {
       limits: ImageLimits;
       reads: ReadAdmission;
       directory(sessionID: string, signal: AbortSignal): Promise<string>;
+      renderer?: FileRendererPort;
+      staticRoot?: string;
+      theme?(): { theme?: string; systemLight?: string };
     },
   ) {}
 
@@ -87,10 +120,10 @@ export class LocalFileHttp {
     if (request.method !== "GET") return rejection(405, "method");
     const query = new URL(request.url).searchParams;
     let id: string, path: string, documentQuery: string | undefined;
-    const rawMode = query.has("raw") || query.has("download");
+    const rawMode = rawFileQuery(query);
     try {
       if (
-        query.getAll("session").length !== 1 ||
+        rawMode === undefined || query.getAll("session").length !== 1 ||
         query.getAll("path").length !== 1 ||
         [...query.keys()].some((key) =>
           !["session", "path", "raw", "download", LOCAL_FILE_QUERY_PARAM]
@@ -149,8 +182,9 @@ export class LocalFileHttp {
       undefined,
       "interactive",
     );
+    let file: LocalFileBytes;
     try {
-      const file = await this.options.files.fileBytes(
+      file = await this.options.files.fileBytes(
         directory,
         path,
         this.options.limits,
@@ -158,51 +192,99 @@ export class LocalFileHttp {
         mode === "raw",
         id,
       );
-      if ("reason" in file) {
-        const status = {
-          outside: 403,
-          denied: 403,
-          missing: 404,
-          "too-large": 413,
-          binary: 415,
-        };
-        return rejection(status[file.reason], "file-" + file.reason);
-      }
-      if (mode === "file" && /\.(?:html?)$/i.test(file.name)) {
-        const location = new URL(
-          `${LOCAL_FILE_ROUTE}/${encodeURIComponent(id)}/${
-            encodeLocalFilePathSegments(file.resolved)
-          }`,
-          request.url,
-        );
-        if (documentQuery) location.search = `?${documentQuery}`;
-        return new Response(null, {
-          status: 302,
-          headers: { ...ERROR_HEADERS, Location: location.href },
-        });
-      }
-      const filename = encodeURIComponent(file.name).replace(
-        /[!'()*]/g,
-        (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
-      );
-      const headers = {
-        ...ERROR_HEADERS,
-        "Content-Type": file.mime,
-        "Content-Disposition": "inline; filename*=UTF-8''" + filename,
-        "Cache-Control": "private, no-cache",
-        ETag: file.etag,
-      };
-      if (matchesIfNoneMatch(request.headers.get("if-none-match"), file.etag)) {
-        return new Response(null, { status: 304, headers });
-      }
-      return new Response(file.bytes, {
-        headers: {
-          ...headers,
-          "Content-Length": String(file.bytes.byteLength),
-        },
-      });
     } finally {
       release();
     }
+    if ("reason" in file) {
+      const status = {
+        outside: 403,
+        denied: 403,
+        missing: 404,
+        "too-large": 413,
+        binary: 415,
+      };
+      return rejection(status[file.reason], "file-" + file.reason);
+    }
+    const html = /\.(?:html?)$/i.test(file.name);
+    const renderer = !html
+      ? this.options.renderer?.match(file.name)
+      : undefined;
+    // Native HTML document queries belong to that document, not to OTK.
+    const pathRaw = mode === "path" && renderer
+      ? rawFileQuery(new URL(request.url).searchParams)
+      : false;
+    if (pathRaw === undefined) return rejection(400, "params");
+    if (mode === "file" && (html || renderer)) {
+      const location = new URL(
+        `${LOCAL_FILE_ROUTE}/${encodeURIComponent(id)}/${
+          encodeLocalFilePathSegments(html ? file.resolved : file.logicalPath)
+        }`,
+        request.url,
+      );
+      if (documentQuery) location.search = `?${documentQuery}`;
+      return new Response(null, {
+        status: 302,
+        headers: {
+          ...ERROR_HEADERS,
+          "Cache-Control": html ? "no-store" : "private, no-store",
+          Location: location.href,
+        },
+      });
+    }
+    if (mode === "path" && renderer && !pathRaw) {
+      const text = new TextDecoder().decode(file.bytes);
+      const result = await this.options.renderer!.render({
+        name: file.name,
+        text,
+        sha256: file.etag,
+      }, signal);
+      if (result.kind !== "abstain") {
+        const rawUrl = new URL(request.url);
+        rawUrl.search = "?raw=1";
+        // api/local-file/session and each logical path segment except the filename.
+        const depth = 2 + file.logicalPath.split("/").filter(Boolean).length;
+        const shell = await previewShell(this.options.staticRoot!, depth, {
+          name: file.name,
+          logicalPath: file.logicalPath,
+          rawUrl: rawUrl.href,
+          ...this.options.theme?.(),
+          ...(result.kind === "rendered"
+            ? { html: result.html, title: result.title }
+            : {
+              sourceFallback: text,
+              ...(result.kind === "error"
+                ? { error: result.reason }
+                : { tooLarge: result.maxBytes }),
+            }),
+        });
+        return new Response(shell, {
+          headers: {
+            ...ERROR_HEADERS,
+            "Content-Type": "text/html; charset=utf-8",
+            "Cache-Control": "private, no-store",
+          },
+        });
+      }
+    }
+    const filename = encodeURIComponent(file.name).replace(
+      /[!'()*]/g,
+      (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase(),
+    );
+    const headers = {
+      ...ERROR_HEADERS,
+      "Content-Type": pathRaw ? "text/plain; charset=utf-8" : file.mime,
+      "Content-Disposition": "inline; filename*=UTF-8''" + filename,
+      "Cache-Control": "private, no-cache",
+      ETag: file.etag,
+    };
+    if (matchesIfNoneMatch(request.headers.get("if-none-match"), file.etag)) {
+      return new Response(null, { status: 304, headers });
+    }
+    return new Response(file.bytes, {
+      headers: {
+        ...headers,
+        "Content-Length": String(file.bytes.byteLength),
+      },
+    });
   }
 }

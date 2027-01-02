@@ -33,12 +33,19 @@ import {
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import {
+  MAX_RENDER_FILE_BYTES,
+  MAX_RENDER_OUTPUT_BYTES,
   pluginControlReceipt,
   PluginFeature,
   pluginIdentity,
   pluginPolicyReceipt,
+  resolveFileRenderers,
 } from "../../../core/plugins/feature.ts";
-import { PluginCatalog } from "../../../core/plugins/catalog.ts";
+import {
+  PluginCatalog,
+  type PluginEntry,
+} from "../../../core/plugins/catalog.ts";
+import { validateManifest } from "../../../core/plugins/manifest.ts";
 import type {
   PluginAuthority,
   PluginWorker,
@@ -62,6 +69,143 @@ import { fixturePage } from "../../support/message-pages.ts";
 
 const sessionID = "tstv1-parent";
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
+
+Deno.test("file renderer resolution is stable user before builtin then plugin ID, excluding inactive entries", () => {
+  function entry(
+    id: string,
+    source: "user" | "builtin",
+    changes: Partial<PluginEntry> = {},
+  ): PluginEntry {
+    return {
+      source,
+      id,
+      directory: "/",
+      enabled: true,
+      paused: false,
+      approvalExpired: false,
+      overridesBuiltin: false,
+      manifest: validateManifest({
+        manifestVersion: 1,
+        id,
+        name: id,
+        version: "1",
+        runtime: { server: "service.js" },
+        fileRenderers: [{ id: "render", label: id, extensions: [".md"] }],
+      }, id),
+      ...changes,
+    };
+  }
+  const result = resolveFileRenderers([
+    entry("z", "builtin"),
+    entry("z", "user"),
+    entry("a", "builtin"),
+    entry("a", "user"),
+    entry("off", "user", { enabled: false }),
+    entry("paused", "user", { paused: true }),
+    entry("error", "user", { error: "bad" }),
+    entry("expired", "user", { approvalExpired: true }),
+  ]);
+  assertEquals(
+    result[".md"].map(({ renderer }) =>
+      `${renderer.source}:${renderer.pluginId}`
+    ),
+    ["user:a", "user:z", "builtin:a", "builtin:z"],
+  );
+});
+
+test("file renderer port validates size/output, supports abstention and fences in-flight disable", async () => {
+  await using f = await fixture(false, false);
+  const fileRenderers = [{
+    id: "markdown",
+    label: "Markdown",
+    extensions: [".md"],
+    supportsLineHighlight: true,
+  }];
+  const directory = join(f.feature.catalog.builtinRoot, "example");
+  const raw = parseJson<Record<string, unknown>>(
+    await Deno.readTextFile(join(directory, "manifest.json")),
+  );
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify({ ...raw, fileRenderers }),
+  );
+  await f.feature.start();
+  const port = f.feature.fileRendererPort(),
+    signal = new AbortController().signal;
+  assertEquals(port.match("PLAN.MD")?.rendererId, "markdown");
+  const input = { name: "test.md", text: "# Test", sha256: "hash" };
+  const result = Promise.withResolvers<unknown>();
+  const called = Promise.withResolvers<void>();
+  let output: unknown = { html: "<h1>Test</h1>" };
+  f.feature.host.request = <T>() => Promise.resolve(output as T);
+  assertEquals((await port.render(input, signal)).kind, "rendered");
+  output = null;
+  assertEquals((await port.render(input, signal)).kind, "abstain");
+  output = { html: "x".repeat(MAX_RENDER_OUTPUT_BYTES + 1) };
+  assertEquals((await port.render(input, signal)).kind, "error");
+  output = { html: "ok", title: 42 };
+  assertEquals((await port.render(input, signal)).kind, "error");
+  assertEquals(
+    await port.render({
+      ...input,
+      text: "\u00e9".repeat(MAX_RENDER_FILE_BYTES / 2 + 1),
+    }, signal),
+    { kind: "too-large", maxBytes: MAX_RENDER_FILE_BYTES },
+  );
+  f.feature.host.request = <T>() => {
+    called.resolve();
+    return result.promise as Promise<T>;
+  };
+  const pending = port.render(input, signal);
+  await called.promise;
+  const disabling = f.rpc.dispatch("plugins.setEnabled", {
+    source: "builtin",
+    pluginId: "example",
+    enabled: false,
+  });
+  await disabling;
+  assertEquals(port.match("test.md"), undefined);
+  assertEquals(f.feature.snapshotCatalog().fileRenderers, {});
+  result.resolve({ html: "<h1>Late</h1>" });
+  assertEquals((await pending).kind, "abstain");
+});
+
+test("file renderer abstention falls through in server-owned candidate order", async () => {
+  await using f = await fixture(false, false);
+  for (const id of ["example", "z-fallback"]) {
+    const directory = id === "example"
+      ? join(f.feature.catalog.builtinRoot, id)
+      : await writePlugin(f.feature.catalog.builtinRoot, id);
+    const path = join(directory, "manifest.json");
+    const raw = parseJson<Record<string, unknown>>(
+      await Deno.readTextFile(path),
+    );
+    await Deno.writeTextFile(
+      path,
+      JSON.stringify({
+        ...raw,
+        fileRenderers: [{ id: "document", label: id, extensions: [".md"] }],
+      }),
+    );
+  }
+  await f.feature.start();
+  const calls: string[] = [];
+  f.feature.host.request = <T>(_source: unknown, id: string) => {
+    calls.push(id);
+    return Promise.resolve(
+      (id === "example" ? null : { html: "<p>Fallback</p>" }) as T,
+    );
+  };
+  const result = await f.feature.fileRendererPort().render(
+    { name: "test.md", text: "source", sha256: "hash" },
+    new AbortController().signal,
+  );
+  assertEquals(calls, ["example", "z-fallback"]);
+  assertEquals(result.kind, "rendered");
+  if (result.kind === "rendered") {
+    assertEquals(result.renderer.pluginId, "z-fallback");
+  }
+});
 function entity(terminal = 10): EntityState {
   return {
     id: sessionID,

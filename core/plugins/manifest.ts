@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import type { FileRendererDecl } from "@otk/protocol";
+export type { FileRendererDecl } from "@otk/protocol";
 export const pluginHooks = [
   "session.runEnded",
   "session.settled",
@@ -29,6 +31,7 @@ export interface PluginManifest {
   hooks: PluginHook[];
   capabilities: { network: false; sendPrompt: boolean };
   ui: { composerControls: ComposerControl[] };
+  fileRenderers?: FileRendererDecl[];
 }
 export const pluginIDPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
@@ -109,6 +112,7 @@ export function validateManifest(
     "hooks",
     "capabilities",
     "ui",
+    "fileRenderers",
   ]);
   if (
     item.manifestVersion !== 1 || typeof item.id !== "string" ||
@@ -139,6 +143,10 @@ export function validateManifest(
     throw new TypeError("Too many composer controls");
   }
   const composerControls = controls.map(control);
+  const fileRenderers = validateFileRenderers(item.fileRenderers);
+  if (fileRenderers?.length && runtime?.server === undefined) {
+    throw new TypeError("File renderers require runtime.server");
+  }
   if (
     new Set(composerControls.map((item) => item.id)).size !==
       composerControls.length
@@ -170,7 +178,58 @@ export function validateManifest(
       sendPrompt: flag(capabilities.sendPrompt, false),
     },
     ui: { composerControls },
+    ...(fileRenderers === undefined ? {} : { fileRenderers }),
   };
+}
+export function validateFileRenderers(
+  value: unknown,
+): FileRendererDecl[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length > 4) {
+    throw new TypeError("Invalid file renderers");
+  }
+  const ids = new Set<string>(), extensions = new Set<string>();
+  return value.map((raw) => {
+    const item = record(raw, [
+      "id",
+      "label",
+      "extensions",
+      "supportsLineHighlight",
+    ]);
+    if (
+      typeof item.id !== "string" || !pluginIDPattern.test(item.id) ||
+      ids.has(item.id)
+    ) {
+      throw new TypeError("Invalid renderer ID");
+    }
+    ids.add(item.id);
+    if (
+      !Array.isArray(item.extensions) || !item.extensions.length ||
+      item.extensions.length > 16
+    ) {
+      throw new TypeError("Invalid renderer extensions");
+    }
+    const normalized = item.extensions.map((extension: unknown) => {
+      if (
+        typeof extension !== "string" ||
+        !/^\.[a-z0-9][a-z0-9.+-]{0,15}$/i.test(extension)
+      ) {
+        throw new TypeError("Invalid renderer extension");
+      }
+      const lower = extension.toLowerCase();
+      if (extensions.has(lower)) {
+        throw new TypeError("Duplicate renderer extension");
+      }
+      extensions.add(lower);
+      return lower;
+    });
+    return {
+      id: item.id,
+      label: text(item.label, 80),
+      extensions: normalized,
+      supportsLineHighlight: flag(item.supportsLineHighlight, false),
+    };
+  });
 }
 export function pluginNamespace(source: PluginSource, id: string): string {
   if (!pluginIDPattern.test(id)) throw new TypeError("Invalid plugin ID");

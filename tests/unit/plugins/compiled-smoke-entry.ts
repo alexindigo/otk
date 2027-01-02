@@ -163,6 +163,58 @@ async function approvedUserSmoke(state: string): Promise<void> {
   }
 }
 
+async function markdownSmoke(state: string): Promise<void> {
+  const catalog = new PluginCatalog(state),
+    ready = Promise.withResolvers<void>();
+  const host = new PluginHost({
+    catalog,
+    rpc: () => {
+      throw new Error("Unexpected Markdown RPC");
+    },
+    changed(status) {
+      if (status.status === "ready") ready.resolve();
+      if (status.status === "failed" || status.status === "degraded") {
+        ready.reject(new Error(status.lastError));
+      }
+    },
+  });
+  try {
+    const entry = (await catalog.discover()).find((entry) =>
+      entry.id === "markdown-renderer"
+    );
+    if (!entry || entry.error) {
+      throw new Error("Missing built-in Markdown renderer");
+    }
+    await host.start(entry);
+    await ready.promise;
+    const result = await host.request<{ html: string }>(
+      "builtin",
+      entry.id,
+      "render",
+      "markdown",
+      {
+        name: "compiled.md",
+        text: "# Compiled Markdown\n\n- [x] task\n\n==highlight==\n",
+      },
+    );
+    if (
+      !result.html.includes(">Compiled Markdown</h1>") ||
+      !result.html.includes('type="checkbox"') ||
+      !result.html.includes("<mark>highlight</mark>")
+    ) {
+      throw new Error("Compiled Markdown did not render");
+    }
+    console.log(
+      JSON.stringify({
+        builtinMarkdown: "rendered-heading-task-highlight",
+        cwd: Deno.cwd(),
+      }),
+    );
+  } finally {
+    await host.close();
+  }
+}
+
 async function compiledSmoke(): Promise<void> {
   if (typeof activate !== "function" || manifest.id !== "compiled-smoke") {
     throw new Error("Missing embedded smoke fixture");
@@ -220,6 +272,7 @@ async function compiledSmoke(): Promise<void> {
     await ready;
     if (!observed) throw new Error("No embedded Worker result");
     await builtinSmoke(state);
+    await markdownSmoke(state);
     await approvedUserSmoke(state);
     console.log(
       JSON.stringify({
