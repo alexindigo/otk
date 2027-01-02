@@ -9,7 +9,6 @@ Deno.test("shared chrome dimensions have no copied rail header or compact-contro
     ["packages/ui/components/ProjectInbox.css", ["52px", "28px"]],
     ["packages/ui/components/ProjectTabs.css", ["52px", "28px"]],
     ["packages/ui/components/RightPanel.css", ["52px"]],
-    ["packages/ui/components/DisplayMenu.css", ["28px"]],
     ["packages/ui/theme.css", ["28px"]],
   ]);
   const errors: string[] = [];

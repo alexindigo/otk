@@ -22,7 +22,3 @@
   align-items: center;
   gap: var(--space-1);
 }
-.otk-owner-artwork[data-small] > svg {
-  inline-size: auto;
-  block-size: var(--text-prose);
-}

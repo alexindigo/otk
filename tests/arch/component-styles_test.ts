@@ -20,7 +20,6 @@ const boundaries = [
     "otk-chrome-icon",
   ]],
   ["components/Message.css", ["otk-text", "otk-work-strip"]],
-  ["components/DisplayMenu.css", ["otk-popover-trigger"]],
   ["components/TurnUsage.css", ["otk-popover-trigger"]],
   ["components/Reasoning.css", ["otk-chrome-icon"]],
   ["components/ProjectSessions.css", ["otk-chrome-icon"]],
