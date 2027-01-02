@@ -161,7 +161,7 @@ export default function Menu(props: {
           }
         }}
         onKeyDown={(event) => {
-          if (event.target !== root() && !registry.itemFor(event.target)) {
+          if (event.target !== root() && !registry.owns(event.target)) {
             return;
           }
           const rows = items(),

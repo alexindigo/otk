@@ -136,6 +136,49 @@ Deno.test("menu registry requests dismissal only through its explicit policy", (
   });
 });
 
+Deno.test("menu ownership retains unavailable registered controls but excludes private and detached controls", () => {
+  const nativeNode = Object.getOwnPropertyDescriptor(globalThis, "Node");
+  Object.defineProperty(globalThis, "Node", {
+    configurable: true,
+    value: class Node {},
+  });
+  try {
+    createRoot((dispose) => {
+      try {
+        const f = fixture();
+        const a = f.item("Alpha"),
+          b = f.item("Beta"),
+          privateItem = f.item("Private");
+        const registry = createMenuRegistry({
+          root: () => f.root,
+          visible: f.visible,
+          dismiss() {},
+        });
+        registry.port.register(a);
+        const removeB = registry.port.register(b);
+        registry.port.notifyFocus(a.element);
+        f.unavailable.add(a.element);
+        assertEquals(registry.owns(a.element), true);
+        assertEquals(registry.owns(privateItem.element), false);
+        assertEquals(registry.owns(null), false);
+        assertEquals(registry.itemFor(a.element), undefined);
+        assertEquals(registry.items(), [b]);
+        assertEquals(registry.itemFor(b.element), b);
+        assertEquals(registry.port.tabIndex(() => b.element), 0);
+        f.elements.splice(f.elements.indexOf(a.element), 1);
+        assertEquals(registry.owns(a.element), false);
+        removeB();
+        assertEquals(registry.owns(b.element), false);
+      } finally {
+        dispose();
+      }
+    });
+  } finally {
+    if (nativeNode) Object.defineProperty(globalThis, "Node", nativeNode);
+    else Reflect.deleteProperty(globalThis, "Node");
+  }
+});
+
 Deno.test("useMenuItem outside a menu has zero registration or presentation side effects", () => {
   createRoot((dispose) => {
     try {

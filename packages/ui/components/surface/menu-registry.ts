@@ -106,6 +106,15 @@ export function createMenuRegistry(options: {
       target instanceof Node && item.element.contains(target)
     );
   }
+  /** Keyboard ownership survives a registered item's loss of availability. */
+  function owns(target: EventTarget | null): boolean {
+    const root = options.root();
+    return !!root && registered().some((item) =>
+      root.contains(item.element) &&
+      (target === item.element ||
+        target instanceof Node && item.element.contains(target))
+    );
+  }
   function rove(item: RegisteredMenuItem | undefined) {
     setActive(item?.element);
     item?.focus();
@@ -114,7 +123,7 @@ export function createMenuRegistry(options: {
     tracked = undefined;
     setActive(undefined);
   }
-  return { port, items, itemFor, rove, reset };
+  return { port, items, itemFor, owns, rove, reset };
 }
 
 export interface MenuItemBinding {
