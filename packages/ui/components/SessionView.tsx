@@ -105,7 +105,10 @@ import {
   type ViewportSnapshot,
 } from "./viewport.ts";
 import JumpToLatest from "./JumpToLatest.tsx";
-import { POPOVER_BLOCK_START } from "./surface/Popover.tsx";
+import {
+  POPOVER_BLOCK_CLEARANCE,
+  POPOVER_BLOCK_START,
+} from "./surface/Popover.tsx";
 import { highlightingScope } from "../highlight/client.ts";
 import {
   HighlightProvider,
@@ -2008,14 +2011,29 @@ export default function SessionView(props: {
                     }}
                   </Show>
                 </div>
-                {props.transcriptOverlay}
+                <div
+                  class={[
+                    "otk-transcript-notifications",
+                    POPOVER_BLOCK_CLEARANCE,
+                  ]}
+                >
+                  {props.transcriptOverlay}
+                </div>
               </div>
               <div class="otk-session-docks" hidden={!auxiliaryVisible()}>
                 <For
                   each={docks()}
                   keyed={(dock) => dock.id}
                 >
-                  {(dock) => dock().component()}
+                  {(dock) => (
+                    <div
+                      class="otk-session-dock-item otk-composer-surface"
+                      hidden={!props.dockHost ||
+                        !dock().visible(sessionPorts, props.dockHost)}
+                    >
+                      {dock().component()}
+                    </div>
+                  )}
                 </For>
               </div>
             </div>

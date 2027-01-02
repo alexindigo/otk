@@ -103,6 +103,20 @@
   contain: size;
   container: transcript-viewport / size;
 }
+.otk-transcript-notifications {
+  contain: size;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.otk-transcript-notifications > div,
+.otk-transcript-notifications > div > div {
+  display: contents;
+}
+.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-notifications,
+.otk-transcript-stage[data-inline-confirmation] > .otk-transcript-notifications {
+  contain: inline-size;
+  min-block-size: 0;
+}
 
 /* The content pane excludes the composer. A visible dock fills one half;
    the transcript fills the other, or the whole pane when no dock is shown. */
@@ -128,7 +142,7 @@
 .otk-session-content:has(> .otk-session-docks:not([hidden])) > .otk-transcript-stage {
   min-block-size: 0;
 }
-.otk-composer-surface:not([hidden]) {
+.otk-session-dock-item:not([hidden]) {
   display: flex;
   inline-size: 100%;
   max-inline-size: var(--lane-width);

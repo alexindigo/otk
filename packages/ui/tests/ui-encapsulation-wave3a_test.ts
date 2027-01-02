@@ -87,3 +87,122 @@ Deno.test("W3A: ProjectTabs owns both paging cells around shared EdgeTriangle fa
     /EdgeTriangle\.css/,
   );
 });
+
+Deno.test("W3A: InlineTakeovers owns spacing around each contribution", async () => {
+  const source = await read("components/ComposerTakeovers.tsx");
+  assertMatch(
+    source,
+    /<div class="otk-inline-takeover-slot">\s*\{item\(\)\.component\(\{/,
+  );
+  assertStringIncludes(
+    source,
+    "opened: (home) => keyboard?.focusOwner.takeoverOpened(home)",
+  );
+  const slot = rules(await read("components/ComposerTakeovers.css"))
+    .find((rule) => rule.selector === ".otk-inline-takeover-slot");
+  assertEquals(
+    slot?.declarations.get("margin-block-end"),
+    "var(--message-gap,var(--space-6))",
+  );
+  const question = rules(await read("components/QuestionDock.css"))
+    .filter((rule) => rule.selector === ".otk-question-dock");
+  assert(
+    question.every((rule) =>
+      [...rule.declarations.keys()].every((key) => !key.startsWith("margin"))
+    ),
+  );
+});
+
+Deno.test("W3A: SessionView owns dock framing while Terminal keeps its ARIA mount", async () => {
+  const session = await read("components/SessionView.tsx");
+  assertMatch(
+    session,
+    /<div\s+class="otk-session-dock-item otk-composer-surface"\s+hidden=\{!props.dockHost \|\|\s*!dock\(\)\.visible\(sessionPorts, props.dockHost\)\}\s*>\s*\{dock\(\)\.component\(\)\}/,
+  );
+  const css = await read("components/SessionView.css");
+  assertNotMatch(css, /\.otk-composer-surface/);
+  const slot = rules(css)
+    .find((rule) => rule.selector === ".otk-session-dock-item:not([hidden])")
+    ?.declarations;
+  for (
+    const [key, value] of [
+      ["display", "flex"],
+      ["inline-size", "100%"],
+      ["max-inline-size", "var(--lane-width)"],
+      ["min-block-size", "0"],
+      ["margin-inline", "auto"],
+    ]
+  ) assertEquals(slot?.get(key), value);
+  const terminal = await read("features/terminal/Terminal.tsx");
+  assertNotMatch(terminal, /otk-composer-surface/);
+  assertMatch(
+    terminal,
+    /id=\{terminalDockID\(target.sessionID\)\}\s+class="otk-terminal-dock-host"\s+hidden=\{target.box.mode !== "docked"\}/,
+  );
+  const source = new Source(terminal);
+  const host = source.all.find((node) =>
+    node.type === "JSXElement" &&
+    source.string(source.attr(node.openingElement, "class")) ===
+      "otk-terminal-dock-host"
+  );
+  assert(host);
+  assertEquals(source.parent.get(host)?.type, "JSXFragment");
+  const terminalCss = rules(await read("features/terminal/terminal.css"));
+  const hostCss = terminalCss.find((rule) =>
+    rule.selector.includes(".otk-terminal-dock-host:not([hidden])")
+  )?.declarations;
+  assertEquals(hostCss?.get("display"), "flex");
+  assertEquals(hostCss?.get("flex"), "1");
+});
+
+Deno.test("W3A: SessionView owns notification containment and overlay occupancy", async () => {
+  const session = await read("components/SessionView.tsx");
+  assertMatch(
+    session,
+    /class=\{\[\s*"otk-transcript-notifications",\s*POPOVER_BLOCK_CLEARANCE,?\s*\]\}\s*>\s*\{props.transcriptOverlay\}/,
+  );
+  const css = rules(await read("components/SessionView.css"));
+  const notifications = css
+    .find((rule) => rule.selector === ".otk-transcript-notifications")
+    ?.declarations;
+  assertEquals(notifications?.get("display"), "grid");
+  assertEquals(notifications?.get("contain"), "size");
+  assertEquals(
+    notifications?.get("grid-template"),
+    "minmax(0,1fr)/minmax(0,1fr)",
+  );
+  for (
+    const selector of [
+      ".otk-transcript-notifications>div",
+      ".otk-transcript-notifications>div>div",
+    ]
+  ) {
+    assertEquals(
+      css.find((rule) => rule.selector === selector)?.declarations.get(
+        "display",
+      ),
+      "contents",
+    );
+  }
+  for (
+    const selector of [
+      ".otk-session-view:has([data-popover-placement=bounds-end]:popover-open) .otk-transcript-notifications",
+      ".otk-transcript-stage[data-inline-confirmation]>.otk-transcript-notifications",
+    ]
+  ) {
+    const occupancy = css.find((rule) =>
+      rule.selector.replaceAll('"', "") === selector
+    )?.declarations;
+    assertEquals(occupancy?.get("contain"), "inline-size");
+    assertEquals(occupancy?.get("min-block-size"), "0");
+  }
+  assertNotMatch(
+    await read("shell/Shell.css"),
+    /otk-session-view|otk-transcript-stage|otk-transcript-notifications/,
+  );
+  const shell = await read("shell/Shell.tsx");
+  assertNotMatch(shell, /otk-transcript-notifications|POPOVER_BLOCK_CLEARANCE/);
+  assertStringIncludes(shell, "onSettled(() => props.mount(element))");
+  assertStringIncludes(shell, "return <div ref={element} />;");
+  assertStringIncludes(shell, "<TranscriptToastSlot");
+});

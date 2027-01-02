@@ -79,16 +79,3 @@
   place-content: center;
   padding-inline: var(--lane-gutter);
 }
-.otk-transcript-notifications {
-  contain: size;
-  display: grid;
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-}
-.otk-transcript-notifications > div {
-  display: contents;
-}
-.otk-session-view:has([data-popover-placement="bounds-end"]:popover-open) .otk-transcript-notifications,
-.otk-transcript-stage[data-inline-confirmation] > .otk-transcript-notifications {
-  contain: inline-size;
-  min-block-size: 0;
-}

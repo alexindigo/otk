@@ -5,7 +5,8 @@
   min-width: 0;
   min-height: 0;
 }
-.otk-terminal-dialog-host {
+.otk-terminal-dialog-host,
+.otk-terminal-dock-host:not([hidden]) {
   display: flex;
   flex: 1;
   min-width: 0;
