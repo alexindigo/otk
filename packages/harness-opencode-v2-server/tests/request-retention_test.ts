@@ -1521,3 +1521,193 @@ test("V2RequestRetention retries transient background migration errors with back
   assertEquals(errors2.length, 4);
   assertEquals(scope2.get("requests/schema"), "1");
 });
+
+test("V2RequestRetention propagates transient storage.get errors in #migrateIndexChunk without deleting valid index rows or advancing the cursor", async () => {
+  const root = await tempDir("v2-migrate-index-get-error-");
+  const { store, close } = testPluginRecords(root);
+  resources().defer("index get error storage", close);
+  const scope = store.scope("opencode-v2-server");
+  scope.set("requests/schema", "1");
+  const payload = "q".repeat(300);
+  seedLegacySettledRecord(scope, {
+    sessionID: "s-idx",
+    id: "r-keep",
+    created: 100,
+    position: { after: 4, rank: 1, basis: "stream" },
+    payload,
+    enrollSettled: true,
+  });
+  const targetIdentityKey = testIdentityKey("s-idx", "r-keep");
+  const timelineKey = testIndexKey(
+    "timeline",
+    "s-idx",
+    testClockKey(100, "request:r-keep"),
+  );
+  const base = legacyRecordStorage(scope);
+  let failTimelineRead = false;
+  const storage = {
+    ...base,
+    get(input: { key: string }, call: { signal: AbortSignal }) {
+      if (failTimelineRead && input.key === targetIdentityKey) {
+        failTimelineRead = false;
+        return Promise.reject(
+          Object.assign(new Error("database is locked"), {
+            code: "ERR_SQLITE_ERROR",
+          }),
+        );
+      }
+      return base.get(input, call);
+    },
+  };
+  const retention = new V2RequestRetention(() => storage, 10, {
+    migrationChunkSize: 5,
+    migrationYieldMs: 10_000,
+  });
+  resources().defer("index get error retention", () => retention.close());
+  await retention.initialize();
+
+  // Step through Phase "settled" and Phase "identity" until Phase "timeline".
+  while (
+    parseMigrationState(scope.get("requests/migration"))?.phase !== "timeline"
+  ) {
+    assertEquals(await retention.migrateStep(), true);
+  }
+  const beforeErrorState = parseMigrationState(scope.get("requests/migration"));
+  assertEquals(beforeErrorState, { phase: "timeline" });
+
+  // Inject a transient storage.get error during Phase "timeline".
+  failTimelineRead = true;
+  await assertRejects(
+    () => retention.migrateStep(),
+    Error,
+    "database is locked",
+  );
+
+  // The valid index row must NOT be deleted and the cursor must NOT advance.
+  assertEquals(scope.get(timelineKey) !== undefined, true);
+  assertEquals(
+    parseMigrationState(scope.get("requests/migration")),
+    { phase: "timeline" },
+  );
+  assertEquals(scope.get("requests/schema"), "1");
+
+  // Retrying completes migration cleanly and compacts the surviving index rows.
+  while (await retention.migrateStep()) {
+    // stepping to completion
+  }
+  assertEquals(scope.get("requests/schema"), "2");
+  assertEquals(scope.get("requests/migration"), undefined);
+  const compactedTimeline = scope.get(timelineKey);
+  assertEquals(compactedTimeline !== undefined, true);
+  assertEquals(isThinIndexPointer(compactedTimeline!), true);
+  assertEquals(compactedTimeline!.includes(payload), false);
+  assertEquals(
+    (await retention.page("s-idx", undefined, 10)).map((m) => m.id),
+    ["request:r-keep"],
+  );
+  assertEquals(
+    (await retention.page("s-idx", undefined, 10, "sequence")).map((m) => m.id),
+    ["request:r-keep"],
+  );
+});
+
+test("V2RequestRetention auto-resumes background migration on successful put() after backoff exhaustion", async () => {
+  const root = await tempDir("v2-migration-auto-resume-");
+  const { store, close } = testPluginRecords(root);
+  resources().defer("auto resume storage", close);
+  const scope = store.scope("opencode-v2-server");
+  scope.set("requests/schema", "1");
+  scope.set("requests/settled-count", "99");
+
+  for (let i = 0; i < 10; i++) {
+    seedLegacySettledRecord(scope, {
+      sessionID: "s-resume",
+      id: `leg-${String(i).padStart(2, "0")}`,
+      created: 100 + i * 10,
+      position: { after: i + 1, rank: 1, basis: "stream" },
+      payload: "r".repeat(200),
+      enrollSettled: false,
+    });
+  }
+  seedLegacySettledRecord(scope, {
+    sessionID: "s-resume",
+    id: "pre-1",
+    created: 200,
+    position: { after: 20, rank: 1, basis: "stream" },
+    enrollSettled: true,
+  });
+  seedLegacySettledRecord(scope, {
+    sessionID: "s-resume",
+    id: "pre-2",
+    created: 210,
+    position: { after: 21, rank: 1, basis: "stream" },
+    enrollSettled: true,
+  });
+
+  const base = legacyRecordStorage(scope);
+  let failScans = true;
+  const errors: unknown[] = [];
+  const storage = {
+    ...base,
+    scan(
+      input: { prefix?: string; cursor?: string; limit?: number },
+      call: { signal: AbortSignal },
+    ) {
+      if (failScans) {
+        return Promise.reject(new Error("storage temporarily unavailable"));
+      }
+      return base.scan(input, call);
+    },
+  };
+  const retention = new V2RequestRetention(() => storage, 5, {
+    migrationChunkSize: 5,
+    migrationYieldMs: 0,
+    migrationRetryBaseMs: 1,
+    migrationRetryMaxMs: 4,
+    migrationMaxRetries: 2,
+    onMigrationError: (error) => errors.push(error),
+  });
+  resources().defer("auto resume retention", () => retention.close());
+  await retention.initialize();
+  await retention.migrationDone();
+
+  // Exhausted retries during Phase "settled": still schema "1".
+  assertEquals(errors.length, 3);
+  assertEquals(scope.get("requests/schema"), "1");
+
+  // Storage recovers; a successful live put() must automatically restart migration.
+  failScans = false;
+  await retention.put({
+    sessionID: "s-resume",
+    id: "live-after-recovery",
+    outcome: {
+      id: "request:live-after-recovery",
+      sessionID: "s-resume",
+      role: "context",
+      time: { created: 300 },
+      parts: [],
+    },
+    position: { after: 30, rank: 1, basis: "stream" },
+  });
+  await retention.migrationDone();
+
+  assertEquals(scope.get("requests/schema"), "2");
+  assertEquals(scope.get("requests/migration"), undefined);
+  assertEquals(scope.get("requests/settled-count"), "5");
+  assertEquals(
+    scope.scan({ prefix: "requests/settled/", limit: 20 }).length,
+    5,
+  );
+  assertEquals(
+    (await retention.get("s-resume", "live-after-recovery"))?.id,
+    "live-after-recovery",
+  );
+  for (
+    const row of [
+      ...scope.scan({ prefix: "requests/timeline/", limit: 20 }),
+      ...scope.scan({ prefix: "requests/sequence/", limit: 20 }),
+    ]
+  ) {
+    assertEquals(isThinIndexPointer(row.value), true);
+  }
+});

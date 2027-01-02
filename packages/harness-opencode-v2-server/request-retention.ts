@@ -754,8 +754,12 @@ export class V2RequestRetention implements RequestRetention {
     sessionID: string,
     id: string,
   ): Promise<RetainedRequest | undefined> {
+    const key = prefix(sessionID, "identity") + encodeURIComponent(id);
+    const raw = await this.#records.get(key);
+    if (raw === undefined) return undefined;
     try {
-      return await this.#read(sessionID, id);
+      const parsed = parseJson(raw);
+      return isValidIdentityRow(parsed, key, sessionID) ? parsed : undefined;
     } catch {
       return undefined;
     }
@@ -990,6 +994,9 @@ export class V2RequestRetention implements RequestRetention {
             effectiveSchema === "1" ? this.#migrationChunkSize : undefined,
           );
         }
+      }
+      if (!this.#closed && this.#schema === "1" && !this.#migrationLoop) {
+        this.#startMigration();
       }
       return position;
     });
