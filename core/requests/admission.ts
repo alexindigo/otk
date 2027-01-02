@@ -23,6 +23,7 @@ const interactiveReads: ReadonlySet<string> = new Set<RpcMethod>([
   "session.outbox.check",
   "session.outbox.input",
   "session.outbox.status",
+  "session.peer.status",
   "session.outbox.stopped",
   "permission.list",
   "question.list",

@@ -77,6 +77,7 @@ import {
 } from "./core/mod.ts";
 import { InboxFeature } from "./core/features/inbox.ts";
 import { PluginFeature } from "./core/plugins/feature.ts";
+import { PeerMessagingFeature } from "./core/features/peer-messaging.ts";
 import {
   defaultSigningSources,
   SigningHolder,
@@ -664,6 +665,14 @@ export async function startApplication(
     registerPrompt(rpc, undefined, promptLedger);
     registerStorageReconciliation(rpc, promptLedger.storageEvidence);
     sources.push(promptLedger);
+    const peerMessaging = new PeerMessagingFeature({
+      rpc,
+      index,
+      ledger: promptLedger,
+      diagnostic: (cause) => diagnostic("warn", "peer-messaging", cause),
+    });
+    sources.push(peerMessaging);
+    await peerMessaging.start();
     const plugins = new PluginFeature({
       statePath: cfg.state.path,
       rpc,
