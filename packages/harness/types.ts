@@ -199,7 +199,42 @@ export interface SessionIdentity {
 }
 export type SessionIdentityPriority = "user" | "background";
 export type HydratePriority = "interactive" | "background";
+export interface HarnessToolDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly readOnlyHint?: boolean;
+}
+export interface HarnessToolCallContext {
+  readonly sessionID?: string;
+  readonly directory: string;
+}
+export interface HarnessToolCallResult {
+  readonly content: readonly { readonly type: "text"; readonly text: string }[];
+  readonly isError?: boolean;
+}
+export interface HarnessToolAttachment {
+  readonly directory: string;
+  readonly serverName: string;
+  readonly serverVersion: string;
+  readonly instructions?: string;
+  readonly tools: readonly HarnessToolDefinition[];
+  call(
+    name: string,
+    args: Record<string, unknown>,
+    context: HarnessToolCallContext,
+    signal: AbortSignal,
+  ): Promise<HarnessToolCallResult>;
+}
+export interface HarnessToolHandle {
+  update(next: Pick<HarnessToolAttachment, "instructions" | "tools">): void;
+  close(): void;
+}
+export interface HarnessToolHost {
+  attach(input: HarnessToolAttachment): HarnessToolHandle;
+}
 export interface HarnessCore {
+  readonly toolHost?: HarnessToolHost;
   readonly kind: string;
   /** Absent means the adapter has not declared live settlement support. */
   readonly supportsSettlement?: boolean;

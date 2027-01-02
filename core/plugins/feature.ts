@@ -49,6 +49,8 @@ import {
 import { SupervisionBridge } from "./supervision-bridge.ts";
 import { PluginWorkerActions } from "./worker-actions.ts";
 import { activePlugin, PluginAssetsHttp } from "./assets.ts";
+import { PluginToolBridge, type PluginToolLocation } from "./tool-bridge.ts";
+import type { PluginToolContext } from "./rpc.ts";
 
 export interface PluginFeatureOptions {
   statePath: string;
@@ -62,6 +64,8 @@ export interface PluginFeatureOptions {
   host?: Pick<PluginHostOptions, "workerFactory" | "clock">;
   now?(): number;
   diagnostic?(error: unknown): void;
+  task?(taskID: string): { name: string; directory: string } | undefined;
+  tools?: { idleMs?: number; clock?: import("./host.ts").PluginClock };
 }
 export function pluginIdentity(
   raw: Record<string, unknown>,
@@ -175,6 +179,7 @@ export class PluginFeature implements FrameSource {
   readonly controlSource: PluginControlSource;
   readonly dataSource: PluginDataSource;
   readonly actions: PluginWorkerActions;
+  readonly tools: PluginToolBridge;
   readonly #sessions = new Map<string, ContentSession>();
   readonly #meta = new Map<string, { lastPingAt?: number }>();
   readonly #stops: (() => void)[] = [];
@@ -262,6 +267,32 @@ export class PluginFeature implements FrameSource {
       diagnostic: (message) => options.diagnostic?.(message),
       reconcile: (authority) => this.bridge.reconcile(authority),
     });
+    this.tools = new PluginToolBridge({
+      ...options.tools,
+      entries: () => this.#entries,
+      prepare: (entry) => this.catalog.prepare(entry),
+      host: this.host,
+      location: (id) => {
+        const entry = index.getMetadata(id);
+        if (!entry || entry.deleted || entry.archived || !entry.directory) {
+          return;
+        }
+        const instanceID = index.projectInstance(id);
+        try {
+          const target = rpc.context.sessionTarget(id);
+          if (target.available === false) return;
+          return {
+            instanceID,
+            directory: entry.directory,
+            toolHost: target.harness.core.toolHost,
+          };
+        } catch {
+          return;
+        }
+      },
+      context: (location, id) => this.toolContext(location, id),
+      diagnostic: (error) => options.diagnostic?.(error),
+    });
     this.#stops.push(ledger.bindAutomation({
       policyRevision: (source, id) => this.#policyRevision(source, id),
       snapshot: (id) => {
@@ -286,6 +317,9 @@ export class PluginFeature implements FrameSource {
     }));
     this.#stops.push(
       rpc.observeSessionActivity(({ method, sessionID, resourceID }) => {
+        if (
+          method === "session.prompt" || method === "session.outbox.enqueue"
+        ) this.tools.activity(sessionID);
         if (method === "session.abort") {
           this.bridge.invalidate(sessionID, "abort");
         } else if (
@@ -305,6 +339,11 @@ export class PluginFeature implements FrameSource {
       }),
       index.observe((entry) =>
         this.policy.db.afterCurrentWrite(() => {
+          this.tools.observe(
+            entry.id,
+            !entry.deleted && !entry.archived &&
+              (entry.status === "busy" || entry.status === "retry"),
+          );
           if (entry.deleted) this.#forgetSession(entry.id);
           this.controlSource.publish();
         })
@@ -345,6 +384,7 @@ export class PluginFeature implements FrameSource {
     this.#revision++;
     this.catalogSource.publish();
     this.controlSource.publish();
+    void this.tools?.refresh();
   }
   async start(): Promise<void> {
     await this.#discoverCatalog();
@@ -377,6 +417,12 @@ export class PluginFeature implements FrameSource {
       ) await this.host.start(entry);
     }
     this.bridge.refreshControls();
+    for (const entry of this.options.index.snapshotEntries()) {
+      if (entry.status === "busy" || entry.status === "retry") {
+        this.tools.observe(entry.id, true);
+      }
+    }
+    await this.tools.refresh();
     this.#publish();
   }
   snapshotCatalog(): PluginCatalogSnapshot {
@@ -410,6 +456,8 @@ export class PluginFeature implements FrameSource {
             { network: false, sendPrompt: false },
           controls: entry.manifest?.ui.composerControls ?? [],
           fileRenderers: entry.manifest?.fileRenderers,
+          tools: entry.manifest?.tools,
+          skills: entry.skills,
           status: entry.error || entry.approvalExpired
             ? "failed"
             : !entry.enabled || entry.paused
@@ -808,6 +856,41 @@ export class PluginFeature implements FrameSource {
   retained(): readonly string[] {
     return this.bridge.retained();
   }
+  toolContext(
+    location: PluginToolLocation,
+    sessionID?: string,
+  ): PluginToolContext {
+    const entry = sessionID ? this.options.index.get(sessionID) : undefined;
+    const taskID = entry?.hierarchy?.taskID ??
+      (sessionID
+        ? this.options.index.hierarchy.node(sessionID)?.taskID
+        : undefined);
+    const task = taskID ? this.options.task?.(taskID) : undefined;
+    return {
+      ...(sessionID ? { sessionID } : {}),
+      ...(taskID ? { taskID } : {}),
+      ...(task?.name ? { taskName: task.name } : {}),
+      directory: location.directory,
+      projectKey: task?.directory ??
+        this.options.index.hierarchy.project(
+          location.directory,
+          entry?.projectID,
+          sessionID,
+        ),
+      instanceID: location.instanceID,
+    };
+  }
+  subscriptions(id: string, count: number): void {
+    this.tools.subscriptions(id, count);
+  }
+  instanceConnection(
+    instanceID: string,
+    state: import("@otk/protocol").HarnessState,
+  ): void {
+    if (state === "connected" || state === "unavailable") {
+      this.tools.connection(instanceID);
+    }
+  }
   listen(): () => void {
     return () => {};
   }
@@ -830,6 +913,7 @@ export class PluginFeature implements FrameSource {
   async close(): Promise<void> {
     this.#closed = true;
     for (const stop of this.#stops) stop();
+    await this.tools.close();
     const host = this.host.close();
     await this.bridge.close();
     await host;

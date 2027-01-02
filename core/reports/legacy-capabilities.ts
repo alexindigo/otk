@@ -45,6 +45,7 @@ const capabilityMembers: {
     K in Exclude<keyof Contract.AdapterCapabilities, "prompt.delivery">
   ]: readonly (keyof NonNullable<Contract.AdapterCapabilities[K]> & string)[];
 } = {
+  "tools.host": ["attach"],
   "sessions.create": ["create", "idempotency", "find"],
   "sessions.live": ["retainedInventory", "hold", "release", "outcomes"],
   prompt: ["send", "abort", "findSubmission", "checkSubmission", "withdraw"],

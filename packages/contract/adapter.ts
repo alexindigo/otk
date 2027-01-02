@@ -13,6 +13,7 @@ import type {
   MessagesSnapshotCapability,
   ProvidersCapability,
   RevertCommitCapability,
+  ToolHostCapability,
   UsageCapability,
 } from "./hosted-capabilities.ts";
 import type {
@@ -446,6 +447,7 @@ export interface SessionCatalogCapability {
 
 /** Draft 9 A6. Optional; detect each member separately. @implementedBy adapter */
 export interface AdapterCapabilities {
+  readonly "tools.host"?: ToolHostCapability;
   readonly "sessions.create"?: SessionsCreateCapability;
   readonly "sessions.live"?: SessionsLiveCapability;
   readonly prompt?: PromptCapability;

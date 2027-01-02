@@ -20,6 +20,18 @@ export type WorkerRequestKind = "render" | "panel" | "tool";
 export type PluginRequestHandler = (
   input: unknown,
 ) => unknown | Promise<unknown>;
+export interface PluginToolContext {
+  sessionID?: string;
+  taskID?: string;
+  taskName?: string;
+  directory: string;
+  projectKey: string;
+  instanceID: string;
+}
+export type PluginToolHandler = (
+  args: unknown,
+  context: PluginToolContext,
+) => unknown | Promise<unknown>;
 export interface PluginData {
   get(key: string): Promise<PluginDataRecord | null>;
   set(
@@ -124,7 +136,7 @@ export interface PluginContext {
     handle(method: string, handler: PluginRequestHandler): () => void;
   };
   readonly tools: {
-    register(name: string, handler: PluginRequestHandler): () => void;
+    register(name: string, handler: PluginToolHandler): () => void;
   };
   readonly data: {
     global: PluginData;

@@ -1488,7 +1488,42 @@ export function hostContractAdapter(
     return pending;
   }
 
+  const toolHost: NonNullable<HarnessCore["toolHost"]> = {
+    attach(input) {
+      const native = adapter.capabilities?.["tools.host"];
+      if (!native) throw new Error("Agent tool hosting is unavailable");
+      const signal = life.signal;
+      signal.throwIfAborted();
+      const handle = native.attach({
+        ...input,
+        call: (name, args, context, active) =>
+          input.call(
+            name,
+            args,
+            { ...context, sessionID: context.sessionID },
+            AbortSignal.any([signal, active]),
+          ),
+      });
+      let closed = false;
+      function close(): void {
+        if (closed) return;
+        closed = true;
+        signal.removeEventListener("abort", close);
+        handle.close();
+      }
+      signal.addEventListener("abort", close, { once: true });
+      return {
+        update(next) {
+          if (!closed) handle.update(next);
+        },
+        close,
+      };
+    },
+  };
   const core: HarnessCore = {
+    get toolHost() {
+      return adapter.capabilities?.["tools.host"] ? toolHost : undefined;
+    },
     kind: registration.kind,
     supportsSettlement: registration.supportsSettlement === true,
     get version() {

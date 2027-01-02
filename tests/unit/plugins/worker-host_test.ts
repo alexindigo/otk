@@ -588,10 +588,10 @@ test("real Worker routes all request kinds, preserves bounded errors and duplica
       release();
       ctx.renderers.register("echo", input => ({ kind: "render", input }));
       ctx.panel.handle("echo", input => ({ kind: "panel", input }));
-      ctx.tools.register("echo", async input => {
+      ctx.tools.register("echo", async (input, context) => {
         await Promise.resolve();
         await ctx.data.global.get("nested");
-        return { kind: "tool", input };
+        return { kind: "tool", input, context };
       });
       ctx.panel.handle("error", () => { throw new Error("specific " + "x".repeat(1100)); });
       ctx.panel.handle("string-error", () => { throw "plain failure"; });
@@ -624,8 +624,25 @@ test("real Worker routes all request kinds, preserves bounded errors and duplica
     await observer.next("ready");
     for (const kind of ["render", "panel", "tool"] as const) {
       assertEquals(
-        await host.request("builtin", "example", kind, "echo", { n: 1 }),
-        { kind, input: { n: 1 } },
+        await host.request(
+          "builtin",
+          "example",
+          kind,
+          "echo",
+          kind === "tool"
+            ? {
+              args: { n: 1 },
+              context: { taskID: "task-1", directory: "/project" },
+            }
+            : { n: 1 },
+        ),
+        {
+          kind,
+          input: { n: 1 },
+          ...(kind === "tool"
+            ? { context: { taskID: "task-1", directory: "/project" } }
+            : {}),
+        },
       );
     }
     assertEquals(requestIDs.length, 1);

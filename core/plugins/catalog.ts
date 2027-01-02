@@ -2,7 +2,8 @@
 import { basename, dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 import { parseJson } from "@otk/json";
 import { encodeBase64 } from "@std/encoding/base64";
-import type { PluginPanelSummary } from "@otk/protocol";
+import type { PluginPanelSummary, PluginSkillSummary } from "@otk/protocol";
+import { parse as parseYaml } from "yaml";
 import {
   type PluginManifest,
   type PluginSource,
@@ -26,6 +27,7 @@ export interface PluginEntry {
   approvalExpired: boolean;
   error?: string;
   panels?: PluginPanelSummary[];
+  skills?: PluginSkillSummary[];
 }
 export interface PluginInstallation {
   source: PluginSource;
@@ -34,6 +36,7 @@ export interface PluginInstallation {
   entry?: URL;
   digest: string;
   panels?: PluginPanelSummary[];
+  skills?: PluginSkillSummary[];
   assets: ReadonlyMap<string, Uint8Array>;
 }
 interface FileSnapshot {
@@ -111,7 +114,46 @@ function snapshotManifest(files: FileSnapshot[], id: string): PluginManifest {
     }
   }
   snapshotPanels(files, manifest);
+  snapshotSkills(files, manifest);
   return manifest;
+}
+export function snapshotSkills(
+  files: readonly { path: string; bytes: Uint8Array }[],
+  manifest: PluginManifest,
+): PluginSkillSummary[] | undefined {
+  return manifest.skills?.map((skill) => {
+    const prefix = `${skill.path}/`;
+    const file = files.find((file) => file.path === `${prefix}SKILL.md`);
+    if (!file || file.bytes.length > 64 * 1024) {
+      throw new TypeError("Missing or oversized SKILL.md");
+    }
+    const markdown = new TextDecoder("utf-8", { fatal: true }).decode(
+      file.bytes,
+    );
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(markdown);
+    if (!frontmatter) throw new TypeError("Skill requires YAML frontmatter");
+    const metadata: unknown = parseYaml(frontmatter[1]);
+    if (
+      !metadata || typeof metadata !== "object" || Array.isArray(metadata) ||
+      Reflect.get(metadata, "name") !== skill.name ||
+      typeof Reflect.get(metadata, "description") !== "string"
+    ) {
+      throw new TypeError(
+        "Skill frontmatter name and description are required",
+      );
+    }
+    const description = String(Reflect.get(metadata, "description")).trim();
+    if (!description || description.length > 512) {
+      throw new TypeError("Invalid skill description");
+    }
+    return {
+      ...skill,
+      description,
+      files: files.filter((f) => f.path.startsWith(prefix)).map((f) =>
+        f.path.slice(prefix.length)
+      ),
+    };
+  });
 }
 function snapshotPanels(
   files: FileSnapshot[],
@@ -193,6 +235,7 @@ export async function prepareUserPlugin(
     manifest,
     readRoot,
     panels: snapshotPanels(files, manifest),
+    skills: snapshotSkills(files, manifest),
     assets: installationAssets(files),
     entry: manifest.runtime?.server
       ? toFileUrl(join(readRoot, manifest.runtime.server))
@@ -215,6 +258,7 @@ export async function approveUserPlugin(
       manifest,
       readRoot,
       panels: snapshotPanels(files, manifest),
+      skills: snapshotSkills(files, manifest),
       assets: installationAssets(files),
       entry: manifest.runtime?.server
         ? toFileUrl(join(readRoot, manifest.runtime.server))
@@ -266,6 +310,7 @@ export class PluginCatalog {
           const files = await snapshotTree(item.directory);
           item.manifest = snapshotManifest(files, entry.name);
           item.panels = snapshotPanels(files, item.manifest);
+          item.skills = snapshotSkills(files, item.manifest);
           item.digest = await digestFiles(files);
           if (source === "user") {
             item.approvalExpired = !!saved?.enabled &&
@@ -315,6 +360,7 @@ export class PluginCatalog {
       manifest,
       readRoot: entry.directory,
       panels: snapshotPanels(files, manifest),
+      skills: snapshotSkills(files, manifest),
       assets: installationAssets(files),
       entry: manifest.runtime?.server
         ? toFileUrl(join(entry.directory, manifest.runtime.server))

@@ -54,6 +54,60 @@ const session = {
 const environment = { id: "place", epoch: 1, facets: {} };
 const settings = { option: true };
 
+Deno.test("host forwards optional agent tool hosting and closes its handles on detach", async () => {
+  let attached: import("@otk/contract").ToolHostAttachmentInput | undefined;
+  const updates: unknown[] = [];
+  let closes = 0;
+  const f = fixture(undefined, true, environment, {
+    "tools.host": {
+      attach(input) {
+        attached = input;
+        return {
+          update(next) {
+            updates.push(next);
+          },
+          close() {
+            closes++;
+          },
+        };
+      },
+    },
+  });
+  assertEquals(fixture().harness.core.toolHost, undefined);
+  await f.harness.core.start(f.sink);
+  let context: unknown, signal: AbortSignal | undefined;
+  const host = f.harness.core.toolHost!;
+  const handle = host.attach({
+    directory: "/work",
+    serverName: "otk-example",
+    serverVersion: "1",
+    tools: [],
+    call(_name, _args, value, active) {
+      context = value;
+      signal = active;
+      return Promise.resolve({ content: [{ type: "text", text: "ok" }] });
+    },
+  });
+  assert(attached);
+  await attached.call(
+    "echo",
+    {},
+    { sessionID: id, directory: "/work" },
+    new AbortController().signal,
+  );
+  assertEquals(context, { sessionID: id, directory: "/work" });
+  assertEquals(signal?.aborted, false);
+  handle.update({ tools: [] });
+  assertEquals(updates.length, 1);
+  await f.harness.core.stop();
+  assertEquals(closes, 1);
+  assertEquals(signal?.aborted, true);
+  handle.close();
+  handle.update({ tools: [] });
+  assertEquals(closes, 1);
+  assertEquals(updates.length, 1);
+});
+
 function fixture(
   check?: CheckResult,
   includeCapabilities = true,

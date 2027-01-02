@@ -7,13 +7,171 @@ import {
   PluginCatalog,
   pluginDigest,
   prepareUserPlugin,
+  snapshotSkills,
 } from "../../../core/plugins/catalog.ts";
 import {
   pluginNamespace,
   validateManifest,
+  validateSkills,
+  validateTools,
 } from "../../../core/plugins/manifest.ts";
 import { tempDir, test } from "../../support/resources.ts";
 import { fixtureManifest, writePlugin } from "./fixtures.ts";
+
+Deno.test("plugin tools validate names, JSON schemas, hints, limits and server requirement", () => {
+  const tool = {
+    name: "create",
+    description: "Create a ticket",
+    inputSchema: { type: "object" },
+  };
+  assertEquals(validateTools([tool], "example"), [{
+    ...tool,
+    readOnlyHint: false,
+  }]);
+  assertEquals(validateTools(undefined, "example"), undefined);
+  assertEquals(
+    validateTools(
+      Array.from({ length: 32 }, (_, i) => ({ ...tool, name: `tool_${i}` })),
+      "example",
+    )?.length,
+    32,
+  );
+  for (
+    const value of [
+      null,
+      {},
+      Array(33).fill(tool),
+      [tool, tool],
+      ...["Bad", "", "a".repeat(49), "a.b"].map((name) => [{ ...tool, name }]),
+      ...["", "\n", "x".repeat(513)].map((
+        description,
+      ) => [{ ...tool, description }]),
+      ...[null, [], { type: "array" }, { type: "object", default: undefined }, {
+        type: "object",
+        default: NaN,
+      }, { type: "object", description: "x".repeat(16384) }].map((
+        inputSchema,
+      ) => [{ ...tool, inputSchema }]),
+      [{ ...tool, readOnlyHint: 1 }],
+      [{ ...tool, unknown: true }],
+    ]
+  ) assertThrows(() => validateTools(value, "example"), TypeError);
+  assertThrows(() => validateTools([tool], "p".repeat(55)), TypeError);
+  assertThrows(
+    () =>
+      validateManifest(
+        { ...fixtureManifest(), runtime: {}, tools: [tool] },
+        "example",
+      ),
+    TypeError,
+    "runtime.server",
+  );
+  assertEquals(
+    validateTools([{ ...tool, readOnlyHint: true }], "p".repeat(53))?.[0]
+      .readOnlyHint,
+    true,
+  );
+});
+Deno.test("plugin skills validate contained directories and do not require a Worker", () => {
+  const skill = { name: "ticketing", path: "skills/ticketing" };
+  assertEquals(
+    validateManifest(
+      { ...fixtureManifest(), runtime: {}, skills: [skill] },
+      "example",
+    ).skills,
+    [skill],
+  );
+  assertEquals(validateSkills(undefined), undefined);
+  for (
+    const value of [
+      null,
+      {},
+      [skill, skill],
+      Array(9).fill(skill),
+      ...[
+        "",
+        "../x",
+        "/x",
+        "a/",
+        "a//b",
+        "a/./b",
+        "a\\b",
+        "a:b",
+        "a%20",
+        "a?b",
+        "a#b",
+        "x".repeat(201),
+      ].map((path) => [{ ...skill, path }]),
+      ...["Bad", "", "x".repeat(65)].map((name) => [{ ...skill, name }]),
+      [{ ...skill, unknown: true }],
+    ]
+  ) assertThrows(() => validateSkills(value), TypeError);
+});
+Deno.test("verified skills require bounded UTF-8 YAML metadata and include only their companions", () => {
+  const manifest = validateManifest({
+    ...fixtureManifest(),
+    runtime: {},
+    skills: [{ name: "ticketing", path: "skills/ticketing" }],
+  }, "example");
+  function files(markdown: string | Uint8Array) {
+    return [
+      {
+        path: "skills/ticketing/SKILL.md",
+        bytes: typeof markdown === "string"
+          ? new TextEncoder().encode(markdown)
+          : markdown,
+      },
+      { path: "skills/ticketing/references/state.md", bytes: new Uint8Array() },
+      { path: "skills/ticketing-other/secret.md", bytes: new Uint8Array() },
+    ];
+  }
+  const valid =
+    "---\nname: ticketing\ndescription: >-\n  Use the ticket\n  workflow.\n---\n# Tickets";
+  assertEquals(snapshotSkills(files(valid), manifest), [{
+    name: "ticketing",
+    path: "skills/ticketing",
+    description: "Use the ticket workflow.",
+    files: ["SKILL.md", "references/state.md"],
+  }]);
+  for (
+    const text of [
+      "no metadata",
+      "---\nname: other\ndescription: Test\n---",
+      "---\nname: ticketing\n---",
+      "---\ndescription: Test\n---",
+      "---\nname: ticketing\ndescription: ''\n---",
+      "---\nname: ticketing\ndescription: 123\n---",
+      `---\nname: ticketing\ndescription: ${"x".repeat(513)}\n---`,
+      valid + "x".repeat(65536),
+      new Uint8Array([255]),
+    ]
+  ) assertThrows(() => snapshotSkills(files(text), manifest));
+  assertThrows(() => snapshotSkills([], manifest), TypeError);
+});
+test("skills-only catalog prepares the approved snapshot without a server", async () => {
+  const root = await tempDir("skill-catalog-"), builtin = join(root, "builtin");
+  const directory = await writePlugin(builtin);
+  await Deno.mkdir(join(directory, "skills/tickets"), { recursive: true });
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify({
+      ...fixtureManifest(),
+      runtime: {},
+      skills: [{ name: "tickets", path: "skills/tickets" }],
+    }),
+  );
+  await Deno.writeTextFile(
+    join(directory, "skills/tickets/SKILL.md"),
+    "---\nname: tickets\ndescription: Track tickets\n---\nWorkflow",
+  );
+  const catalog = new PluginCatalog(root, builtin);
+  const entry = (await catalog.discover())[0];
+  assertEquals(entry.error, undefined);
+  const installation = await catalog.prepare(entry);
+  assertEquals(installation.entry, undefined);
+  assertEquals(installation.skills, entry.skills);
+  assert(installation.assets.has("skills/tickets/SKILL.md"));
+});
 
 Deno.test("panels validate bounded identity, text and contained asset paths and require a client", () => {
   const panel = { id: "board", title: "Board", icon: "baby" };

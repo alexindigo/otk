@@ -127,6 +127,8 @@ interface Connection {
   close(): void;
 }
 export interface FrameSource {
+  /** Aggregate admitted transcript demand, independent of any one browser. */
+  subscriptions?(sessionID: string, count: number): void;
   /** Native lifecycle, independent of browser connections and index publication. */
   connection?(state: HarnessState): void;
   /** Native lifecycle of one instance, for owner-scoped source leases. */
@@ -1145,6 +1147,7 @@ export class Connections {
     if (count) this.#bound.set(id, owner);
     else this.#bound.delete(id);
     owner.subscriptions(id, count, resumed);
+    for (const source of this.sources) source.subscriptions?.(id, count);
   }
   retireInstanceSubscriptions(instance: InstanceRuntime): void {
     for (const [id, binding] of this.#bound) {

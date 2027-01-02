@@ -141,6 +141,9 @@ import { Messages, type NativeSession } from "./messages.ts";
 import { awaitSignal } from "./native-readiness.ts";
 import { localHistory } from "./history.ts";
 import { apiImageAttachment } from "./task-images.ts";
+import type { ToolHostCapability } from "@otk/contract";
+import type { Endpoint } from "@opencode/client/service";
+import { V2ClientMcpPeer } from "./client-mcp.ts";
 
 export interface OpencodeV2ServerConfig {
   serviceFile: string;
@@ -242,6 +245,23 @@ export function sessionReadLane(
 }
 
 export class OpencodeV2ServerAdapter implements Adapter {
+  #toolEndpoint?: Endpoint;
+  readonly #toolPeers = new Set<V2ClientMcpPeer>();
+  readonly #toolHost: ToolHostCapability = {
+    attach: (input) => {
+      const peer = new V2ClientMcpPeer(input, this.#toolEndpoint, {
+        diagnostic: this.diagnostic,
+      });
+      this.#toolPeers.add(peer);
+      return {
+        update: (next) => peer.update(next),
+        close: () => {
+          peer.close();
+          this.#toolPeers.delete(peer);
+        },
+      };
+    },
+  };
   readonly start: Instance["start"] = async (input, call) => {
     await this.#start(
       call,
@@ -426,6 +446,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
         event: (event, client, signal, generation, replay) =>
           this.#event(event, client, signal, generation, replay),
         connected: (client, generation) => {
+          this.#toolEndpoint = client.service.endpoint;
+          for (const peer of this.#toolPeers) {
+            peer.reconnect(this.#toolEndpoint);
+          }
           this.phase?.("v2-generation-ready");
           this.#activityCurrent = true;
           this.#version = client.service.version;
@@ -895,6 +919,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     };
     this.capabilities = Object.freeze(
       {
+        "tools.host": this.#toolHost,
         ...contractActions(
           actions,
           commandActions,
@@ -1030,6 +1055,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (this.#stopping) return this.#stopping;
     if (!this.#run) return Promise.resolve();
     this.#run = undefined;
+    this.#toolEndpoint = undefined;
+    for (const peer of this.#toolPeers) peer.close();
+    this.#toolPeers.clear();
     this.#retainedSessions = [];
     this.providers.tools?.retire();
     this.#closeReportStream();

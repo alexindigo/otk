@@ -37,6 +37,20 @@ export interface PluginPanelDecl {
 export interface PluginPanelSummary extends PluginPanelDecl {
   iconDataUri?: string;
 }
+export interface PluginToolDecl {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  readOnlyHint?: boolean;
+}
+export interface PluginSkillDecl {
+  name: string;
+  path: string;
+}
+export interface PluginSkillSummary extends PluginSkillDecl {
+  description: string;
+  files: string[];
+}
 export interface PluginSummary {
   source: PluginSource;
   pluginId: string;
@@ -54,6 +68,8 @@ export interface PluginSummary {
   capabilities: { network: false; sendPrompt: boolean };
   controls: PluginControlDecl[];
   fileRenderers?: FileRendererDecl[];
+  tools?: PluginToolDecl[];
+  skills?: PluginSkillSummary[];
   status: PluginStatus;
   lastError?: string;
 }
