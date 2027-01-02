@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertMatch } from "@std/assert";
+import { assert, assertEquals, assertMatch, assertRejects } from "@std/assert";
 import { iconClass } from "../components/icon-size.ts";
 
 const read = (path: string) =>
@@ -102,5 +102,77 @@ Deno.test("W2: custom direct callers and tool rows retain their existing artwork
   assertMatch(
     await read("theme.css"),
     /\.otk-compact-icon \{\s*width: var\(--icon-compact\);\s*height: var\(--icon-compact\);\s*flex: none;/,
+  );
+});
+
+Deno.test("W3: the button face owns badges and unsettled paint without feature wrappers", async () => {
+  const face = await read("components/ButtonFace.tsx");
+  assert(face.includes("unsettled?: UnsettledPaint"));
+  assert(face.includes("badge?: Element"));
+  assert(face.includes("const paint = () => unsettled(props.unsettled)"));
+  assert(face.includes("buttonFaceStyle(props.style, paint()?.style)"));
+  assert(
+    face.includes('aria-busy={props["aria-busy"] ?? paint()?.["aria-busy"]}'),
+  );
+  assert(face.includes('class="otk-button-badge" aria-hidden="true"'));
+  const plugin = await read("components/PluginControlButton.tsx");
+  assertEquals((plugin.match(/<span\b/g) ?? []).length, 0);
+  assert(plugin.includes('badge={face().degraded ? "!" : undefined}'));
+  await assertRejects(
+    () => read("components/PluginControlButton.css"),
+    Deno.errors.NotFound,
+  );
+  const primary = await read("components/PrimaryAction.tsx");
+  assert(primary.includes("unsettled?: UnsettledPaint"));
+  assert(primary.includes("unsettled={props.unsettled}"));
+  assert(primary.includes("primaryIsBusy(props.state) || !!props.unsettled"));
+});
+
+Deno.test("W3: picker adapters carry unsettled state to the actual interactive or static face", async () => {
+  const picker = await read("components/ListPicker.tsx");
+  assert(picker.includes("triggerUnsettled?: UnsettledPaint"));
+  assert(picker.includes("triggerUnsettled={props.triggerUnsettled}"));
+  const select = await read("components/Select.tsx");
+  assert(
+    select.includes('<span class={["otk-select", props.containerClass]}>'),
+  );
+  assert(!select.includes("unsettled(choicePaint"));
+  assert(select.includes("triggerUnsettled={choicePaint(!!props.unsettled)}"));
+  assert(select.includes("unsettled={choicePaint(!!props.unsettled)}"));
+  const trigger = await read("components/PickerTrigger.tsx");
+  assert(trigger.includes('unsettled(props.unsettled, "otk-select-value")'));
+  assert(trigger.includes("class={paint()?.class}"));
+  assert(trigger.includes("style={paint()?.style}"));
+  assert(trigger.includes('aria-busy={paint()?.["aria-busy"]}'));
+  assert(!trigger.includes("{...unsettled("));
+});
+
+Deno.test("W4: slot feedback stays in one persistent cell and compact reasons stay accessible", async () => {
+  const action = await read("components/ActionButton.tsx");
+  assert(action.includes('status?: "owner-tooltip" | "slot"'));
+  assert(action.includes("<ActionSlot"));
+  assert(action.includes("pending={slotPending()}"));
+  assert(action.includes('descriptionMode() === "sr-only" ? "otk-sr-only"'));
+  assert(action.includes('ownerStatus() || props.status === "slot"'));
+  const subagents = await read("components/Subagents.tsx");
+  assertMatch(subagents, /pendingLabel="Clearing\.\.\."\s+status="slot"/);
+  const terminal = await read("features/terminal/Terminal.tsx");
+  for (const name of ["add", "createContainer"]) {
+    assertMatch(
+      terminal,
+      new RegExp(
+        `<ActionButton\\s+action=\\{${name}\\}\\s+status="owner-tooltip"[^>]+onFeedback=\\{\\(outcome\\) =>\\s+model\\.failure\\(new FeedbackFailure\\(outcome\\.feedback\\)\\)\\}`,
+      ),
+    );
+  }
+  const attach = await read("components/prompt/footer/AttachControl.tsx");
+  assert(attach.includes('<span id={description} class="otk-sr-only">'));
+  assert(
+    attach.includes("[props.hint, props.disabledReason].filter(Boolean).join("),
+  );
+  assert(!attach.includes("ChromeMeta"));
+  assertMatch(
+    await read("theme.css"),
+    /\.otk-sr-only \{[^}]*position: absolute;[^}]*clip-path: inset\(50%\);[^}]*overflow: hidden;/,
   );
 });

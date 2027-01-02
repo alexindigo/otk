@@ -398,8 +398,13 @@ test(
     });
     await expect(baby(page)).toHaveAttribute("data-plugin-status", "degraded");
     await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
-    await expect(baby(page).locator(".otk-plugin-control-status"))
+    await expect(baby(page).locator(".otk-button-badge"))
       .toBeVisible();
+    await expect(baby(page)).toHaveClass(/\botk-button-has-badge\b/);
+    await expect(baby(page).locator(":scope > svg.otk-chrome-icon"))
+      .toHaveCount(1);
+    await expect(baby(page).locator(".otk-button-badge"))
+      .toHaveAttribute("aria-hidden", "true");
     await baby(page).hover();
     await expect(page.getByRole("tooltip")).toContainText(
       "Plugin degraded; saved setting is on. Automation is unavailable until it is ready.",

@@ -389,7 +389,12 @@ function TerminalContent(
               </Show>
             </div>
             <Show when={model.state.selection}>
-              <ActionButton action={add}>
+              <ActionButton
+                action={add}
+                status="owner-tooltip"
+                onFeedback={(outcome) =>
+                  model.failure(new FeedbackFailure(outcome.feedback))}
+              >
                 Add to prompt
               </ActionButton>
             </Show>
@@ -410,10 +415,13 @@ function TerminalContent(
             <Show when={model.containerTerminal()}>
               <ActionButton
                 action={createContainer}
+                status="owner-tooltip"
                 class="otk-icon-button"
                 label={containerTitle()}
                 title={containerTitle()}
                 busy={model.state.creating}
+                onFeedback={(outcome) =>
+                  model.failure(new FeedbackFailure(outcome.feedback))}
               >
                 <CubePlusIcon />
               </ActionButton>

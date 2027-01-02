@@ -3,6 +3,7 @@ import type { Element } from "solid-js";
 import type { PrimaryActionState } from "@otk/client";
 import { primaryIsBusy } from "./prompt/composer-rules.ts";
 import ButtonFace from "./ButtonFace.tsx";
+import type { UnsettledPaint } from "./Unsettled.tsx";
 
 /** Persistent primary control. Callers supply state and an owner-bound intent. */
 export default function PrimaryAction(props: {
@@ -15,6 +16,7 @@ export default function PrimaryAction(props: {
   tooltip?: string;
   description?: string;
   armed?: boolean;
+  unsettled?: UnsettledPaint;
   action?: string;
   children?: Element;
   ref?(element: HTMLButtonElement): void;
@@ -27,12 +29,13 @@ export default function PrimaryAction(props: {
       form={props.form}
       ref={props.ref}
       class={props.class}
+      unsettled={props.unsettled}
       data-primary-action="true"
       data-action={props.action}
       data-interrupt-confirmation={props.armed || undefined}
       aria-label={props.state.label}
       aria-disabled={props.state.available ? "false" : "true"}
-      aria-busy={primaryIsBusy(props.state)}
+      aria-busy={primaryIsBusy(props.state) || !!props.unsettled}
       help={[
         props.tooltip ?? props.title,
         props.state.reason ? undefined : props.description,

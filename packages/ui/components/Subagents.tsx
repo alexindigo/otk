@@ -118,6 +118,7 @@ export default function Subagents(
       action={clear}
       tooltip="Mark finished subagents as seen. Opened subagents stay listed until closed."
       pendingLabel="Clearing..."
+      status="slot"
     >
       <CheckAllIcon />
       <span class="otk-control-label">Clear finished</span>
