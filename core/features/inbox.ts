@@ -2100,6 +2100,11 @@ export class InboxFeature implements FrameSource {
     if (instance === this.index.defaultInstance) {
       this.#defaultAwaitingStartup = false;
     }
+    const availabilityChanged = this.supervision.available(
+      state !== "unavailable",
+      instance,
+    );
+    let reconcilePending = false;
     if (state === "connecting" || state === "reconnecting") {
       this.#instanceStates.set(instance, {
         state,
@@ -2112,7 +2117,7 @@ export class InboxFeature implements FrameSource {
         bootstrapped: true,
         unseenRestored: true,
       });
-      this.states.reconcilePendingProjects();
+      reconcilePending = true;
     } else {
       const entry = this.#instanceStates.get(instance);
       if (entry) {
@@ -2125,9 +2130,11 @@ export class InboxFeature implements FrameSource {
           bootstrapped: true,
           unseenRestored: true,
         });
-        this.states.reconcilePendingProjects();
+        reconcilePending = true;
       }
     }
+    if (availabilityChanged) this.summaries?.refreshInstance(instance);
+    if (reconcilePending) this.states.reconcilePendingProjects();
   }
   historyStarted(instance: string): void {
     if (instance === this.index.defaultInstance) {

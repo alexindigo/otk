@@ -212,6 +212,17 @@ export function supportsSettlement(
   return adapter?.supportsSettlement === true;
 }
 
+/** Session authority owns activity freshness; population is only a legacy fallback. */
+export function isSessionActivityFresh(
+  authority: IndexMetadata["activityAuthority"],
+  unavailable: boolean,
+  stale: boolean,
+): boolean {
+  if (authority === "stale" || unavailable) return false;
+  if (authority === "current") return true;
+  return !stale;
+}
+
 /** The sole server-side interpreter of adapter evidence and OTK acknowledgements.
  * Population/digest freshness is intentionally not an activity input. */
 export class SessionSupervision {
@@ -260,8 +271,12 @@ export class SessionSupervision {
     return this.#terminalEvidence(entry)?.runID;
   }
   #fresh(entry: IndexMetadata): boolean {
-    return !this.#stale.has(this.instance(entry.id)) &&
-      entry.activityAuthority !== "stale";
+    const instance = this.instance(entry.id);
+    return isSessionActivityFresh(
+      entry.activityAuthority,
+      this.#unavailable.has(instance),
+      this.#stale.has(instance),
+    );
   }
   /** A first publication or replay is not an occurrence. Compare the native
    * evidence only for an already known identity and borrow the current verdict. */
@@ -286,10 +301,24 @@ export class SessionSupervision {
         verdict.settlement.id > (before?.terminal ?? 0);
   }
   #stale = new Set<string>();
+  #unavailable = new Set<string>();
   #permissions?: (id: string, keys: readonly string[]) => readonly string[];
+  available(isAvailable: boolean, instance = ""): boolean {
+    const wasUnavailable = this.#unavailable.has(instance);
+    if (isAvailable) {
+      this.#unavailable.delete(instance);
+      return wasUnavailable;
+    }
+    this.#unavailable.add(instance);
+    return !wasUnavailable;
+  }
   freshness(fresh: boolean, instance = ""): void {
     if (fresh) this.#stale.delete(instance);
     else this.#stale.add(instance);
+  }
+  forgetInstance(instance: string): void {
+    this.#stale.delete(instance);
+    this.#unavailable.delete(instance);
   }
   permissions(
     lookup: (id: string, keys: readonly string[]) => readonly string[],
