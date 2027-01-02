@@ -2,7 +2,11 @@
 import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { awaitAcknowledged, createInbox } from "@otk/client";
 import { DatabaseSync } from "node:sqlite";
-import type { DigestPort, Harness } from "@otk/harness";
+import type {
+  DigestPort,
+  Harness,
+  SessionIdentityPriority,
+} from "@otk/harness";
 import {
   DigestNativeDb,
   registration as v1Registration,
@@ -41,7 +45,10 @@ import type { SessionFact, SessionID } from "@otk/contract";
 import { readerDeliveryPatch } from "../../../core/digest/provider-reader.ts";
 import { InstanceDigest } from "../../../core/digest/runtime.ts";
 import { sessionFactToMetadata } from "../../../core/reports/bridge.ts";
-import { InboxFeature } from "../../../core/features/inbox.ts";
+import {
+  acknowledgementValidationIDs,
+  InboxFeature,
+} from "../../../core/features/inbox.ts";
 import { IndexStore } from "../../../core/index/store.ts";
 import { OwnershipMap } from "../../../core/index/ownership.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
@@ -176,6 +183,154 @@ const deliveredFailure = row(failure, {
     outcome: "failed",
     delivered: { parentID: root, receipt: "error", terminal: 22 },
   },
+});
+
+test("acknowledgement validation only probes unowned or unindexed identities", () => {
+  const entries = ["deleted", "owned", "legacy", "no-directory", "unknown"];
+  const metadata = new Map<
+    string,
+    Pick<IndexMetadata, "deleted" | "directory" | "owner">
+  >([
+    ["deleted", { deleted: { at: 1, how: "provider" }, directory: "/p" }],
+    ["owned", { owner: "host", directory: "/p" }],
+    ["legacy", { directory: "/p" }],
+    ["no-directory", { owner: "host", directory: "" }],
+  ]);
+  assertEquals(
+    acknowledgementValidationIDs(
+      entries.map((sessionID) => ({ sessionID })),
+      (id) => metadata.get(id),
+    ),
+    ["legacy", "no-directory", "unknown"],
+  );
+});
+
+for (const owner of ["offline-container", "attaching-container"]) {
+  test(`Clear acknowledges 12 indexed helpers without consulting ${owner}`, async () => {
+    let identities = 0;
+    const rows = [
+      { ...row(root), owner },
+      ...Array.from({ length: 12 }, (_, i) => ({
+        ...row(`tstv1-bulk-${i}`, { parentID: root, activity: run(20 + i) }),
+        owner,
+      })),
+    ];
+    const f = open(await fixture(), rows, () => {
+      identities++;
+      throw new Error("Unavailable native identity must not be consulted");
+    });
+    try {
+      const result = await f.rpc.dispatch("sessions.acknowledge", {
+        scope: "helpers",
+        task,
+      }) as { sessions: { sessionID: string; terminal: number }[] };
+      assertEquals(result.sessions.length, 12);
+      assertEquals(identities, 0);
+      assertEquals(f.helpers()?.ids, []);
+      for (const entry of result.sessions) {
+        assertEquals(
+          f.seen.tokens().find((token) => token.session === entry.sessionID)
+            ?.time,
+          entry.terminal,
+        );
+      }
+      await f.rpc.dispatch("sessions.acknowledge", {
+        scope: "subtree",
+        sessionID: root,
+      });
+      assertEquals(identities, 0);
+      await assertRejects(
+        () =>
+          f.rpc.dispatch("sessions.acknowledge", {
+            scope: "subtree",
+            sessionID: "tstv1-missing",
+          }),
+        Error,
+        "Unavailable native identity",
+      );
+      assertEquals(identities, 1);
+    } finally {
+      await f.close();
+    }
+  });
+}
+
+test("a vanished legacy helper does not block local Clear but a missing root rejects", async () => {
+  const rows = [row(root), row(success, { parentID: root, activity: run(20) })];
+  let identities = 0;
+  const f = open(await fixture(), rows, () => {
+    identities++;
+    rows.splice(1);
+  });
+  try {
+    assertEquals(
+      await f.rpc.dispatch("sessions.acknowledge", {
+        scope: "helpers",
+        task,
+      }),
+      { sessions: [{ sessionID: success, terminal: 20 }] },
+    );
+    assertEquals(identities, 1);
+    assertEquals(f.helpers()?.ids, []);
+    assertEquals(
+      f.seen.tokens().find((token) => token.session === success)?.time,
+      20,
+    );
+    await assertRejects(
+      () =>
+        f.rpc.dispatch("sessions.acknowledge", {
+          scope: "subtree",
+          sessionID: "tstv1-missing",
+        }),
+      Error,
+      "That session is no longer available.",
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+test("registry directory validation preserves user and background admission", async () => {
+  const f = open(await fixture(), [row(root)]);
+  const priorities: (SessionIdentityPriority | undefined)[] = [];
+  const registry = new RpcRegistry({
+    core: {
+      identities: (
+        _ids: readonly string[],
+        _signal?: AbortSignal,
+        priority?: SessionIdentityPriority,
+      ) => {
+        priorities.push(priority);
+        return Promise.resolve([row(root)]);
+      },
+    },
+  } as unknown as Harness, f.seen.db);
+  registry.register("sessions.finishes", {
+    params: () => undefined,
+    handler: async (ctx) => {
+      await ctx.sessionDirectories([root]);
+      await ctx.sessionDirectory(root);
+      return {};
+    },
+  });
+  try {
+    for (const admission of ["interactive", "background"] as const) {
+      await registry.prepare("sessions.finishes", {}).run({
+        admission,
+        key: { clientID: "client", key: "effect", window: "window" },
+        signal: new AbortController().signal,
+        progress() {},
+        beforeEffect: () => Promise.resolve(),
+        checkpoint: () => Promise.resolve(),
+        local() {
+          throw new Error("Unexpected local write");
+        },
+      });
+    }
+    assertEquals(priorities, ["user", "user", "background", "background"]);
+  } finally {
+    await f.close();
+  }
 });
 
 test("a delivered helper failure stays quiet across an Inbox restart and owner change", async () => {

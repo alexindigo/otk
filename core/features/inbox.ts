@@ -298,6 +298,23 @@ function writeSessionOpened(
   return opened;
 }
 
+/** Only legacy/unindexed identities need native validation for local Seen writes. */
+export function acknowledgementValidationIDs(
+  entries: readonly { sessionID: string }[],
+  metadataOf: (
+    sessionID: string,
+  ) => Pick<IndexMetadata, "deleted" | "directory" | "owner"> | undefined,
+): string[] {
+  const needed: string[] = [];
+  for (const { sessionID } of entries) {
+    const meta = metadataOf(sessionID);
+    if (meta?.deleted) continue;
+    if (meta?.owner !== undefined && meta.directory) continue;
+    needed.push(sessionID);
+  }
+  return needed;
+}
+
 function acknowledgeSessions(
   seen: Seen,
   user: string,
@@ -2638,12 +2655,17 @@ export class InboxFeature implements FrameSource {
   async #validateAcknowledgement(
     ctx: RpcContext,
     entries: readonly SeenEntry[],
+    options?: { skipOwnedIndexed?: boolean },
   ): Promise<void> {
-    await ctx.sessionDirectories(
-      entries.flatMap(({ sessionID }) =>
+    const ids = options?.skipOwnedIndexed
+      ? acknowledgementValidationIDs(
+        entries,
+        (id) => this.index.getMetadata(id),
+      )
+      : entries.flatMap(({ sessionID }) =>
         this.index.getMetadata(sessionID)?.deleted ? [] : [sessionID]
-      ),
-    );
+      );
+    if (ids.length) await ctx.sessionDirectories(ids);
     if (
       entries.some(({ sessionID, terminal, runID }) =>
         terminal > (this.#finishes.get(sessionID) ?? 0) ||
@@ -3159,7 +3181,15 @@ export class InboxFeature implements FrameSource {
       },
       handler: async (ctx, p) => {
         const principal = ctx.execution?.principal ?? user();
-        if (p.scope === "subtree") await ctx.sessionDirectory(p.sessionID);
+        if (p.scope === "subtree") {
+          const rootMeta = this.index.getMetadata(p.sessionID);
+          if (
+            !rootMeta || rootMeta.deleted || rootMeta.owner === undefined ||
+            !rootMeta.directory
+          ) {
+            await ctx.sessionDirectory(p.sessionID);
+          }
+        }
         this.#requireAcknowledgementProjection(principal);
         const ids = p.scope === "helpers"
           ? this.states.finishedHelpers(p.task)
@@ -3175,7 +3205,28 @@ export class InboxFeature implements FrameSource {
             }]
             : [];
         });
-        await this.#validateAcknowledgement(ctx, sessions);
+        try {
+          await this.#validateAcknowledgement(ctx, sessions, {
+            skipOwnedIndexed: true,
+          });
+        } catch (error) {
+          if (p.scope !== "helpers" || !isMissingSessionError(error)) {
+            throw error;
+          }
+          // A vanished legacy helper cannot block local acknowledgement, but
+          // its terminal must still have been published.
+          if (
+            sessions.some(({ sessionID, terminal, runID }) =>
+              terminal > (this.#finishes.get(sessionID) ?? 0) ||
+              (!!runID && terminal <= 0)
+            )
+          ) {
+            throw new HarnessError(
+              "params",
+              "Terminal token was not published",
+            );
+          }
+        }
         return localWrite(ctx, (tx) => {
           acknowledgeSessions(s.seen, principal, sessions, tx);
           // D91: acknowledging a run is not closing the session.

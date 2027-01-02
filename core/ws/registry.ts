@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { type Harness, HarnessError } from "@otk/harness";
+import {
+  type Harness,
+  HarnessError,
+  type SessionIdentityPriority,
+} from "@otk/harness";
 import {
   type OtkDb,
   processStorage,
@@ -458,6 +462,7 @@ export class RpcRegistry {
   async #directories(
     ids: readonly string[],
     signal?: AbortSignal,
+    priority: SessionIdentityPriority = "user",
   ): Promise<Record<string, string>> {
     signal?.throwIfAborted();
     const unique = [...new Set(ids)];
@@ -474,7 +479,7 @@ export class RpcRegistry {
         }
       }
     }
-    const rows = await this.#sessionReads.identities(unique, signal);
+    const rows = await this.#sessionReads.identities(unique, signal, priority);
     signal?.throwIfAborted();
     const result = Object.fromEntries(
       rows.map((row) => [row.id, row.directory]),
@@ -667,9 +672,12 @@ export class RpcRegistry {
                       "Local execution cannot resolve native identities",
                     );
                   }
+                  const priority: SessionIdentityPriority =
+                    scoped?.admission === "background" ? "background" : "user";
                   const ready = this.#directories(
                     ids,
                     signal ?? scoped?.signal ?? request?.signal,
+                    priority,
                   );
                   return scoped?.wait?.(ready) ?? ready;
                 },
@@ -679,9 +687,12 @@ export class RpcRegistry {
                       "Local execution cannot resolve native identities",
                     );
                   }
+                  const priority: SessionIdentityPriority =
+                    scoped?.admission === "background" ? "background" : "user";
                   const ready = this.#directories(
                     [id],
                     scoped?.signal ?? request?.signal,
+                    priority,
                   );
                   return (await (scoped?.wait?.(ready) ?? ready))[id];
                 },
