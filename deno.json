@@ -51,6 +51,10 @@
     "fmt": "deno fmt"
   },
   "imports": {
+    "markdown-it": "npm:markdown-it@^14.1.0",
+    "dompurify": "npm:dompurify@3.4.14",
+    "mermaid": "npm:mermaid@^11.16.1",
+    "katex": "npm:katex@^0.18.4",
     "@opencode/client": "npm:@opencode/client@2.5.1",
     "@opencode/client/service": "npm:@opencode/client@2.5.1/service",
     "@pathfinder/pathfinder": "jsr:@pathfinder/pathfinder@0.2.4",

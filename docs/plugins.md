@@ -3,8 +3,9 @@
 OTK plugins are approved installations with an optional JavaScript server
 runtime and host-rendered declarative composer controls. This describes OTK's
 `manifestVersion: 1` API, not OpenCode's native plugin API. The core provides
-render, panel and tool request handlers and shared data. Browser mounting,
-file-renderer selection and agent tool/skill attachment are not implemented yet.
+render, panel and tool request handlers and shared data. Browser panel mounting
+and agent tool/skill attachment are not implemented yet. File renderers power
+both the File Preview dialog and "Open in new tab".
 
 ## Locations and approval
 
@@ -156,6 +157,81 @@ Invalid or unauthorized RPC arguments reject with a generic host-request error;
 they are not necessarily returned as structured decision refusals.
 
 ## Request handlers
+
+### File renderers
+
+Declare optional `fileRenderers` alongside `runtime.server`, then register a
+handler with `ctx.renderers.register`. File renderers may coexist with composer
+controls, supervision hooks, panel/tool handlers and other capabilities. There
+is no `file.render` event hook.
+
+```json
+{
+  "manifestVersion": 1,
+  "id": "example",
+  "name": "Example renderer",
+  "version": "1.0.0",
+  "runtime": { "server": "service.js" },
+  "fileRenderers": [
+    {
+      "id": "document",
+      "label": "Document",
+      "extensions": [".example"],
+      "supportsLineHighlight": true
+    }
+  ]
+}
+```
+
+```js
+export function activate(ctx) {
+  ctx.renderers.register(
+    "document",
+    function render({ rendererId, name, text }) {
+      return { html: "<p>Example document</p>", title: name };
+    },
+  );
+}
+```
+
+At most four renderer declarations are accepted. IDs use the plugin ID pattern
+and are unique per plugin. Labels are 1-80 printable ASCII characters.
+Extensions are 1-16 entries matching `/^\.[a-z0-9][a-z0-9+-]{0,15}$/`
+(case-insensitive input, normalized lowercase), unique across the plugin.
+`supportsLineHighlight` is boolean and defaults to `false`; `runtime.server` is
+required for nonempty declarations.
+
+The server resolves enabled, unpaused, valid and approved candidates per
+extension: user before built-in, then ascending plugin ID, then declaration
+order. It publishes only the effective winners in
+`PluginCatalogSnapshot.fileRenderers`. The client consumes this map through
+`plugins.fileRendererFor(nameOrPath)` rather than reimplementing precedence.
+Disabling a plugin fences in-flight results before worker teardown.
+
+Handlers receive `{ rendererId, name, text }`, never a canonical host path.
+Return `{ html: string, title?: string }` or `null` to try the next candidate.
+Files are limited to 2 MiB of UTF-8 input; HTML output is limited to 8 MiB.
+Requests use the shared request FIFO with a five-second timeout starting on
+dequeue, immediate worker restart on timeout, and content-hash failure
+memoization. Failure and oversize previews show a notice and source/raw-file
+fallback, not a blank frame. All candidates abstaining serves raw bytes.
+
+Plugin HTML is inert JSON in a dedicated preview shell and passes directly
+through `DOMPurify.sanitize` before insertion. Relative images and file links
+resolve beside the logical document. Embedded relative file links open through
+OTK's file commands; standalone tabs navigate normally. Plugin-rendered files
+accept `?raw=1` or `?download=1` on both query and path routes, with raw ETags.
+Rendered shells use `Cache-Control: private, no-store`, without ETags. Native
+HTML retains its canonical-symlink redirect and document-query behavior.
+
+The built-in **Markdown Renderer** supports `.md` and `.markdown`: GFM tables,
+task lists, YAML frontmatter, Obsidian callouts, `==highlights==`, Unicode
+heading anchors, Shiki code highlighting with Copy/Wrap controls, Mermaid and
+KaTeX. Markdown opens Preview first, including line links; Source remains
+available. Line hashes `#L10` and `#L10-L12` select the smallest enclosing
+rendered blocks or exact code lines. Theme changes propagate into embedded
+previews and diagrams. Disabling the plugin restores raw Source and new-tab
+responses; an explicit Source selection survives re-enabling.
 
 Each handler receives one input value and may return a value or a promise. Names
 must be nonempty and unique within each kind; duplicate registration throws.

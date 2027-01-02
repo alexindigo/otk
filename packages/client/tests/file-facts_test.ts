@@ -29,6 +29,21 @@ const picture = (path: string): InlineImageFact => ({
   width: 2,
   height: 3,
 });
+
+Deno.test("imperative file resolution shares leased batches, cached facts and shutdown settlement", async () => {
+  const f = fixture();
+  const lease = f.facts.fact("s", "a");
+  const resolved = f.facts.resolve("s", "a");
+  await f.flush();
+  assertEquals(await resolved, found("a"));
+  assertEquals(lease(), found("a"));
+  assertEquals(await f.facts.resolve("s", "a"), found("a"));
+  assertEquals(f.calls, [{ sessionID: "s", paths: ["a"] }]);
+  lease.release();
+  const pending = f.facts.resolve("s", "b");
+  f.facts.stop();
+  assertEquals(await pending, undefined);
+});
 function fixture() {
   let now = 0;
   let answer = (paths: string[]) => paths.map(found);
@@ -96,6 +111,33 @@ Deno.test("facts batch one task, deduplicate consumers, and separate sessions", 
     ["two", 1],
   ]);
   assertEquals(get(), found("0"));
+});
+Deno.test("resolve waits for an expired leased absent fact to refresh to a new file", async () => {
+  const f = fixture();
+  f.answer((paths) => paths.map(absent));
+  const lease = f.facts.fact("s", "created.md");
+  try {
+    await f.flush();
+    assertEquals(lease(), absent("created.md"));
+    f.advance(10_001);
+    f.answer((paths) => paths.map(found));
+    let settled = false;
+    const refreshed = f.facts.resolve("s", "created.md").then((fact) => {
+      settled = true;
+      return fact;
+    });
+    await Promise.resolve();
+    assertEquals(settled, false);
+    const flushing = f.flush();
+    const joined = f.facts.resolve("s", "created.md");
+    await flushing;
+    assertEquals(await refreshed, found("created.md"));
+    assertEquals(await joined, found("created.md"));
+    assertEquals(f.calls.length, 2);
+  } finally {
+    lease.release();
+    f.facts.stop();
+  }
 });
 
 Deno.test("image facts share demand batches but keep independent TTLs and failure state", async () => {

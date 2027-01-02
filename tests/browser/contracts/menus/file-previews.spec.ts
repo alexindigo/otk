@@ -64,6 +64,19 @@ test(
       const tab = await opened;
       try {
         const served = await response;
+        if (path === "notes/plan.md") {
+          expect(served.status()).toBe(302);
+          await expect(tab).toHaveURL(/\/api\/local-file\/[^/]+\//);
+          await expect(tab.locator("#otk-preview p")).toContainText("Line 200");
+          expect(
+            (await context.request.get(tab.url())).headers()["content-type"],
+          )
+            .toBe("text/html; charset=utf-8");
+          const raw = await context.request.get(tab.url() + "?raw=1");
+          expect(raw.headers()["content-type"]).toBe(mime);
+          expect(await raw.text()).toBe(filePreviewFiles[path]);
+          continue;
+        }
         expect(served.status()).toBe(200);
         expect(served.headers()["content-type"]).toBe(mime);
         // The PDF viewer swaps renderer processes, so CDP cannot retain the
@@ -187,6 +200,10 @@ test(
     );
     await dialog.getByRole("button", { name: "Preview", exact: true }).click();
     await expect(iframe).toBeVisible();
+    await expect(iframe.contentFrame().locator("html")).toHaveAttribute(
+      "data-script-loaded",
+      "true",
+    );
     await page.keyboard.press("Escape");
     await page.getByRole("button", { name: "notes/page.html:2", exact: true })
       .click();
@@ -262,6 +279,8 @@ test(
       .click();
     const text = page.getByRole("dialog", { name: "plan.md", exact: true });
     const textFrame = await previewFrame(text);
+    await expect(text.locator("iframe")).toBeVisible();
+    await text.getByRole("button", { name: "Source", exact: true }).click();
     expect(textFrame.width).toBeCloseTo(editor.width, 1);
     expect(textFrame.height).toBeCloseTo(editor.height, 1);
     const textScroll = text.locator(".otk-file-preview-code");

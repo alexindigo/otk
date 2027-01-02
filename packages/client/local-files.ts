@@ -16,6 +16,7 @@ export function localFileUrl(target: {
   path: string;
   search?: string;
   hash?: string;
+  line?: { start: number; end: number };
 }): string {
   const url = new URL(LOCAL_FILE_ROUTE, target.api);
   url.searchParams.set("session", target.sessionID);
@@ -26,6 +27,11 @@ export function localFileUrl(target: {
   }
   const hash = normalizeLocalFileHash(target.hash);
   if (hash !== undefined) url.hash = hash;
+  if (target.line) {
+    url.hash = target.line.start === target.line.end
+      ? `L${target.line.start}`
+      : `L${target.line.start}-L${target.line.end}`;
+  }
   return url.href;
 }
 

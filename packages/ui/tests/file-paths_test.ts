@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assertEquals, assertRejects } from "@std/assert";
+import { type FileFact, OperationFailure } from "@otk/protocol";
 import {
   CommandHub,
   type FileFacts,
@@ -10,6 +11,103 @@ import {
   type FileTarget,
   registerFileCommands,
 } from "../features/file-paths.tsx";
+
+Deno.test("preview links reject missing, directory and outside targets with operation feedback facts", async () => {
+  const commands = new CommandHub();
+  let opened: {
+    preview: { name: string };
+    onOpenFile(path: string): Promise<void>;
+  } | undefined;
+  const releaseDialog = commands.register<
+    { input: NonNullable<typeof opened> }
+  >({
+    id: "dialog.open",
+    title: "Open dialog",
+    category: "Test",
+    arguments: { type: "object" },
+    run(_context, args: { input: NonNullable<typeof opened> }) {
+      opened = args.input;
+    },
+  });
+  let fact: FileFact | undefined;
+  const release = registerFileCommands(
+    commands,
+    () =>
+      ({
+        base: new URL("https://sidecar.example/api/"),
+        rpc: {
+          call(_method: string, input: { path: string }) {
+            return Promise.resolve({
+              kind: "text",
+              name: input.path.split("/").at(-1),
+              resolved: input.path,
+              size: 10,
+              text: "Source",
+              truncated: false,
+            });
+          },
+        },
+      }) as unknown as SidecarConnection,
+    () => ({ resolve: () => Promise.resolve(fact) }) as unknown as FileFacts,
+  );
+  const target: FileTarget = {
+    sidecarId: "local",
+    sessionID: "tstv1-fixture",
+    mention: { raw: "plan.md", path: "plan.md" },
+    fact: {
+      path: "plan.md",
+      status: "file",
+      resolved: "/work/plan.md",
+      size: 10,
+      preview: "text",
+    },
+  };
+  try {
+    await commands.run("file.open", target);
+    const openFile = opened!.onOpenFile;
+    const invalid: [FileFact | undefined, string][] = [
+      [undefined, "File is unavailable"],
+      [{ path: "other.md", status: "absent" }, "File not found"],
+      [{
+        path: "other.md",
+        status: "directory",
+        resolved: "/work/other.md",
+        size: 0,
+        preview: "none",
+      }, "This path is a directory"],
+      [{
+        path: "other.md",
+        status: "file",
+        resolved: "/outside/other.md",
+        size: 10,
+        preview: "none",
+        outside: true,
+      }, "Outside allowed folders"],
+    ];
+    for (const [value, reason] of invalid) {
+      fact = value;
+      const error = await assertRejects(
+        () => openFile("other.md"),
+        OperationFailure,
+      );
+      assertEquals(error.code, "file-unavailable");
+      assertEquals(error.outcome, "rejected");
+      assertEquals(error.facts, { actionLabel: "Open preview", reason });
+    }
+    fact = {
+      path: "other.md",
+      status: "file",
+      resolved: "/work/other.md",
+      size: 10,
+      preview: "text",
+    };
+    await openFile("other.md");
+    assertEquals(opened!.preview.name, "other.md");
+  } finally {
+    release();
+    releaseDialog();
+  }
+});
 
 function setup(
   scopeInfo: FolderScopeInfo = { projectName: "otk" },

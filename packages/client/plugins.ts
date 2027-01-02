@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  type EffectiveFileRenderer,
   isSessionID,
   type PluginCatalogSnapshot,
   type PluginControlDecl,
@@ -39,6 +40,7 @@ type Choice =
 export interface Plugins {
   readonly catalog: PluginCatalogState;
   settings(): readonly PluginSettingView[];
+  fileRendererFor(nameOrPath: string): EffectiveFileRenderer | undefined;
   controls(sessionID: string): readonly PluginControlView[];
   chooseControl(input: Omit<PluginControlReceipt, "revision">): void;
   setEnabled(source: PluginSource, pluginId: string, enabled: boolean): void;
@@ -255,6 +257,13 @@ export function createPlugins(o: {
   return {
     get catalog() {
       return state.state.catalog;
+    },
+    fileRendererFor(nameOrPath) {
+      const current = state.state.catalog;
+      const extension = /\.[^./\\]+$/.exec(nameOrPath)?.[0].toLowerCase();
+      return current.tag === "ready" && extension
+        ? current.value.fileRenderers?.[extension]
+        : undefined;
     },
     settings() {
       void state.state.revision;

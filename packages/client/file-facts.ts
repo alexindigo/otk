@@ -28,11 +28,13 @@ export type FileFactStatus = "pending" | "ready" | "failed";
 type Accessor<T> = () => T;
 type FactLease<T> = Accessor<T | undefined> & {
   status(): FileFactStatus;
+  ready(): Promise<T | undefined>;
   release(): void;
 };
 export type ImageFactLease = FactLease<InlineImageFact | ClientImageFailure>;
 export interface FileFacts {
   fact(sessionID: string, path: string): FactLease<FileFact>;
+  resolve(sessionID: string, path: string): Promise<FileFact | undefined>;
   invalidate(sessionID: string, path: string): void;
   invalidateRoots(): void;
   image(sessionID: string, path: string): ImageFactLease;
@@ -100,6 +102,14 @@ export function createFileFacts(
   return {
     supported: stat.supported,
     fact: stat.fact,
+    async resolve(sessionID, path) {
+      const lease = stat.fact(sessionID, path);
+      try {
+        return await lease.ready();
+      } finally {
+        lease.release();
+      }
+    },
     invalidate: stat.invalidate,
     invalidateRoots() {
       stat.invalidateMatching(shouldRevalidateFileStatOnRootChange);
@@ -295,6 +305,30 @@ function batchCache<
               : supported()
               ? owned.value.state.status
               : "ready",
+          ready(): Promise<Fact | Failure | undefined> {
+            return new Promise((resolve) => {
+              const finish = () => {
+                if (
+                  supported() && (owned.value.state.status === "pending" ||
+                    pending.has(key) || inFlight.has(key))
+                ) {
+                  return;
+                }
+                unwatchCell();
+                unwatchLifetime();
+                resolve(
+                  lifetime.state.stopped
+                    ? undefined
+                    : supported()
+                    ? owned.value.state.fact
+                    : policy.unsupported,
+                );
+              };
+              const unwatchCell = owned.value.subscribe(finish);
+              const unwatchLifetime = lifetime.subscribe(finish);
+              finish();
+            });
+          },
           release() {
             if (released) return;
             released = true;

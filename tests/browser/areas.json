@@ -181,6 +181,17 @@
     {
       "area": "composer",
       "owners": [
+        "core/files/preview-shell.ts",
+        "web/src/preview/main.ts",
+        "web/src/preview/code-blocks.ts",
+        "web/src/preview/line-highlight.ts",
+        "web/src/preview/preview.css"
+      ],
+      "specs": ["tests/browser/behavior/composer/markdown-file-preview.spec.ts"]
+    },
+    {
+      "area": "composer",
+      "owners": [
         "core/plugins/feature.ts",
         "core/plugins/supervision-bridge.ts",
         "packages/protocol/plugins.ts",

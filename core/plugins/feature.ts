@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { HarnessError } from "@otk/harness";
 import { parseJson } from "@otk/json";
+import { extname } from "@std/path";
+import type { FileRendererPort } from "../files/local-file-http.ts";
 import {
   type ContentOp,
   type ContentSession,
+  type EffectiveFileRenderer,
   entityKey,
+  type FileRendererDecl,
   mergePromptSelection,
   type PluginCatalogSnapshot,
   type PluginControlReceipt,
@@ -92,6 +96,39 @@ export function pluginControlReceipt(raw: unknown): PluginControlReceipt {
 function enabled(entry: PluginEntry): boolean {
   return entry.enabled && !entry.paused && !entry.error &&
     !entry.approvalExpired;
+}
+export const MAX_RENDER_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_RENDER_OUTPUT_BYTES = 8 * 1024 * 1024;
+export interface FileRendererCandidate {
+  entry: PluginEntry;
+  declaration: FileRendererDecl;
+  renderer: EffectiveFileRenderer;
+}
+/** The server owns precedence; clients consume only the effective map. */
+export function resolveFileRenderers(
+  entries: readonly PluginEntry[],
+): Record<string, FileRendererCandidate[]> {
+  const result: Record<string, FileRendererCandidate[]> = {};
+  const ordered = entries.filter(enabled).toSorted((a, b) =>
+    (a.source === b.source ? 0 : a.source === "user" ? -1 : 1) ||
+    (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)
+  );
+  for (const entry of ordered) {
+    for (const declaration of entry.manifest?.fileRenderers ?? []) {
+      const renderer: EffectiveFileRenderer = {
+        source: entry.source,
+        pluginId: entry.id,
+        rendererId: declaration.id,
+        label: declaration.label,
+        supportsLineHighlight: declaration.supportsLineHighlight,
+        maxRenderBytes: MAX_RENDER_FILE_BYTES,
+      };
+      for (const extension of declaration.extensions) {
+        (result[extension] ??= []).push({ entry, declaration, renderer });
+      }
+    }
+  }
+  return result;
 }
 
 /** Application owner: durable host state, memory projections and Worker lifetime. */
@@ -313,6 +350,11 @@ export class PluginFeature implements FrameSource {
     return {
       revision: this.#revision,
       userPluginsAllowed: true,
+      fileRenderers: Object.fromEntries(
+        Object.entries(this.#fileRenderers()).map((
+          [extension, candidates],
+        ) => [extension, candidates[0].renderer]),
+      ),
       plugins: this.#entries.map((entry) => {
         const status = this.host.statuses().find((row) =>
           row.source === entry.source && row.pluginId === entry.id
@@ -331,6 +373,7 @@ export class PluginFeature implements FrameSource {
           capabilities: entry.manifest?.capabilities ??
             { network: false, sendPrompt: false },
           controls: entry.manifest?.ui.composerControls ?? [],
+          fileRenderers: entry.manifest?.fileRenderers,
           status: entry.error || entry.approvalExpired
             ? "failed"
             : !entry.enabled || entry.paused
@@ -344,6 +387,92 @@ export class PluginFeature implements FrameSource {
               : status?.lastError),
         };
       }),
+    };
+  }
+  #fileRenderers(): Record<string, FileRendererCandidate[]> {
+    return resolveFileRenderers(
+      this.#closed
+        ? []
+        : this.#entries.filter((entry) =>
+          this.policy.policy(entry.source, entry.id)?.enabled ?? entry.enabled
+        ),
+    );
+  }
+  fileRendererPort(): FileRendererPort {
+    const candidates = (name: string) =>
+      this.#fileRenderers()[extname(name).toLowerCase()] ?? [];
+    return {
+      match: (name) => candidates(name)[0]?.renderer,
+      render: async (input, signal) => {
+        if (
+          new TextEncoder().encode(input.text).length > MAX_RENDER_FILE_BYTES
+        ) {
+          return { kind: "too-large", maxBytes: MAX_RENDER_FILE_BYTES };
+        }
+        for (const candidate of candidates(input.name)) {
+          const current = () =>
+            candidates(input.name).some((item) =>
+              item.entry.source === candidate.entry.source &&
+              item.entry.id === candidate.entry.id &&
+              item.entry.digest === candidate.entry.digest &&
+              item.declaration.id === candidate.declaration.id
+            );
+          if (!current()) continue;
+          try {
+            const value = await this.host.request(
+              candidate.entry.source,
+              candidate.entry.id,
+              "render",
+              candidate.declaration.id,
+              {
+                rendererId: candidate.declaration.id,
+                name: input.name,
+                text: input.text,
+              },
+              {
+                signal,
+                timeoutMs: 5_000,
+                restartOnTimeout: true,
+                failureKey: input.sha256,
+              },
+            );
+            signal.throwIfAborted();
+            if (!current()) return { kind: "abstain" };
+            if (value === null) continue;
+            if (!value || typeof value !== "object" || Array.isArray(value)) {
+              return {
+                kind: "error",
+                reason: "Renderer returned invalid output",
+              };
+            }
+            const output = value as { html?: unknown; title?: unknown };
+            if (
+              typeof output.html !== "string" ||
+              (output.title !== undefined &&
+                typeof output.title !== "string") ||
+              new TextEncoder().encode(output.html).length >
+                MAX_RENDER_OUTPUT_BYTES
+            ) {
+              return {
+                kind: "error",
+                reason: "Renderer returned invalid output",
+              };
+            }
+            return {
+              kind: "rendered",
+              renderer: candidate.renderer,
+              html: output.html,
+              title: output.title as string | undefined,
+            };
+          } catch {
+            signal.throwIfAborted();
+            return current()
+              ? { kind: "error", reason: "File renderer unavailable" }
+              : { kind: "abstain" };
+          }
+        }
+        return { kind: "abstain" };
+      },
     };
   }
   controls(
@@ -441,6 +570,9 @@ export class PluginFeature implements FrameSource {
           }, tx);
           // Revoke old tokens immediately after the receipt and policy commit.
           this.policy.db.afterCommit(tx, () => {
+            // Fence publication and in-flight render results before async teardown.
+            entry.enabled = input.enabled;
+            this.#publish();
             for (const control of this.policy.enabledSessions()) {
               if (control.pluginId === input.pluginId) {
                 this.bridge.invalidate(control.sessionID, "control");

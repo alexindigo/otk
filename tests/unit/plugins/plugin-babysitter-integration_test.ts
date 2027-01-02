@@ -20,7 +20,9 @@ import {
 test("built-in Worker: On while idle is quiet, live stop delivers attributed ping, next dot quiet then following dot pings", async () => {
   await using f = await babysitterFixture();
   assertEquals(
-    f.feature.snapshotCatalog().plugins[0].name,
+    f.feature.snapshotCatalog().plugins.find((plugin) =>
+      plugin.pluginId === "session-babysitter"
+    )?.name,
     "Session Babysitter",
   );
   await f.toggle(true);
@@ -357,12 +359,21 @@ export function activate(ctx) {
   await using f = await babysitterFixture({ root });
   let catalog = f.feature.snapshotCatalog();
   assert(catalog.userPluginsAllowed);
-  assertEquals(catalog.plugins.map((p) => [p.source, p.enabled, p.paused]), [[
-    "builtin",
-    true,
-    false,
-  ], ["user", false, false]]);
-  assertEquals(f.feature.host.statuses().map((p) => p.source), ["builtin"]);
+  assertEquals(
+    catalog.plugins.filter((p) => p.pluginId === "session-babysitter").map((
+      p,
+    ) => [p.source, p.enabled, p.paused]),
+    [[
+      "builtin",
+      true,
+      false,
+    ], ["user", false, false]],
+  );
+  assertEquals(
+    f.feature.host.statuses().filter((p) => p.pluginId === "session-babysitter")
+      .map((p) => p.source),
+    ["builtin"],
+  );
   await f.toggle(true);
   await f.stop(11);
   await f.delivered(11);
@@ -376,12 +387,21 @@ export function activate(ctx) {
   });
   await f.ready();
   catalog = f.feature.snapshotCatalog();
-  assertEquals(catalog.plugins[0].paused, true);
+  assertEquals(
+    catalog.plugins.find((plugin) =>
+      plugin.source === "builtin" && plugin.pluginId === "session-babysitter"
+    )?.paused,
+    true,
+  );
   assertMatch(
     f.feature.policy.policy("user", "session-babysitter")!.approvedDigest!,
     /^[a-f0-9]{64}$/,
   );
-  assertEquals(f.feature.host.statuses().map((p) => p.source), ["user"]);
+  assertEquals(
+    f.feature.host.statuses().filter((p) => p.pluginId === "session-babysitter")
+      .map((p) => p.source),
+    ["user"],
+  );
   await f.toggle(true, "user");
   assertEquals(f.record("user")?.value as unknown, { userOnly: true });
   assertEquals(f.record(), builtin);
@@ -391,7 +411,11 @@ export function activate(ctx) {
     enabled: false,
   });
   await f.ready();
-  assertEquals(f.feature.host.statuses().map((p) => p.source), ["builtin"]);
+  assertEquals(
+    f.feature.host.statuses().filter((p) => p.pluginId === "session-babysitter")
+      .map((p) => p.source),
+    ["builtin"],
+  );
   assertEquals(f.record(), builtin);
   assertEquals(f.errors, []);
 });

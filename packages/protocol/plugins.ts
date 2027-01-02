@@ -38,6 +38,7 @@ export interface PluginSummary {
   approvalExpired: boolean;
   capabilities: { network: false; sendPrompt: boolean };
   controls: PluginControlDecl[];
+  fileRenderers?: FileRendererDecl[];
   status: PluginStatus;
   lastError?: string;
 }
@@ -46,6 +47,21 @@ export interface PluginCatalogSnapshot {
   userPluginsAllowed: boolean;
   userPluginsNotice?: string;
   plugins: PluginSummary[];
+  fileRenderers?: Record<string, EffectiveFileRenderer>;
+}
+export interface FileRendererDecl {
+  id: string;
+  label: string;
+  extensions: string[];
+  supportsLineHighlight: boolean;
+}
+export interface EffectiveFileRenderer {
+  source: PluginSource;
+  pluginId: string;
+  rendererId: string;
+  label: string;
+  supportsLineHighlight: boolean;
+  maxRenderBytes: number;
 }
 export interface PluginControlState {
   source: PluginSource;

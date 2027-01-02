@@ -15,7 +15,13 @@ export interface HelpFacts {
 }
 
 /** Read-only facts use the same passive help admission as action help. */
-export function factHelp(facts: HelpFacts) {
+export function factHelp(facts: HelpFacts): {
+  readonly "aria-label": string;
+  readonly "data-otk-tooltip": "facts";
+  readonly "data-otk-help-name": string;
+  readonly "data-otk-help-details": string;
+  readonly "data-otk-help-source": string | undefined;
+} {
   return {
     "aria-label": [facts.name, facts.details, facts.source].filter(Boolean)
       .join("\n"),

@@ -2,10 +2,29 @@
 import { assertEquals } from "@std/assert";
 import { MAX_LOCAL_FILE_BYTES, MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
 import {
+  canPreviewFile,
   canPreviewHtml,
+  filePreviewOrigin,
   initialFilePreviewMode,
   isHtmlPreviewFile,
 } from "../components/file-preview-mode.ts";
+
+Deno.test("preview frame messages use the selected sidecar origin rather than the shell origin", () => {
+  assertEquals(
+    filePreviewOrigin(
+      "https://sidecar.example/api/local-file?session=test",
+      "https://shell.example/app/",
+    ),
+    "https://sidecar.example",
+  );
+  assertEquals(
+    filePreviewOrigin(
+      "/api/local-file?session=test",
+      "https://shell.example/app/",
+    ),
+    "https://shell.example",
+  );
+});
 
 Deno.test("HTML preview classification accepts only complete HTML and HTM extensions", () => {
   for (const path of ["index.html", "/notes/mock.HTM", "test.HTML"]) {
@@ -20,6 +39,38 @@ Deno.test("HTML preview classification accepts only complete HTML and HTM extens
     assertEquals(initialFilePreviewMode(path), "source");
     assertEquals(canPreviewHtml(path, 0), false);
   }
+});
+
+Deno.test("renderer-backed preview supports line links, size limits and disabled fallback", () => {
+  const renderer = {
+    source: "builtin" as const,
+    pluginId: "markdown-renderer",
+    rendererId: "markdown",
+    label: "Markdown",
+    supportsLineHighlight: true,
+    maxRenderBytes: 2 * 1024 * 1024,
+  };
+  const line = { start: 42, end: 45 };
+  assertEquals(
+    initialFilePreviewMode("plan.md", undefined, 10, renderer),
+    "preview",
+  );
+  assertEquals(
+    initialFilePreviewMode("plan.md", line, 10, renderer),
+    "preview",
+  );
+  assertEquals(initialFilePreviewMode("plan.md", line, 10), "source");
+  assertEquals(
+    canPreviewFile("plan.md", renderer.maxRenderBytes + 1, line, renderer),
+    false,
+  );
+  assertEquals(
+    canPreviewFile("plan.md", 10, line, {
+      ...renderer,
+      supportsLineHighlight: false,
+    }),
+    false,
+  );
 });
 
 Deno.test("HTML preview eligibility uses the HTTP size limit, not source snippet truncation", () => {

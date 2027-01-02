@@ -21,8 +21,11 @@ export { feedbackState } from "./components/feedback-state.ts";
 export { bindFeedback } from "./state/feedback.ts";
 export {
   createHighlightLease,
+  highlightBlock,
   type HighlightLease,
 } from "./highlight/client.ts";
+export type { HighlightToken } from "./highlight/types.ts";
+export { copyText } from "./clipboard.ts";
 export { HighlightProvider } from "./highlight/context.tsx";
 /** Reusable Solid 2 UI, client bindings and consumer-owned feature registries. */
 export { default as Blocks } from "./components/Blocks.tsx";
@@ -144,7 +147,7 @@ export { createIndex } from "./state/index.ts";
 export { createSession } from "./state/session.ts";
 export { createSidecars } from "./state/sidecars.ts";
 export { solidState } from "./state/binding.ts";
-export { selection } from "./components/selection.ts";
+export { selection, toggle } from "./components/selection.ts";
 export { contextTarget } from "./components/context-target.ts";
 export { default as ContextMenu } from "./components/ContextMenu.tsx";
 export { DisclosuresProvider } from "./components/Disclosure.tsx";
