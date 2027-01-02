@@ -158,11 +158,21 @@ test("versioned assets serve approved bytes only and fence disabled, stale and s
 test("assets discard a preparation that completes after disable", async () => {
   const root = await tempDir("assets-disable-"),
     builtin = join(root, "builtin");
-  await writePlugin(builtin);
+  const directory = await writePlugin(builtin);
+  await Deno.writeTextFile(join(directory, "unused.txt"), "verified asset");
   const catalog = new PluginCatalog(root, builtin),
     entries = await catalog.discover();
   const ready = Promise.withResolvers<void>(),
     finish = Promise.withResolvers<void>();
+  const url = `http://test/api/plugins/builtin/example/${
+    entries[0].digest
+  }/unused.txt`;
+  const active = await new PluginAssetsHttp({
+    entries: () => entries,
+    prepare: (entry) => catalog.prepare(entry),
+  }).response(new Request(url));
+  assertEquals(active.status, 200);
+  assertEquals(await active.text(), "verified asset");
   const handler = new PluginAssetsHttp({
     entries: () => entries,
     async prepare(entry) {
@@ -173,9 +183,7 @@ test("assets discard a preparation that completes after disable", async () => {
     },
   });
   const response = handler.response(
-    new Request(
-      `http://test/api/plugins/builtin/example/${entries[0].digest}/unused.txt`,
-    ),
+    new Request(url),
   );
   await ready.promise;
   entries[0].enabled = false;

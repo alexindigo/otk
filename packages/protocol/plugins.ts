@@ -124,7 +124,7 @@ export interface PluginsRpcMethods {
       method: string;
       params?: unknown;
     };
-    result: { value: unknown };
+    result: { value: unknown; resultUnavailable?: true };
   };
   "plugins.list": {
     params: Record<string, never>;

@@ -17,8 +17,11 @@ import { nativeAttributes } from "./native-attributes.ts";
 import SidebarRail from "./SidebarRail.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import PaneState from "./PaneState.tsx";
+import FeedbackStatus from "./FeedbackStatus.tsx";
 import { contextTarget } from "./context-target.ts";
 import type { PanelPresentation } from "../state/panel-presentation.ts";
+import type { PanelViewState } from "../registries/shell.ts";
+import { panelViewFeedback } from "./panel-view.ts";
 
 /** A feature-agnostic host. Registrations own their content and read public
  * context ports; the panel owns only layout and view selection. */
@@ -29,18 +32,21 @@ export default function RightPanel(props: {
   collapseToggle?: Element;
   ready: boolean;
   controlsReady: boolean;
-  viewLoading?: (viewId: string) => boolean;
+  viewState?: (viewId: string) => PanelViewState;
   supports(capability: CapabilityName): boolean;
   onLayout(patch: Partial<Preferences["shellLayout"]>): Promise<void>;
 }): import("solid-js").Element {
   const registry = useUiRegistries().panels;
   const views = createMemo(() => registry.available(props.supports));
-  const loading = () =>
-    !views().some((v) => v.id === props.layout.rightView) &&
-    props.viewLoading?.(props.layout.rightView ?? "") === true;
+  const unresolved = createMemo(() =>
+    views().some((v) => v.id === props.layout.rightView)
+      ? undefined
+      : props.viewState?.(props.layout.rightView ?? "")
+  );
+  const feedback = createMemo(() => panelViewFeedback(unresolved()));
   const active = createMemo(() =>
     views().find((v) => v.id === props.layout.rightView) ??
-      (loading() ? undefined : views()[0])
+      (unresolved() ? undefined : views()[0])
   );
   const report = useOperationReporter();
   const fail = (cause: unknown) =>
@@ -148,10 +154,14 @@ export default function RightPanel(props: {
               keyed
               fallback={
                 <PaneState
-                  message={loading()
+                  message={unresolved() === "loading"
                     ? "Loading panel..."
+                    : unresolved()
+                    ? undefined
                     : "No available views."}
-                />
+                >
+                  <FeedbackStatus feedback={feedback()} fullReason />
+                </PaneState>
               }
             >
               {(view) => (

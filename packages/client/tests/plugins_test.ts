@@ -107,6 +107,21 @@ Deno.test("panel calls use feature-owned RPC once, unwrap results and preserve p
   assertEquals(f.calls.length, 0);
   f.model.stop();
 });
+Deno.test("panel calls reject a recovered unavailable result without resubmitting the action", async () => {
+  const f = fixture();
+  try {
+    const result = f.model.callPanel("user", "example", "save");
+    f.calls.shift()!.resolve({ resultUnavailable: true });
+    await assertRejects(
+      () => result,
+      Error,
+      "The plugin action completed before reconnect, but its return value is no longer available.",
+    );
+    assertEquals(f.calls, []);
+  } finally {
+    f.model.stop();
+  }
+});
 const catalog: PluginCatalogSnapshot = {
   revision: 1,
   userPluginsAllowed: true,

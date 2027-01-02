@@ -582,7 +582,7 @@ export class PluginFeature implements FrameSource {
       "plugin-panel-call",
       parsePanelCallReceipt,
       (_result: { value: unknown }) => ({ completed: true as const }),
-      () => ({ value: undefined as unknown }),
+      () => ({ value: undefined as unknown, resultUnavailable: true as const }),
     );
     rpc.register("plugins.panel.call", {
       execution: {

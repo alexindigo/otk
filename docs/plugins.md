@@ -130,7 +130,8 @@ mounts directly into the supplied light-DOM root and inherits OTK's live CSS
 theme variables. OTK wraps the stylesheet in `@scope` inside that root. Approved
 client code runs with ordinary page authority; this is not a sandbox. Relative
 ESM imports remain relative to the versioned module URL. Use `ctx.assetUrl()`
-for images and other asset references in client code.
+for images and other asset references in client code. Relative CSS `url(...)`
+references are resolved against the versioned stylesheet URL before inlining.
 
 ```js
 export function mountPanel(root, ctx) {
@@ -175,7 +176,8 @@ durable state rather than relying on a mounted DOM node.
 
 The saved view ID is `plugin:<pluginId>:<panelId>`, unchanged by a user override
 of a built-in plugin. A saved plugin tab shows Loading panel while the initial
-catalog loads, rather than flashing Sessions.
+catalog loads, rather than flashing Sessions. Catalog failure shows "Plugins
+could not be loaded." with Retry, preserving the saved tab.
 
 Assets use authenticated `GET /api/plugins/<source>/<pluginId>/<digest>/<path>`
 and credentialed cross-origin loading for remote sidecars. Only active enabled,
@@ -187,10 +189,16 @@ use `Cache-Control: private, max-age=31536000, immutable` and `nosniff`.
 `{ value }`. It has a 30-second worker timeout starting when dequeued. Public
 handler failures preserve bounded, redacted reason text. This is a feature-owned
 mutation, not a retained choice: browser checkpoints omit its payload, and
-reconnect never automatically resends missing input. An action interrupted
-before its completion checkpoint reports an unknown outcome rather than
-repeating effects. Confirmed recovery uses a tiny completion receipt, so
-arbitrary handler result values are not persisted or reconstructed.
+reconnect never automatically resends input already submitted. Calls queued
+while disconnected may still send their first payload after connecting. An
+action interrupted before its completion checkpoint reports an unknown outcome
+rather than repeating effects. Confirmed recovery uses a tiny completion
+receipt, so arbitrary handler result values are not persisted or reconstructed.
+A completed receipt recovered without its cached return value delivers
+`{ value: undefined, resultUnavailable: true }` (the `value` property is omitted
+on JSON wire). `callPanel()` rejects with "The plugin action completed before
+reconnect, but its return value is no longer available." It never reruns that
+action or pretends the missing return value was a successful `undefined`.
 
 ## Worker runtime and lifecycle
 

@@ -2964,7 +2964,7 @@ export default function Shell(
                 layout={layout()}
                 ready={toggles.state.ready}
                 controlsReady={toggles.state.controlsReady}
-                viewLoading={pluginPanels?.viewLoading}
+                viewState={pluginPanels?.viewState}
                 supports={(capability) =>
                   resources.advertised(project()?.sidecarId ?? "", capability)}
                 onLayout={saveLayout}

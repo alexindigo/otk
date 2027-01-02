@@ -10,7 +10,11 @@ import type {
 } from "@otk/client";
 import { failureFeedback, FailurePresenter, type Feedback } from "@otk/client";
 import type { IndexEntry } from "@otk/protocol";
-import type { PanelDefinition, SurfaceRegistry } from "../registries/shell.ts";
+import type {
+  PanelDefinition,
+  PanelViewState,
+  SurfaceRegistry,
+} from "../registries/shell.ts";
 import {
   createPanelDefinitions,
   mountPluginPanel,
@@ -19,6 +23,7 @@ import {
   type PluginPanelContext,
   type PluginPanelProject,
   type PluginPanelSession,
+  pluginPanelViewState,
 } from "./plugin-panel.ts";
 import type { PluginPanelView } from "@otk/client";
 import { PluginPanelIcon } from "../components/ChromeIcons.tsx";
@@ -221,7 +226,7 @@ function PluginPanel(
 }
 export function registerPluginPanels(
   ports: PluginPanelsPorts,
-): { dispose(): void; viewLoading(viewId: string): boolean } {
+): { dispose(): void; viewState(viewId: string): PanelViewState } {
   const definitions = createPanelDefinitions<PanelDefinition>((
     sidecarId,
     panel,
@@ -242,8 +247,13 @@ export function registerPluginPanels(
   });
   return {
     dispose,
-    viewLoading: (viewId) =>
-      viewId.startsWith("plugin:") &&
-      ports.plugins(ports.sidecar()).catalog.tag === "loading",
+    viewState(viewId) {
+      const plugins = ports.plugins(ports.sidecar());
+      return pluginPanelViewState(
+        viewId,
+        plugins.catalog,
+        () => plugins.refresh(),
+      );
+    },
   };
 }

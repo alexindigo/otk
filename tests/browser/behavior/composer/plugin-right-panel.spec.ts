@@ -97,7 +97,7 @@ test(
         "ticket.svg":
           '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M1 1h14v14H1z"/></svg>',
         "panel.css":
-          ".panel-board p { color: rgb(11, 22, 33); } h2 { font-size: 41px; } .panel-board { border-color: var(--otk-fg); }",
+          '.panel-board p { color: rgb(11, 22, 33); } h2 { font-size: 41px; } .panel-board { border-color: var(--otk-fg); background-image: url("./ticket.svg"); background-repeat: no-repeat; background-size: 1px 1px; }',
       })
     ) await writeFile(join(directory, name), content);
     await state.controller.call("writeProjectFiles", {
@@ -138,6 +138,10 @@ test(
     await expect(panel.getByTestId("panel-label")).toHaveCSS(
       "color",
       "rgb(11, 22, 33)",
+    );
+    await expect(panel.locator(".panel-board")).toHaveCSS(
+      "background-image",
+      /\/api\/plugins\/user\/ticket-board\/[a-f0-9]{64}\/ticket\.svg/,
     );
     await expect(panel.locator(":scope > h2")).not.toHaveCSS(
       "font-size",
@@ -231,6 +235,30 @@ test(
       .toBeVisible();
     await expect(page.getByRole("tab", { name: "Sessions", exact: true })).not
       .toHaveAttribute("aria-selected", "true");
+    const loadingCatalog =
+      frames.sent.filter(({ frame }) =>
+        frame.t === "request" && frame.method === "plugins.list"
+      ).at(-1)!.frame;
+    frames.fault({
+      t: "request.rejected",
+      ref: loadingCatalog.ref,
+      error: {
+        code: "request.rejected",
+        retry: "new-intent",
+        diagnosticID: "panel-catalog-failure",
+      },
+    });
+    await expect(
+      page.getByText("Plugins could not be loaded.", { exact: true }),
+    ).toBeVisible();
+    await expect(page.getByRole("tab", { name: "Sessions", exact: true })).not
+      .toHaveAttribute("aria-selected", "true");
+    await page.locator(".otk-panel-body").getByRole("button", {
+      name: "Retry",
+      exact: true,
+    }).click();
+    await expect(page.getByText("Loading panel...", { exact: true }))
+      .toBeVisible();
     frames.release();
     await expect(panel.getByTestId("panel-label")).toBeVisible();
     await expect(tab).toHaveAttribute("aria-selected", "true");

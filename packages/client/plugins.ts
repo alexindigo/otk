@@ -319,7 +319,7 @@ export function createPlugins(o: {
     },
     async callPanel(source, pluginId, method, params, signal) {
       try {
-        return (await connection.rpc.call("plugins.panel.call", {
+        const result = await connection.rpc.call("plugins.panel.call", {
           source,
           pluginId,
           method,
@@ -327,7 +327,13 @@ export function createPlugins(o: {
         }, {
           presentation: "feature-owned",
           signal,
-        })).value;
+        });
+        if (result.resultUnavailable) {
+          throw new Error(
+            "The plugin action completed before reconnect, but its return value is no longer available.",
+          );
+        }
+        return result.value;
       } catch (cause) {
         if (cause instanceof RequestFailure) {
           throw new Error(cause.failure.facts?.reason ?? cause.message);

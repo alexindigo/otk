@@ -1,10 +1,30 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
   pluginAssetUrl,
+  type PluginCatalogState,
   type PluginDataChange,
   type PluginPanelView,
 } from "@otk/client";
 import type { PluginSource } from "@otk/protocol";
+import type { PanelViewState } from "../registries/shell.ts";
+
+/** A missing saved plugin view remains owned by its catalog through loading or failure. */
+export function pluginPanelViewState(
+  viewId: string,
+  catalog: PluginCatalogState,
+  refresh: () => Promise<void>,
+): PanelViewState {
+  if (!viewId.startsWith("plugin:")) return;
+  if (catalog.tag === "loading") return "loading";
+  if (catalog.tag === "failed") {
+    return {
+      message: "Plugins could not be loaded.",
+      retry: () => {
+        void refresh();
+      },
+    };
+  }
+}
 
 export interface PluginPanelSession {
   sidecarId: string;

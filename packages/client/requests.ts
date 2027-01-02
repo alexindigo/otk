@@ -868,7 +868,11 @@ export class RequestTracker {
     }
   }
   #refuseAutoReplay(item: Pending): boolean {
-    if (!requestMetadata.get(item.state.method)?.noAutoReplay) return false;
+    // Admission is pinned at #send before transport invocation. An offline
+    // capture has never submitted input, so its first dispatch is not a replay.
+    if (
+      !item.submitted || !requestMetadata.get(item.state.method)?.noAutoReplay
+    ) return false;
     if (!item.settled) {
       const error: PublicFailure = {
         code: "request.unconfirmed",

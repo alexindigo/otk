@@ -48,6 +48,10 @@ export class DialogRegistry {
     return this.#items.get(id);
   }
 }
+export type PanelViewState =
+  | "loading"
+  | { message: string; retry(): void }
+  | undefined;
 export interface PanelDefinition {
   description?: string;
   id: string;

@@ -64,6 +64,7 @@ import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { SessionEntityListener } from "../../../core/features/inbox.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import type { RequestExecution } from "../../../core/requests/types.ts";
+import { ExecutionFailure } from "../../../core/requests/failures.ts";
 import { stub } from "../core/rpc_test.ts";
 import { bounded, tempDir, test } from "../../support/resources.ts";
 import { writePlugin } from "./fixtures.ts";
@@ -135,6 +136,55 @@ test("panel RPC routes through the plugin request lane and exposes real errors, 
     (disabled as ReturnType<typeof panelCallFailure>).facts?.reason,
     "Plugin server is unavailable",
   );
+});
+test("panel receipt recovery tags unavailable results without rerunning the action and preserves unknown outcomes", async () => {
+  await using f = await fixture();
+  let calls = 0;
+  f.feature.host.request = <T>() => {
+    calls++;
+    return Promise.resolve("unexpected" as T);
+  };
+  const policy = f.rpc.prepare("plugins.panel.call", {
+    source: "builtin",
+    pluginId: "example",
+    method: "save",
+  }).execution!;
+  const receipt = policy.receipt({ value: "private result".repeat(10000) })!;
+  assertEquals(receipt, {
+    kind: "plugin-panel-call",
+    value: { completed: true },
+  });
+  const record = {
+    state: "succeeded",
+    receipt_kind: receipt.kind,
+    receipt_json: JSON.stringify(receipt.value),
+  } as Parameters<typeof policy.recover>[1];
+  const recovered = await policy.recover(
+    f.rpc.context,
+    record,
+    {} as RequestExecution,
+  );
+  assertEquals(recovered, {
+    state: "complete",
+    result: { value: undefined, resultUnavailable: true },
+  });
+  // JSON omits undefined, but must retain the unavailable-result witness.
+  assertEquals(JSON.parse(JSON.stringify(recovered)), {
+    state: "complete",
+    result: { resultUnavailable: true },
+  });
+  const unknown = await assertRejects(
+    () =>
+      policy.recover(f.rpc.context, {
+        ...record,
+        state: "running",
+        receipt_kind: null,
+        receipt_json: null,
+      }, {} as RequestExecution),
+    ExecutionFailure,
+  );
+  assertEquals(unknown.failure.code, "plugin.panel-call-unknown");
+  assertEquals(calls, 0);
 });
 
 Deno.test("file renderer resolution is stable user before builtin then plugin ID, excluding inactive entries", () => {

@@ -7,8 +7,10 @@ import {
   panelDataMatches,
   type PluginPanelContext,
   type PluginPanelModule,
+  pluginPanelViewState,
 } from "../features/plugin-panel.ts";
 import { SurfaceRegistry } from "../registries/shell.ts";
+import { panelViewFeedback } from "../components/panel-view.ts";
 
 const panel: PluginPanelView = {
   id: "board",
@@ -54,11 +56,71 @@ Deno.test("panel definition identity survives catalog churn but changes with dig
   assert(definitions("two", [panel])[0] !== first);
   const next = definitions("one", [panel])[0];
   assert(next !== first);
-  assert(definitions("one", [{ ...panel, source: "builtin" }])[0] !== next);
-  const digest = definitions("one", [{ ...panel, digest: "b".repeat(64) }])[0];
-  assert(digest !== next);
+  const builtin = { ...panel, source: "builtin" as const };
+  const beforeDigest = definitions("one", [builtin])[0];
+  assert(beforeDigest !== next);
+  const digest =
+    definitions("one", [{ ...builtin, digest: "b".repeat(64) }])[0];
+  assert(digest !== beforeDigest);
+  const beforeRemoval = definitions("one", [panel])[0];
   definitions("one", []);
-  assert(definitions("one", [panel])[0] !== first);
+  assert(definitions("one", [panel])[0] !== beforeRemoval);
+});
+Deno.test("saved plugin views distinguish catalog loading, failure with Retry, and known absence", () => {
+  let retries = 0;
+  const refresh = () => {
+    retries++;
+    return Promise.resolve();
+  };
+  assertEquals(
+    pluginPanelViewState(panel.panelKey, { tag: "loading" }, refresh),
+    "loading",
+  );
+  const failed = pluginPanelViewState(panel.panelKey, {
+    tag: "failed",
+    error: new Error("offline"),
+  }, refresh);
+  assert(failed && failed !== "loading");
+  assertEquals(failed.message, "Plugins could not be loaded.");
+  failed.retry();
+  assertEquals(retries, 1);
+  for (
+    const catalog of [
+      { tag: "unsupported" as const },
+      {
+        tag: "ready" as const,
+        value: { revision: 1, userPluginsAllowed: true, plugins: [] },
+      },
+    ]
+  ) {
+    assertEquals(
+      pluginPanelViewState(panel.panelKey, catalog, refresh),
+      undefined,
+    );
+  }
+  assertEquals(
+    pluginPanelViewState(
+      "sessions",
+      { tag: "failed", error: "offline" },
+      refresh,
+    ),
+    undefined,
+  );
+});
+Deno.test("panel view failure borrows shared feedback and invokes the exact retry owner", () => {
+  let retries = 0;
+  assertEquals(panelViewFeedback(undefined), undefined);
+  assertEquals(panelViewFeedback("loading"), undefined);
+  const feedback = panelViewFeedback({
+    message: "Plugins could not be loaded.",
+    retry: () => {
+      retries++;
+    },
+  });
+  assertEquals(feedback?.failure?.reason, "Plugins could not be loaded.");
+  assertEquals(feedback?.action?.label, "Retry");
+  feedback?.action?.run();
+  assertEquals(retries, 1);
 });
 Deno.test("panel invalidations match source/plugin and include reconnect", () => {
   const change = {

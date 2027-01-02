@@ -18,6 +18,56 @@ import {
 import { DEFAULT_PREFS, type RequestControl } from "@otk/protocol";
 
 for (const frame of ["rejected", "progress"] as const) {
+  Deno.test(`non-replayed panel mutation queued offline sends its first payload on ${frame} input-required`, async () => {
+    const sent: RequestControl[] = [];
+    const tracker = new RequestTracker({ send: (frame) => sent.push(frame) });
+    const operation = tracker.start("plugins.panel.call", {
+      source: "user",
+      pluginId: "example",
+      method: "save",
+      params: { title: "Queued offline" },
+    });
+    assertEquals(sent, []);
+    tracker.connect(
+      { id: crypto.randomUUID(), expiresAt: Date.now() + 10_000 },
+      2,
+    );
+    assertEquals(sent.map((frame) => frame.t), ["request.resume"]);
+    if (frame === "rejected") {
+      tracker.receive({
+        t: "request.rejected",
+        ref: operation.state.ref,
+        error: {
+          code: "request.input-required",
+          retry: "same-intent",
+          diagnosticID: "test",
+        },
+      });
+    } else {
+      tracker.receive({
+        t: "request.progress",
+        ref: operation.state.ref,
+        seq: 1,
+        progress: { phase: "waiting", code: "input-required" },
+      });
+    }
+    assertEquals(sent.filter((frame) => frame.t === "request").length, 1);
+    const request = sent.find((frame) => frame.t === "request");
+    assertEquals(request?.t === "request" && request.params, {
+      source: "user",
+      pluginId: "example",
+      method: "save",
+      params: { title: "Queued offline" },
+    });
+    tracker.receive({
+      t: "request.result",
+      ref: operation.state.ref,
+      seq: frame === "progress" ? 2 : 1,
+      outcome: { ok: true, result: { value: "saved" } },
+    });
+    assertEquals(await operation.result, { value: "saved" });
+    tracker.stop();
+  });
   Deno.test(`non-replayed panel mutation refuses ${frame} input-required after reconnect without resending`, async () => {
     const sent: RequestControl[] = [];
     const tracker = new RequestTracker({ send: (frame) => sent.push(frame) });
