@@ -1600,3 +1600,274 @@ test("InboxFeature suppresses degraded-watch re-queue on re-entrant projectOrder
     await Deno.remove(root, { recursive: true });
   }
 });
+
+test("InboxFeature serializes concurrent 500-directory projectSeeds and ProjectEvidenceReconciler batches with zero livelock retries", async () => {
+  const root = await Deno.makeTempDir();
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    checkoutsMigrations,
+  ], { busyms: 5000 });
+  const worktreeCount = 500;
+  const canonical = `${root}/missing/mono`;
+  const worktrees = Array.from(
+    { length: worktreeCount },
+    (_, i) => `${canonical}.w${i}`,
+  );
+  const checkouts = new Checkouts(db);
+  checkouts.save([
+    {
+      source: "native",
+      repoID: "mono",
+      scope: canonical,
+      canonicalRoot: canonical,
+      leafDirectory: canonical,
+      kind: "checkout",
+      availability: "present",
+      proven: true,
+      repository: canonical,
+    },
+    ...worktrees.map((wt) => ({
+      source: "native",
+      repoID: "mono",
+      scope: wt,
+      canonicalRoot: canonical,
+      leafDirectory: wt,
+      kind: "worktree" as const,
+      availability: "removed" as const,
+      proven: true,
+      repository: canonical,
+    })),
+  ]);
+
+  const releaseEvidence = Promise.withResolvers<void>();
+  const allBatchesStarted = Promise.withResolvers<void>();
+  const index = new IndexStore();
+  const feature = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+      checkouts,
+    },
+    index,
+    "alice",
+    () => Promise.resolve([]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      read: async (input) => {
+        await releaseEvidence.promise;
+        if (input.directory === canonical) {
+          return {
+            directory: input.directory,
+            directoryPresent: true,
+            repository: {
+              checkout: canonical,
+              root: canonical,
+              present: true,
+              evidence: "git" as const,
+            },
+          };
+        }
+        return {
+          directory: input.directory,
+          directoryPresent: false,
+          repository: {
+            checkout: input.directory,
+            root: canonical,
+            present: false,
+            evidence: "worktree-metadata" as const,
+          },
+        };
+      },
+      diagnostic: () => {},
+    },
+  );
+
+  const inventory = [{ directory: canonical, kind: "checkout" as const }];
+  const seeds = [canonical, ...worktrees].map((directory) => ({
+    directory,
+    sessionCount: 1,
+    lastActivity: 100,
+    hasSessions: true,
+    authority: "current" as const,
+    presentation: { id: "mono", name: "Mono", color: "blue" },
+    identities: [{
+      source: "native",
+      repoID: "mono",
+      canonicalRoot: canonical,
+      recordedRoot: directory,
+      inventory,
+    }],
+  }));
+
+  let prepareLearnCalls = 0;
+  let prepareEvidenceBatchCalls = 0;
+  let prepareEvidenceBatchAborts = 0;
+  const batchedWorktrees = new Set<string>();
+  let seedPromise: void | Promise<void> = undefined;
+
+  const identity = feature.summaries.identity;
+  const originalPrepareLearn = identity.prepareLearn.bind(identity);
+  identity.prepareLearn =
+    ((...args: Parameters<typeof originalPrepareLearn>) => {
+      prepareLearnCalls++;
+      return originalPrepareLearn(...args);
+    }) as typeof identity.prepareLearn;
+
+  const originalPrepareEvidenceBatch = identity.prepareEvidenceBatch.bind(
+    identity,
+  );
+  identity.prepareEvidenceBatch = (async (
+    ...args: Parameters<typeof originalPrepareEvidenceBatch>
+  ) => {
+    prepareEvidenceBatchCalls++;
+    for (const item of args[0]) {
+      if (item.directory !== canonical) batchedWorktrees.add(item.directory);
+    }
+    if (!seedPromise) {
+      seedPromise = index.projectSeeds(
+        seeds,
+        index.defaultInstance,
+        () => true,
+      );
+    }
+    const plan = await originalPrepareEvidenceBatch(...args);
+    if (!plan) prepareEvidenceBatchAborts++;
+    if (batchedWorktrees.size >= worktrees.length) allBatchesStarted.resolve();
+    return plan;
+  }) as typeof identity.prepareEvidenceBatch;
+
+  let feature2: InboxFeature | undefined;
+  const db2 = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    checkoutsMigrations,
+  ], { busyms: 5000 });
+  try {
+    feature.projectOrder.admit("alice", worktrees);
+    releaseEvidence.resolve();
+    await allBatchesStarted.promise;
+    assert(
+      seedPromise,
+      "expected projectSeeds to trigger during evidence drain",
+    );
+    await seedPromise;
+    // Drain the background lane so the final flushed evidence batch has committed.
+    await identity.serializePreparation("background", () => Promise.resolve());
+
+    assertEquals(
+      prepareLearnCalls,
+      1,
+      `expected projectSeeds prepareLearn to finish on attempt 1, got ${prepareLearnCalls}`,
+    );
+    assert(
+      prepareEvidenceBatchCalls > 2,
+      `expected multiple evidence batches (> 2), got ${prepareEvidenceBatchCalls}`,
+    );
+    assertEquals(
+      prepareEvidenceBatchAborts,
+      0,
+      `expected 0 aborted prepareEvidenceBatch retries, got ${prepareEvidenceBatchAborts}`,
+    );
+    for (const wt of worktrees) {
+      const summary = feature.summaries.values.get(wt);
+      assertEquals(summary?.availability, "removed");
+      assertEquals(summary?.archived, true);
+      assertEquals(summary?.presentation?.name, "Mono");
+    }
+
+    // Verify InboxFeature.close() cleanly cancels a queued background evidence
+    // batch waiting behind an active foreground preparation.
+    const cancelDir = `${root}/missing/cancel-check`;
+    const readDone = Promise.withResolvers<void>();
+    const index2 = new IndexStore();
+    feature2 = new InboxFeature(
+      {
+        projects: new Projects(db2),
+        tasks: new Tasks(db2),
+        seen: new Seen(db2),
+        finishes: new Finishes(db2),
+        templates: new ProjectTemplates(db2),
+        checkouts: new Checkouts(db2),
+      },
+      index2,
+      "alice",
+      () => Promise.resolve([]),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      {
+        read: (input) => {
+          readDone.resolve();
+          return Promise.resolve({
+            directory: input.directory,
+            directoryPresent: false,
+            repository: null,
+          });
+        },
+        diagnostic: () => {},
+      },
+    );
+    let cancelledBatchPrepareCalls = 0;
+    const identity2 = feature2.summaries.identity;
+    const origPrepareBatch2 = identity2.prepareEvidenceBatch.bind(identity2);
+    identity2.prepareEvidenceBatch = ((
+      ...args: Parameters<typeof origPrepareBatch2>
+    ) => {
+      cancelledBatchPrepareCalls++;
+      return origPrepareBatch2(...args);
+    }) as typeof identity2.prepareEvidenceBatch;
+
+    const fgStarted = Promise.withResolvers<void>();
+    const releaseFg = Promise.withResolvers<void>();
+    const fgHold = identity2.serializePreparation("foreground", async () => {
+      fgStarted.resolve();
+      await releaseFg.promise;
+    });
+    await fgStarted.promise;
+
+    feature2.projectOrder.admit("alice", [cancelDir]);
+    await readDone.promise;
+    // Allow ProjectEvidenceReconciler.#drain to flush the read into the queued
+    // background preparation slot behind fgHold.
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+
+    feature2.close();
+    releaseFg.resolve();
+    await fgHold;
+    await identity2.serializePreparation("background", () => Promise.resolve());
+    assertEquals(
+      cancelledBatchPrepareCalls,
+      0,
+      "InboxFeature.close() must cancel queued background evidence batch without running prepareEvidenceBatch",
+    );
+  } finally {
+    releaseEvidence.resolve();
+    feature2?.close();
+    feature.close();
+    await db2.close();
+    await db.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});

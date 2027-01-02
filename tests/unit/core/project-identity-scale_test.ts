@@ -380,3 +380,190 @@ Deno.test("500-checkout cold-start availability-only evidence reconciliation bat
     await reconciler.close();
   }
 });
+
+Deno.test("concurrent 500-directory seedNative and rapid ProjectEvidenceReconciler batches serialize cleanly with foreground priority and zero livelock retries", async function concurrentSeedAndEvidenceSerialize() {
+  const worktreeCount = 500;
+  const canonical = "/projects/mono";
+  const worktrees = Array.from(
+    { length: worktreeCount },
+    (_, i) => `${canonical}.w${i}`,
+  );
+  const persistedRows: CheckoutRecord[] = [
+    {
+      source: "native",
+      repoID: "mono",
+      scope: canonical,
+      canonicalRoot: canonical,
+      leafDirectory: canonical,
+      kind: "checkout",
+      availability: "present",
+      proven: true,
+      repository: canonical,
+    },
+    ...worktrees.map((wt): CheckoutRecord => ({
+      source: "native",
+      repoID: "mono",
+      scope: wt,
+      canonicalRoot: canonical,
+      leafDirectory: wt,
+      kind: "worktree",
+      availability: "removed",
+      proven: true,
+      repository: canonical,
+    })),
+  ];
+
+  const identity = new ProjectIdentity({
+    list: () => persistedRows.map((r) => ({ ...r })),
+    save: () => {},
+  });
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+    () => {},
+    undefined,
+    identity,
+  );
+
+  const inventory = [{ directory: canonical, kind: "checkout" as const }];
+  const seeds: ProjectSeed[] = [canonical, ...worktrees].map((directory) => ({
+    directory,
+    sessionCount: 1,
+    lastActivity: 100,
+    hasSessions: true,
+    authority: "current" as const,
+    presentation: { id: "mono", name: "Mono", color: "blue" },
+    identities: [{
+      source: "native",
+      repoID: "mono",
+      canonicalRoot: canonical,
+      recordedRoot: directory,
+      inventory,
+    }],
+  }));
+
+  let prepareLearnCalls = 0;
+  let prepareEvidenceBatchCalls = 0;
+  let committedBatches = 0;
+  const events: string[] = [];
+  let seedPromise: Promise<void> | undefined;
+
+  const originalPrepareLearn = identity.prepareLearn.bind(identity);
+  identity.prepareLearn =
+    ((...args: Parameters<typeof originalPrepareLearn>) => {
+      prepareLearnCalls++;
+      events.push("seed-start");
+      return originalPrepareLearn(...args);
+    }) as typeof identity.prepareLearn;
+
+  const originalPrepareEvidenceBatch = identity.prepareEvidenceBatch.bind(
+    identity,
+  );
+  identity.prepareEvidenceBatch = ((
+    ...args: Parameters<typeof originalPrepareEvidenceBatch>
+  ) => {
+    prepareEvidenceBatchCalls++;
+    events.push("batch-start");
+    if (!seedPromise) {
+      seedPromise = summaries.seedNative(
+        seeds,
+        identity.legacyInstance,
+        () => true,
+        () => {},
+      );
+    }
+    return originalPrepareEvidenceBatch(...args);
+  }) as typeof identity.prepareEvidenceBatch;
+
+  const settled = Promise.withResolvers<void>();
+  const reconciler = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory, roster) =>
+        identity.evidenceRequest(directory, roster),
+      reconcileEvidence: (facts) => identity.reconcileEvidence(facts),
+      reconcileEvidenceBatch: async (batch, current = () => true) => {
+        while (current()) {
+          const change = await identity.serializePreparation(
+            "background",
+            async () => {
+              if (!current()) return undefined;
+              const plan = await identity.prepareEvidenceBatch(batch, {
+                current,
+              });
+              if (!plan || !identity.isPreparedLearnCurrent(plan)) {
+                return undefined;
+              }
+              return await runServingTurn(() => {
+                if (!current() || !identity.isPreparedLearnCurrent(plan)) {
+                  return undefined;
+                }
+                const applied = identity.finishPreparedLearn(plan);
+                summaries.evidence(applied);
+                committedBatches++;
+                return applied;
+              });
+            },
+            current,
+          );
+          if (change) return change;
+        }
+        return undefined;
+      },
+    },
+    (input) =>
+      Promise.resolve({
+        directory: input.directory,
+        directoryPresent: false,
+        repository: {
+          checkout: input.directory,
+          root: canonical,
+          present: false,
+          evidence: "worktree-metadata",
+        },
+      }),
+    () => {},
+    () => settled.resolve(),
+  );
+
+  try {
+    reconciler.roster(worktrees);
+    await settled.promise;
+    assert(seedPromise, "expected seedNative to start during evidence drain");
+    await seedPromise;
+
+    assertEquals(
+      prepareLearnCalls,
+      1,
+      `expected seedNative to complete on attempt 1 with 0 livelock retries, got ${prepareLearnCalls}`,
+    );
+    assert(
+      committedBatches > 2,
+      `expected multiple evidence batches (> 2), got ${committedBatches}`,
+    );
+    assertEquals(
+      prepareEvidenceBatchCalls,
+      committedBatches,
+      `expected 0 aborted prepareEvidenceBatch retries (${prepareEvidenceBatchCalls} calls vs ${committedBatches} commits)`,
+    );
+    const seedIndex = events.indexOf("seed-start");
+    assert(
+      seedIndex >= 0 && seedIndex <= 1,
+      `expected foreground seedNative to run immediately after at most 1 in-flight batch (index <= 1), got index ${seedIndex} in ${
+        JSON.stringify(events)
+      }`,
+    );
+
+    for (const wt of worktrees) {
+      assertEquals(identity.availability(wt), "removed");
+      assertEquals(identity.archived(wt), true);
+      assertEquals(identity.topology(wt)?.canonicalRoot, canonical);
+      const summary = summaries.values.get(wt);
+      assertEquals(summary?.availability, "removed");
+      assertEquals(summary?.archived, true);
+      assertEquals(summary?.presentation?.name, "Mono");
+      assertEquals(summary?.topology?.canonicalRoot, canonical);
+    }
+  } finally {
+    await reconciler.close();
+  }
+});
