@@ -4,13 +4,13 @@
   flex-direction: column;
   gap: var(--menu-row-gap);
 }
-.otk-menu-items button {
+.otk-menu-items .otk-menu-item {
   text-align: left;
 }
-.otk-menu-items button:not(:where(.otk-icon-button)) {
+.otk-menu-items .otk-menu-item:not(:where(.otk-icon-button)) {
   min-height: var(--menu-row-height);
 }
-.otk-menu-items button:not(:where(.otk-pill-surface, .otk-icon-button)) {
+.otk-menu-items .otk-menu-item:not(:where(.otk-pill-surface, .otk-icon-button)) {
   padding: var(--menu-block-inset) var(--menu-item-inset);
 }
 .otk-menu-items [role="group"] {
