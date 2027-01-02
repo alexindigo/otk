@@ -10,7 +10,6 @@ import MenuItem from "./surface/MenuItem.tsx";
 import ListPicker, { type ListPickerControl } from "./ListPicker.tsx";
 import StatusLight from "./StatusLight.tsx";
 import { PlusIcon } from "./ChromeIcons.tsx";
-import "./ProgramPicker.css" with { type: "text" };
 
 export const ADD_TO_TASK = "Add to task";
 export const MOVE_TO_TASK = "Move to task...";
@@ -96,7 +95,7 @@ export default function TaskPicker(props: {
       onClose={props.onClose}
       onPick={props.onPick}
       footer={
-        <div class="otk-program-picker-footer">
+        <>
           <Show when={props.sourceTask}>
             <MenuItem
               kind="action"
@@ -123,7 +122,7 @@ export default function TaskPicker(props: {
             action={choiceAction({ kind: "new" })}
             icon={PlusIcon}
           />
-        </div>
+        </>
       }
     />
   );

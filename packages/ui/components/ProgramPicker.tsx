@@ -96,15 +96,13 @@ export default function ProgramPicker(props: {
       }}
       onPick={props.onPick}
       footer={
-        <div class="otk-program-picker-footer">
-          <MenuItem
-            kind="action"
-            label={create.title}
-            action={start}
-            title={hints.title(create.id, create.title)}
-            icon={PlusIcon}
-          />
-        </div>
+        <MenuItem
+          kind="action"
+          label={create.title}
+          action={start}
+          title={hints.title(create.id, create.title)}
+          icon={PlusIcon}
+        />
       }
       replaceList={!!name.state.editing}
       replacement={

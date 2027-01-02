@@ -121,3 +121,7 @@
   flex: 1 1 auto;
   min-block-size: 0;
 }
+.otk-picker-footer {
+  border-block-start: 1px solid var(--otk-border);
+  padding: var(--space-1) var(--space-2);
+}

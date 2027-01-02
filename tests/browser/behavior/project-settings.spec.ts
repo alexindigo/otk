@@ -242,7 +242,7 @@ test("projects.native-settings-update-chip-sidebar-and-menu-geometry", {
     const menu = page.locator(".otk-project-chip-menu :popover-open").first();
     await expect(menu).toBeVisible();
     const starts = await menu.locator(
-      ".otk-project-chip-menu-row .otk-control-value-label",
+      ".otk-menu-item-row .otk-control-value-label",
     ).evaluateAll((labels) =>
       labels.filter((label) => label.getClientRects().length).map((label) =>
         label.getBoundingClientRect().left

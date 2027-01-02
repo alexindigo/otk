@@ -506,7 +506,9 @@ export default function ListPicker<T = string>(props: {
               >
                 <p class="otk-picker-empty">Choices unavailable</p>
               </Show>
-              {props.footer}
+              <Show when={props.footer}>
+                <div class="otk-picker-footer">{props.footer}</div>
+              </Show>
             </div>
           }
         >

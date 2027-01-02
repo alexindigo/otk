@@ -153,3 +153,103 @@ Deno.test("ServerIdentity subgrid retains inherited parent gutters", async () =>
     }
   }
 });
+
+Deno.test("MenuItem owns every menu row face without borrowed consumer classes", async () => {
+  const source = await read("surface/MenuItem.tsx");
+  assertStringIncludes(
+    source,
+    'import "./MenuItem.css" with { type: "text" };',
+  );
+  assertNotMatch(source, /otk-(?:project-chip|command-menu)-/);
+  for (
+    const face of [
+      'const rowClass = "otk-menu-item-row"',
+      'class="otk-menu-item-submenu"',
+      "`${rowClass} otk-menu-item-submenu-trigger`",
+      'class="otk-menu-item-command-row"',
+      '"otk-menu-item-command"',
+    ]
+  ) assertStringIncludes(source, face);
+  const css = rules(await read("surface/MenuItem.css"));
+  const declaration = (selector: string, key: string) =>
+    css.find((rule) => rule.selector === selector)?.declarations.get(key);
+  assertEquals(
+    declaration(".otk-menu-item-row", "--control-height"),
+    "var(--menu-row-height)",
+  );
+  assertEquals(declaration(".otk-menu-item-row", "padding"), "0");
+  assertEquals(
+    declaration(".otk-menu-item-row .otk-control-label", "padding-inline-end"),
+    "var(--menu-item-inset)",
+  );
+  assertEquals(
+    declaration(".otk-menu-item-submenu-trigger", "height"),
+    "var(--menu-row-height)",
+  );
+  assertEquals(declaration(".otk-menu-item-command", "inline-size"), "100%");
+  assertEquals(
+    declaration(".otk-menu-item-command.is-destructive", "color"),
+    "var(--otk-status-error)",
+  );
+  assertEquals(
+    declaration(".otk-menu-item-command.is-armed", "color"),
+    "var(--otk-attention)",
+  );
+  assertNotMatch(
+    await read("ProjectChip.css"),
+    /otk-project-chip-menu-row|svg/,
+  );
+  assertNotMatch(await read("CommandMenu.css"), /otk-command-menu-button/);
+});
+
+Deno.test("MenuItem action uses the shared artwork and label slots", async () => {
+  const source = new Source(await read("surface/MenuItem.tsx"));
+  const action = source.all.find((node) =>
+    node.type === "IfStatement" &&
+    source.text.slice(node.test.start!, node.test.end!) ===
+      'props.kind === "action"'
+  );
+  assert(action?.type === "IfStatement");
+  const content = source.text.slice(
+    action.consequent.start!,
+    action.consequent.end!,
+  );
+  assertMatch(
+    content,
+    /<ControlIcon[^>]*>\s*\{action\.icon\?\.\(\) \?\? action\.statusIndicator\}\s*<\/ControlIcon>/,
+  );
+  assertStringIncludes(
+    content,
+    '<span class="otk-control-label">{action.label}</span>',
+  );
+  assert(
+    source.all.some((node) =>
+      node.type === "JSXOpeningElement" &&
+      source.name(node.name) === "ActionButton" &&
+      source.string(source.attr(node, "class")) === "otk-menu-item-action"
+    ),
+  );
+});
+
+Deno.test("picker footers share ListPicker placement and MenuItem faces", async () => {
+  const picker = await read("ListPicker.tsx");
+  assertMatch(
+    picker,
+    /<Show when=\{props\.footer\}>\s*<div class="otk-picker-footer">\{props\.footer\}<\/div>\s*<\/Show>/,
+  );
+  const css = rules(await read("ListPicker.css"));
+  assertEquals(
+    css.find((rule) => rule.selector === ".otk-picker-footer")
+      ?.declarations.get("padding"),
+    "var(--space-1) var(--space-2)",
+  );
+  for (const owner of ["ProgramPicker", "TaskPicker"]) {
+    const source = await read(`${owner}.tsx`);
+    assertNotMatch(source, /otk-(?:program-)?picker-footer/);
+  }
+  assertNotMatch(
+    await read("TaskPicker.tsx"),
+    /import "\.\/ProgramPicker\.css"/,
+  );
+  assertNotMatch(await read("ProgramPicker.css"), /\b(?:button|svg)\b|footer/);
+});
