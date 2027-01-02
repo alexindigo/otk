@@ -5,6 +5,8 @@ import {
   OtkDb,
   pluginStorageMigrations,
   PluginStore,
+  sqliteBusyError,
+  sqlitePrimaryCode,
   StorageAvailability,
   StorageFailure,
   storageProblem,
@@ -180,4 +182,76 @@ test("storage classification covers native extended SQLite and filesystem codes,
     storageProblem({ errcode: 5, message: "database is locked" }),
     undefined,
   );
+});
+
+test("SQLite primary codes require a native discriminant before interpreting errno", () => {
+  for (const code of [5, 6, 261, 517, 773, 262]) {
+    assertEquals(sqlitePrimaryCode({ errcode: code }), code & 255);
+    assertEquals(
+      sqlitePrimaryCode({ errno: code, name: "SQLiteError" }),
+      code & 255,
+    );
+    assertEquals(
+      sqlitePrimaryCode({ errno: code, code: "ERR_SQLITE_ERROR" }),
+      code & 255,
+    );
+    assertEquals(
+      sqlitePrimaryCode({ errno: code, code: "SQLITE_BUSY" }),
+      code & 255,
+    );
+  }
+  for (
+    const cause of [
+      null,
+      "5",
+      { errno: 5 },
+      { errno: 5, code: "EIO" },
+      { errno: 6, code: "ENXIO" },
+      { errcode: -1 },
+      { errcode: 1.5 },
+      { errcode: NaN },
+      { errcode: Infinity },
+    ]
+  ) {
+    assertEquals(sqlitePrimaryCode(cause), undefined);
+    assertEquals(sqliteBusyError(cause), false);
+  }
+});
+
+test("SQLite busy classification follows bounded cycle-safe native causes, never prose", () => {
+  for (const errcode of [5, 6, 261, 517, 773, 262]) {
+    assert(sqliteBusyError({ errcode }));
+    assertEquals(storageProblem({ errcode }), undefined);
+    assert(sqliteBusyError(new Error("wrapped", { cause: { errcode } })));
+  }
+  for (
+    const code of [
+      "SQLITE_BUSY",
+      "SQLITE_BUSY_SNAPSHOT",
+      "SQLITE_LOCKED_SHAREDCACHE",
+    ]
+  ) {
+    assert(sqliteBusyError({ code }));
+  }
+  for (
+    const message of [
+      "database is locked",
+      "database table is locked",
+      "database schema is locked",
+    ]
+  ) {
+    assert(sqliteBusyError({ code: "ERR_SQLITE_ERROR", message }));
+    assertEquals(sqliteBusyError(new Error(message)), false);
+  }
+  assertEquals(
+    sqliteBusyError({ code: "ERR_SQLITE_ERROR", message: "syntax error" }),
+    false,
+  );
+  const cycle: { cause?: unknown } = {};
+  cycle.cause = { cause: cycle };
+  assertEquals(sqliteBusyError(cycle), false);
+  let cause: unknown = { errcode: 5 };
+  for (let i = 0; i < 7; i++) cause = { cause };
+  assert(sqliteBusyError(cause));
+  assertEquals(sqliteBusyError({ cause }), false);
 });

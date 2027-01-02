@@ -7,14 +7,17 @@ export {
   type SqliteFileSizes,
   type SqliteStorageStats,
   writeExistingDatabase,
+  WRITER_AUTOCHECKPOINT_BACKSTOP,
 } from "./sqlite.ts";
 export {
   type CheckpointConfig,
   type CheckpointDrainResult,
+  type CheckpointLease,
   type CheckpointReadyInfo,
   type CheckpointResult,
   type CheckpointStats,
   type CheckpointWorkerError,
+  SharedCheckpointRegistry,
   WalCheckpointController,
 } from "./wal-checkpoint.ts";
 export {
@@ -39,6 +42,8 @@ export {
 } from "./features/saved-branches.ts";
 export {
   processStorage,
+  sqliteBusyError,
+  sqlitePrimaryCode,
   StorageAvailability,
   StorageFailure,
   storageProblem,

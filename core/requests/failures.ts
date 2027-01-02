@@ -11,7 +11,7 @@ import {
   REQUEST_WINDOW_EXPIRED_FACTS,
 } from "@otk/protocol";
 import { HarnessError } from "@otk/harness";
-import { storageProblem } from "@otk/store";
+import { sqliteBusyError, storageProblem } from "@otk/store";
 
 export function operationDiagnostic(
   sink: DiagnosticSink,
@@ -58,6 +58,20 @@ export function storageFailure(
     },
   };
 }
+export function storageBusyFailure(
+  diagnosticID: string = crypto.randomUUID(),
+): PublicFailure {
+  return {
+    code: "storage.busy",
+    retry: "same-intent",
+    diagnosticID,
+    facts: {
+      outcome: "unavailable",
+      reason: "Local storage is temporarily busy. Try again shortly.",
+    },
+  };
+}
+
 /** Explicit semantic failures only; arbitrary exceptions remain diagnostic causes. */
 export class ExecutionFailure extends Error {
   constructor(
@@ -102,6 +116,21 @@ export function publicFailure(
         ...context,
         ...failure.facts,
         details: operationFailureDetail(failure),
+      },
+    };
+  }
+  const semantic = cause instanceof ExecutionFailure ||
+    cause instanceof HarnessError || cause instanceof OperationFailure;
+  if (!semantic && sqliteBusyError(cause)) {
+    const busy = storageBusyFailure(diagnosticID);
+    return {
+      ...busy,
+      diagnosticSource: "server",
+      facts: {
+        ...context,
+        ...(cause instanceof FailureCause ? cause.facts : undefined),
+        ...busy.facts,
+        details: operationFailureDetail(busy),
       },
     };
   }

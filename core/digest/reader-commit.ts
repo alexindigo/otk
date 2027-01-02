@@ -114,11 +114,15 @@ export class ReaderCommitCoordinator {
   }
 
   #clearMarkers(token: string): void {
-    this.providerDb.connection.prepare(
-      "DELETE FROM otk_reader_pending_commit WHERE token=?",
-    ).run(token);
-    this.db.connection.prepare(
-      "DELETE FROM otk_reader_committed WHERE reader=? AND token=?",
-    ).run(this.reader, token);
+    this.providerDb.transaction(() => {
+      this.providerDb.connection.prepare(
+        "DELETE FROM otk_reader_pending_commit WHERE token=?",
+      ).run(token);
+    });
+    this.db.transaction(() => {
+      this.db.connection.prepare(
+        "DELETE FROM otk_reader_committed WHERE reader=? AND token=?",
+      ).run(this.reader, token);
+    });
   }
 }
