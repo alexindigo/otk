@@ -13,6 +13,7 @@ import {
   MAX_PREVIEW_TEXT_BYTES,
 } from "@otk/protocol";
 import type { ThemeEngine } from "../theme/engine.ts";
+import { useOperationReporter } from "../keyboard/context.tsx";
 import type { FileTarget } from "../features/file-paths.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
 import { ContentIdentityProvider } from "../features/transcript-context.tsx";
@@ -23,6 +24,7 @@ import { FileDialogActions, FileDialogFacts } from "./FileDialogParts.tsx";
 import { PreferenceSegments } from "./PreferenceControls.tsx";
 import {
   canPreviewFile,
+  filePreviewOrigin,
   initialFilePreviewMode,
   isHtmlPreviewFile,
 } from "./file-preview-mode.ts";
@@ -35,10 +37,12 @@ type Input = {
   url: string;
   renderer?: () => EffectiveFileRenderer | undefined;
   theme?: Pick<ThemeEngine, "snapshot" | "subscribe">;
-  onOpenFile?(path: string, line?: PathMention["line"]): void;
+  onOpenFile?(path: string, line?: PathMention["line"]): void | Promise<void>;
 };
 
 function FilePreviewView(props: { input: Input; close(): void }): Element {
+  const report = useOperationReporter();
+  const frameOrigin = () => filePreviewOrigin(props.input.url, location.href);
   const preview = () => props.input.preview;
   const [mode, setMode] = createSignal(
     initialFilePreviewMode(
@@ -64,22 +68,32 @@ function FilePreviewView(props: { input: Input; close(): void }): Element {
       frame?.contentWindow?.postMessage({
         type: "otk-preview-theme",
         theme: theme.selected,
-      }, location.origin);
+      }, frameOrigin());
     }
   };
   createEffect(canPreview, (available) => {
     setMode(available && !explicitSource() ? "preview" : "source");
   });
+  async function openFile(
+    path: string,
+    line?: PathMention["line"],
+  ): Promise<void> {
+    try {
+      await props.input.onOpenFile?.(path, line);
+    } catch (cause) {
+      report(cause, { actionLabel: "Open preview" });
+    }
+  }
   const message = (event: MessageEvent) => {
     if (
-      event.source !== frame?.contentWindow || event.origin !== location.origin
+      event.source !== frame?.contentWindow || event.origin !== frameOrigin()
     ) return;
     if (event.data?.type === "otk-preview-escape") props.close();
     if (
       event.data?.type === "otk-preview-open-file" &&
       typeof event.data.path === "string"
     ) {
-      props.input.onOpenFile?.(event.data.path, event.data.line);
+      void openFile(event.data.path, event.data.line);
     }
   };
   globalThis.addEventListener("message", message);

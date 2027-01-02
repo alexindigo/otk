@@ -4,6 +4,11 @@ import {
   MAX_LOCAL_FILE_BYTES,
 } from "@otk/protocol";
 
+/** Only the selected preview document's origin can exchange frame messages. */
+export function filePreviewOrigin(url: string, base: string): string {
+  return new URL(url, base).origin;
+}
+
 /** Kept browser-free so file classification and initial mode share unit coverage. */
 export function isHtmlPreviewFile(nameOrPath: string): boolean {
   return /\.(?:html?)$/i.test(nameOrPath);

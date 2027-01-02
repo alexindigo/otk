@@ -206,6 +206,46 @@ test("file renderer abstention falls through in server-owned candidate order", a
     assertEquals(result.renderer.pluginId, "z-fallback");
   }
 });
+test("unchanged renderer survives an unrelated catalog refresh during an in-flight render", async () => {
+  await using f = await fixture(false, false);
+  const path = join(f.feature.catalog.builtinRoot, "example", "manifest.json");
+  const raw = parseJson<Record<string, unknown>>(await Deno.readTextFile(path));
+  await Deno.writeTextFile(
+    path,
+    JSON.stringify({
+      ...raw,
+      fileRenderers: [{
+        id: "markdown",
+        label: "Markdown",
+        extensions: [".md"],
+      }],
+    }),
+  );
+  await writePlugin(f.feature.catalog.builtinRoot, "unrelated");
+  await f.feature.start();
+  const called = Promise.withResolvers<void>(),
+    reply = Promise.withResolvers<unknown>();
+  f.feature.host.request = <T>() => {
+    called.resolve();
+    return reply.promise as Promise<T>;
+  };
+  const result = f.feature.fileRendererPort().render(
+    { name: "test.md", text: "# Test", sha256: "hash" },
+    new AbortController().signal,
+  );
+  await called.promise;
+  await f.rpc.dispatch("plugins.setEnabled", {
+    source: "builtin",
+    pluginId: "unrelated",
+    enabled: false,
+  });
+  reply.resolve({ html: "<h1>Test</h1>" });
+  const rendered = await result;
+  assertEquals(rendered.kind, "rendered");
+  if (rendered.kind === "rendered") {
+    assertEquals(rendered.html, "<h1>Test</h1>");
+  }
+});
 function entity(terminal = 10): EntityState {
   return {
     id: sessionID,

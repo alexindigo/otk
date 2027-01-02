@@ -43,6 +43,7 @@ Deno.test("file renderer declarations normalize extensions without excluding oth
       [{ ...decl, label: "x".repeat(81) }],
       [{ ...decl, extensions: [] }],
       [{ ...decl, extensions: ["md"] }],
+      [{ ...decl, extensions: [".min.js"] }],
       [{ ...decl, extensions: [".md", ".MD"] }],
       [{ ...decl, extensions: Array(17).fill(".md") }],
       [{ ...decl, extensions: [".with/slash"] }],

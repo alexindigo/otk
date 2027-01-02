@@ -196,7 +196,7 @@ export function activate(ctx) {
 
 At most four renderer declarations are accepted. IDs use the plugin ID pattern
 and are unique per plugin. Labels are 1-80 printable ASCII characters.
-Extensions are 1-16 entries matching `/^\.[a-z0-9][a-z0-9.+-]{0,15}$/`
+Extensions are 1-16 entries matching `/^\.[a-z0-9][a-z0-9+-]{0,15}$/`
 (case-insensitive input, normalized lowercase), unique across the plugin.
 `supportsLineHighlight` is boolean and defaults to `false`; `runtime.server` is
 required for nonempty declarations.

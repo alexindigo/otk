@@ -118,7 +118,23 @@ export function registerFileCommands(
             theme: previewPorts?.theme,
             async onOpenFile(path: string, line?: PathMention["line"]) {
               const fact = await facts(sidecarId).resolve(sessionID, path);
-              if (fact?.status !== "file" || fact.outside) return;
+              if (fact?.status !== "file" || fact.outside) {
+                throw new OperationFailure(
+                  "rejected",
+                  "file-unavailable",
+                  undefined,
+                  {
+                    actionLabel: "Open preview",
+                    reason: fact?.status === "file" && fact.outside
+                      ? "Outside allowed folders"
+                      : fact?.status === "directory"
+                      ? "This path is a directory"
+                      : fact?.status === "absent"
+                      ? "File not found"
+                      : "File is unavailable",
+                  },
+                );
+              }
               await commands.run("file.open", {
                 ...target,
                 fact,

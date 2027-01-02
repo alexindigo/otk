@@ -412,8 +412,10 @@ export class PluginFeature implements FrameSource {
         for (const candidate of candidates(input.name)) {
           const current = () =>
             candidates(input.name).some((item) =>
-              item.entry === candidate.entry &&
-              item.declaration === candidate.declaration
+              item.entry.source === candidate.entry.source &&
+              item.entry.id === candidate.entry.id &&
+              item.entry.digest === candidate.entry.digest &&
+              item.declaration.id === candidate.declaration.id
             );
           if (!current()) continue;
           try {

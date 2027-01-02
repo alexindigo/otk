@@ -212,7 +212,7 @@ export function validateFileRenderers(
     const normalized = item.extensions.map((extension: unknown) => {
       if (
         typeof extension !== "string" ||
-        !/^\.[a-z0-9][a-z0-9.+-]{0,15}$/i.test(extension)
+        !/^\.[a-z0-9][a-z0-9+-]{0,15}$/i.test(extension)
       ) {
         throw new TypeError("Invalid renderer extension");
       }

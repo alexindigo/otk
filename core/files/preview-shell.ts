@@ -25,9 +25,10 @@ export function stampPreviewShell(
   return template.replaceAll(/(["'])\.\/assets\//g, `$1${assets}`)
     .replace(
       "<head>",
-      `<head><script id="otk-preview-data" type="application/json">${
-        JSON.stringify(payload).replaceAll("<", "\\u003c")
-      }</script>`,
+      () =>
+        `<head><script id="otk-preview-data" type="application/json">${
+          JSON.stringify(payload).replaceAll("<", "\\u003c")
+        }</script>`,
     );
 }
 

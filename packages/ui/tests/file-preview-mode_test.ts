@@ -4,9 +4,27 @@ import { MAX_LOCAL_FILE_BYTES, MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
 import {
   canPreviewFile,
   canPreviewHtml,
+  filePreviewOrigin,
   initialFilePreviewMode,
   isHtmlPreviewFile,
 } from "../components/file-preview-mode.ts";
+
+Deno.test("preview frame messages use the selected sidecar origin rather than the shell origin", () => {
+  assertEquals(
+    filePreviewOrigin(
+      "https://sidecar.example/api/local-file?session=test",
+      "https://shell.example/app/",
+    ),
+    "https://sidecar.example",
+  );
+  assertEquals(
+    filePreviewOrigin(
+      "/api/local-file?session=test",
+      "https://shell.example/app/",
+    ),
+    "https://shell.example",
+  );
+});
 
 Deno.test("HTML preview classification accepts only complete HTML and HTM extensions", () => {
   for (const path of ["index.html", "/notes/mock.HTM", "test.HTML"]) {

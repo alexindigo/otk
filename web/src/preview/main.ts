@@ -10,6 +10,7 @@ import {
 } from "@otk/ui";
 import { enhanceCodeBlocks } from "./code-blocks.ts";
 import { highlightLines, parseLineHash } from "./line-highlight.ts";
+import { previewThemeOrigin } from "./channel.ts";
 import "./preview.css";
 
 interface Payload {
@@ -122,20 +123,28 @@ export function applyHash(): void {
 themes.subscribe(() => {
   void renderDiagrams().then(applyHash);
 });
+let shellOrigin = location.origin;
+let shellOriginPinned = false;
 globalThis.addEventListener("message", (event) => {
   if (
-    event.source !== globalThis.parent || event.origin !== location.origin ||
-    event.data?.type !== "otk-preview-theme"
+    event.data?.type !== "otk-preview-theme" ||
+    typeof event.data.theme !== "string"
   ) return;
-  if (typeof event.data.theme === "string") {
-    themes.commit(event.data.theme, event.data.systemLight);
-  }
+  const origin = previewThemeOrigin(
+    shellOriginPinned ? shellOrigin : undefined,
+    event.origin,
+    event.source === globalThis.parent,
+  );
+  if (origin === undefined) return;
+  shellOrigin = origin;
+  shellOriginPinned = true;
+  themes.commit(event.data.theme, event.data.systemLight);
 });
 globalThis.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && globalThis.parent !== document.defaultView) {
     globalThis.parent.postMessage(
       { type: "otk-preview-escape" },
-      location.origin,
+      shellOrigin,
     );
   }
 });
@@ -165,7 +174,7 @@ root.addEventListener("click", (event) => {
     type: "otk-preview-open-file",
     path,
     line: parseLineHash(url.hash),
-  }, location.origin);
+  }, shellOrigin);
 });
 globalThis.addEventListener("hashchange", applyHash);
 root.addEventListener("load", applyHash, true);

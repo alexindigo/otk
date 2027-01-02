@@ -308,7 +308,10 @@ function batchCache<
           ready(): Promise<Fact | Failure | undefined> {
             return new Promise((resolve) => {
               const finish = () => {
-                if (supported() && owned.value.state.status === "pending") {
+                if (
+                  supported() && (owned.value.state.status === "pending" ||
+                    pending.has(key) || inFlight.has(key))
+                ) {
                   return;
                 }
                 unwatchCell();
