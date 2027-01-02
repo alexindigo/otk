@@ -4,6 +4,8 @@ import type { ProgressFacts, ServerFrame, ViewLease } from "@otk/protocol";
 import {
   digestProgressSource,
   progressFrameSignature,
+  sameBridgeScope,
+  selectedSessionForBridge,
 } from "../../../core/features/digest-progress.ts";
 
 function facts(generation: string, directory?: string): ProgressFacts {
@@ -25,8 +27,17 @@ function facts(generation: string, directory?: string): ProgressFacts {
 function worker(values: ProgressFacts[]) {
   const observers = new Set<(values: ProgressFacts[]) => void>();
   const scopes = new Map<string, boolean | undefined>();
+  const scopePayloads = new Map<
+    string,
+    { sessions: readonly string[]; pendingPage?: boolean }
+  >();
+  let scopeCalls = 0;
   return {
     scopes,
+    scopePayloads,
+    get scopeCalls() {
+      return scopeCalls;
+    },
     observers,
     progress: () => values,
     observeProgress(listener: (values: ProgressFacts[]) => void) {
@@ -37,10 +48,21 @@ function worker(values: ProgressFacts[]) {
       values = next;
       for (const observer of observers) observer(values);
     },
-    scope(owner: string, value: { pendingPage?: boolean }) {
+    scope(
+      owner: string,
+      value: { sessions: readonly string[]; pendingPage?: boolean },
+    ) {
+      scopeCalls++;
       scopes.set(owner, value.pendingPage);
+      scopePayloads.set(owner, {
+        sessions: [...value.sessions],
+        pendingPage: value.pendingPage,
+      });
     },
-    release: (owner: string) => scopes.delete(owner),
+    release(owner: string) {
+      scopes.delete(owner);
+      scopePayloads.delete(owner);
+    },
   };
 }
 
@@ -165,6 +187,119 @@ Deno.test("2.374: digestProgressSource suppresses identical periodic heartbeats 
     facts("other", "/shared"),
   ]);
   assertEquals(frames.length, 1);
+
+  unlisten();
+  socket.close!();
+});
+
+Deno.test("selectedSessionForBridge and sameBridgeScope isolate owning-bridge selection and detect scope changes", () => {
+  const owner = (id: string) => id === "child" ? "other" : "host";
+  assertEquals(selectedSessionForBridge("child", owner, "other"), ["child"]);
+  assertEquals(selectedSessionForBridge("child", owner, "host"), []);
+  assertEquals(selectedSessionForBridge(undefined, owner, "other"), []);
+
+  assertEquals(
+    sameBridgeScope(undefined, { sessions: [], pendingPage: false }),
+    false,
+  );
+  assertEquals(
+    sameBridgeScope(
+      { sessions: ["child"], pendingPage: false },
+      { sessions: ["child"], pendingPage: false },
+    ),
+    true,
+  );
+  assertEquals(
+    sameBridgeScope(
+      { sessions: ["child"], pendingPage: false },
+      { sessions: ["child"], pendingPage: true },
+    ),
+    false,
+  );
+  assertEquals(
+    sameBridgeScope(
+      { sessions: ["child"], pendingPage: false },
+      { sessions: ["other-child"], pendingPage: false },
+    ),
+    false,
+  );
+  assertEquals(
+    sameBridgeScope(
+      { sessions: ["child"], pendingPage: false },
+      { sessions: [], pendingPage: false },
+    ),
+    false,
+  );
+});
+
+Deno.test("2.479: digestProgressSource propagates selected session to owning bridge, delivers to replacement bridges, and deduplicates unchanged viewChanged frames", () => {
+  const host = worker([facts("host")]);
+  const other = worker([facts("other")]);
+  const bridges = new Map([["host", host], ["other", other]]);
+  let bridgeChanged: (() => void) | undefined;
+  let childOwner: string | undefined = "other";
+  const source = digestProgressSource({
+    bridges,
+    owner: (id) => id === "child" ? childOwner : "host",
+    observeBridges(listener) {
+      bridgeChanged = listener;
+      return () => bridgeChanged = undefined;
+    },
+  });
+  const view = {
+    directory: "/shared",
+    selected: "child",
+    pageSettled: true,
+  } as ViewLease;
+  const socket = source.open!(() => view, "socket", () => new Set());
+  const unlisten = socket.listen(() => {});
+
+  // Initial viewChanged sends selected session only to owning bridge.
+  socket.viewChanged!();
+  assertEquals(host.scopePayloads.get("view:socket"), {
+    sessions: [],
+    pendingPage: false,
+  });
+  assertEquals(other.scopePayloads.get("view:socket"), {
+    sessions: ["child"],
+    pendingPage: false,
+  });
+  assertEquals([host.scopeCalls, other.scopeCalls], [1, 1]);
+
+  // Repeated scroll/crumb viewChanged frames with unchanged scope emit zero redundant calls.
+  socket.viewChanged!();
+  socket.viewChanged!();
+  socket.viewChanged!();
+  assertEquals([host.scopeCalls, other.scopeCalls], [1, 1]);
+
+  // Replacement bridge instance always receives its initial scope; unchanged host bridge is not re-called.
+  const replacement = worker([facts("replacement")]);
+  bridges.set("other", replacement);
+  bridgeChanged!();
+  assertEquals(other.scopePayloads.size, 0);
+  assertEquals(replacement.scopePayloads.get("view:socket"), {
+    sessions: ["child"],
+    pendingPage: false,
+  });
+  assertEquals([host.scopeCalls, replacement.scopeCalls], [1, 1]);
+
+  // Ownership change via entriesChanged moves selected session to new owner.
+  childOwner = "host";
+  socket.entriesChanged!(["child"]);
+  assertEquals(host.scopePayloads.get("view:socket"), {
+    sessions: ["child"],
+    pendingPage: false,
+  });
+  assertEquals(replacement.scopePayloads.get("view:socket"), {
+    sessions: [],
+    pendingPage: false,
+  });
+  assertEquals([host.scopeCalls, replacement.scopeCalls], [2, 2]);
+
+  // Duplicate entriesChanged / viewChanged after ownership change stays silent.
+  socket.entriesChanged!(["child"]);
+  socket.viewChanged!();
+  assertEquals([host.scopeCalls, replacement.scopeCalls], [2, 2]);
 
   unlisten();
   socket.close!();

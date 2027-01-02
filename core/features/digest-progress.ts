@@ -50,6 +50,31 @@ export function progressFrameSignature(
   return JSON.stringify(values);
 }
 
+export interface BridgeScopeState {
+  sessions: readonly string[];
+  pendingPage: boolean;
+}
+
+/** Return the actively selected session only for the bridge that owns it. */
+export function selectedSessionForBridge(
+  selected: string | undefined,
+  owner: (id: string) => string | undefined,
+  bridgeID: string,
+): string[] {
+  return selected && owner(selected) === bridgeID ? [selected] : [];
+}
+
+/** Whether two per-bridge digest scope payloads are identical. */
+export function sameBridgeScope(
+  previous: BridgeScopeState | undefined,
+  next: BridgeScopeState,
+): boolean {
+  return previous !== undefined &&
+    previous.pendingPage === next.pendingPage &&
+    previous.sessions.length === next.sessions.length &&
+    previous.sessions.every((id, index) => id === next.sessions[index]);
+}
+
 /** One frame, one record per visible scope; a page parks only its own worker. */
 export function digestProgressSource(
   source: ProgressPort | {
@@ -86,15 +111,35 @@ export function digestProgressSource(
         };
       };
       let pending: string | undefined;
+      let selectedID: string | undefined;
+      let selectedOwner: string | undefined;
       let lastEmitted: string | undefined;
+      const sentScopes = new Map<ProgressPort, BridgeScopeState>();
       const scope = () => {
         const { selected, pageSettled } = view();
-        return selected && !pageSettled ? owner(selected) : undefined;
+        const currentOwner = selected ? owner(selected) : undefined;
+        return {
+          pending: selected && !pageSettled ? currentOwner : undefined,
+          selected,
+          selectedOwner: currentOwner,
+        };
       };
       const update = () => {
-        pending = scope();
+        const next = scope();
+        pending = next.pending;
+        selectedID = next.selected;
+        selectedOwner = next.selectedOwner;
         for (const [id, bridge] of bridges) {
-          bridge.scope(lease, { sessions: [], pendingPage: id === pending });
+          const payload: BridgeScopeState = {
+            sessions: selectedSessionForBridge(selectedID, owner, id),
+            pendingPage: id === pending,
+          };
+          if (sameBridgeScope(sentScopes.get(bridge), payload)) continue;
+          sentScopes.set(bridge, payload);
+          bridge.scope(lease, {
+            sessions: [...payload.sessions],
+            pendingPage: payload.pendingPage,
+          });
         }
       };
       return {
@@ -104,13 +149,17 @@ export function digestProgressSource(
         },
         entriesChanged: (rows) => {
           const selected = view().selected;
+          if (!selected || (rows && !rows.includes(selected))) return;
+          const next = scope();
           if (
-            selected && (!rows || rows.includes(selected)) &&
-            scope() !== pending
+            next.pending !== pending ||
+            next.selected !== selectedID ||
+            next.selectedOwner !== selectedOwner
           ) update();
         },
         close: () => {
           for (const bridge of bridges.values()) bridge.release(lease);
+          sentScopes.clear();
         },
         snapshot: () => {
           const next = frame();
@@ -132,6 +181,7 @@ export function digestProgressSource(
               if (current.has(bridge)) continue;
               stop();
               bridge.release(lease);
+              sentScopes.delete(bridge);
               subscriptions.delete(bridge);
             }
             for (const bridge of current) {
