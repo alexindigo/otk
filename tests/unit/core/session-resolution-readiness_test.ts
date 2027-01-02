@@ -215,6 +215,7 @@ test("read admission parks attaching owners and preserves terminal failure ident
       NativeReadinessPending,
     );
     assertEquals(pending.harnessID, owner.descriptor.id);
+    assertEquals(pending.harnessIDs, [owner.descriptor.id]);
     assertEquals(pending.outcome, "unavailable");
     assertEquals(pending.code, "instance.unavailable");
     await owner.start({} as HarnessSink);
@@ -581,6 +582,240 @@ for (const kind of ["read", "prepared-local"] as const) {
       }
     });
   }
+}
+
+test("settling an ordered prepared-local request releases its target for the next intent", async function parkedTargetRelease() {
+  const f = await setup();
+  const owner = f.instances.default;
+  const events: RequestEvent[] = [];
+  const registry: RpcRegistry = f.registry;
+  let calls = 0;
+  registry.register("test.ownerReadiness", {
+    params: () => ({}),
+    execution: {
+      ...preparedLocalExecution(() => ({ sessionID }), readyReceipt),
+      ordering: "target",
+    },
+    handler: async (ctx) => {
+      const directory = await ctx.sessionDirectory(sessionID);
+      calls++;
+      return localWrite(ctx, () => directory, readyReceipt);
+    },
+  });
+  const coordinator = new RequestCoordinator({
+    registry,
+    receipts: new Requests(f.db),
+    policy: cfg().requests,
+  });
+  const recipient = {
+    send(event: RequestEvent) {
+      events.push(event);
+    },
+    lease: {
+      id: "ordered",
+      signal: new AbortController().signal,
+      defer() {},
+    },
+  };
+  const clientID = crypto.randomUUID();
+  const parkedKey = crypto.randomUUID();
+  const followUpKey = crypto.randomUUID();
+  const request = (key: string) =>
+    coordinator.accept("local", {
+      t: "request",
+      ref: {
+        id: crypto.randomUUID(),
+        clientID,
+        key,
+        window: coordinator.window().id,
+      },
+      method: "test.ownerReadiness",
+      params: {},
+    }, recipient);
+  try {
+    await coordinator.start();
+    await request(parkedKey);
+    await coordinator.idle();
+    assertEquals(calls, 0);
+    assert(events.some((event) =>
+      event.t === "request.progress" &&
+      event.progress.code === "backend-unavailable"
+    ));
+    await request(followUpKey);
+    await coordinator.idle();
+    owner.connectionState = "unavailable";
+    coordinator.settleNativeUnavailable(owner.descriptor.id);
+    const failed = events.find((event) =>
+      event.t === "request.result" && event.ref.key === parkedKey
+    );
+    assert(failed?.t === "request.result" && !failed.outcome.ok);
+    assertEquals(failed.outcome.error.code, "instance.unavailable");
+    // The queued successor reacquires the same target after its owner recovers.
+    await owner.start({} as HarnessSink);
+    owner.connectionState = "connected";
+    coordinator.wakeReadable(owner.descriptor.id, "recovered");
+    await coordinator.idle();
+    const result = events.find((event) =>
+      event.t === "request.result" && event.ref.key === followUpKey
+    );
+    assert(result?.t === "request.result");
+    assertEquals(result.outcome, { ok: true, result: "/project" });
+    assertEquals(calls, 1);
+  } finally {
+    await coordinator.stop();
+    await f.close();
+  }
+});
+
+for (
+  const outcome of [
+    "second-readable",
+    "first-terminal-second-readable",
+    "first-terminal-second-attaching",
+    "both-terminal",
+    "both-terminal-together",
+  ] as const
+) {
+  test(`unscoped sessions.list waits on all attaching owners: ${outcome}`, async function parkedListOwners() {
+    const f = await setup();
+    const first = f.instances.default;
+    const second = f.instances.add(
+      { id: "second", kind: "fixture" },
+      harness(),
+    );
+    const events: RequestEvent[] = [];
+    const calls: string[] = [];
+    second.harness.core.listSessions = () => {
+      calls.push("second");
+      return Promise.resolve({
+        items: [{
+          ...fixturePage("tstv1-second").session,
+          directory: "/project",
+          timeCreated: 1,
+          timeUpdated: 2,
+          status: "idle",
+          attention: {
+            permissions: 0,
+            questions: 0,
+            childPermissions: 0,
+            childQuestions: 0,
+          },
+        }],
+        older: null,
+        generation: "second",
+      });
+    };
+    registerSessions(f.registry, first.harness);
+    const coordinator = new RequestCoordinator({
+      registry: f.registry,
+      receipts: new Requests(f.db),
+      policy: cfg().requests,
+    });
+    try {
+      const pending = await assertRejects(
+        () => f.reads.listSessions({ directory: "/project" }),
+        NativeReadinessPending,
+      );
+      assertEquals(pending.harnessIDs, [first.descriptor.id, "second"]);
+      assertEquals(pending.harnessID, first.descriptor.id);
+      await coordinator.start();
+      await coordinator.accept("local", {
+        t: "request",
+        ref: {
+          id: crypto.randomUUID(),
+          clientID: crypto.randomUUID(),
+          key: crypto.randomUUID(),
+          window: coordinator.window().id,
+        },
+        method: "sessions.list",
+        params: { directory: "/project" },
+      }, {
+        send(event) {
+          events.push(event);
+        },
+        lease: {
+          id: "list",
+          signal: new AbortController().signal,
+          defer() {},
+        },
+      });
+      await coordinator.idle();
+      assert(events.some((event) =>
+        event.t === "request.progress" &&
+        event.progress.code === "backend-unavailable"
+      ));
+      assertEquals(events.filter((event) => event.t === "request.result"), []);
+      if (outcome === "first-terminal-second-readable") {
+        await second.start({} as HarnessSink);
+        second.connectionState = "connected";
+        // Terminal notification alone must notice another now-readable owner.
+      }
+      if (outcome !== "second-readable") {
+        first.connectionState = "unavailable";
+        if (outcome === "both-terminal-together") {
+          second.connectionState = "unavailable";
+        }
+        coordinator.settleNativeUnavailable(first.descriptor.id);
+        await coordinator.idle();
+        if (
+          outcome !== "first-terminal-second-readable" &&
+          outcome !== "both-terminal-together"
+        ) {
+          assertEquals(
+            events.filter((event) => event.t === "request.result"),
+            [],
+          );
+        }
+      }
+      if (outcome === "both-terminal") {
+        second.connectionState = "unavailable";
+        coordinator.settleNativeUnavailable("second");
+      } else if (
+        outcome !== "first-terminal-second-readable" &&
+        outcome !== "both-terminal-together"
+      ) {
+        await second.start({} as HarnessSink);
+        second.connectionState = "connected";
+        coordinator.wakeReadable("second", "connected");
+      }
+      await coordinator.idle();
+      const results = events.filter((event) => event.t === "request.result");
+      assertEquals(results.length, 1);
+      const result = results[0];
+      if (
+        outcome === "both-terminal" || outcome === "both-terminal-together"
+      ) {
+        assert(!result.outcome.ok);
+        assertEquals(result.outcome.error.code, "instance.unavailable");
+        assertEquals(result.outcome.error.retry, "new-intent");
+        assertEquals(calls, []);
+      } else {
+        assert(result.outcome.ok);
+        const page = result.outcome.result as SessionListPage;
+        assertEquals(page.items.map((item) => item.id), ["tstv1-second"]);
+        assertEquals(calls, ["second"]);
+      }
+      // A resumed/settled list must no longer be registered under either owner.
+      coordinator.wake(first.descriptor.id, "later-first");
+      coordinator.wake("second", "later-second");
+      coordinator.settleNativeUnavailable(first.descriptor.id);
+      coordinator.settleNativeUnavailable("second");
+      await coordinator.idle();
+      assertEquals(
+        events.filter((event) => event.t === "request.result").length,
+        1,
+      );
+      assertEquals(
+        calls.length,
+        outcome === "both-terminal" || outcome === "both-terminal-together"
+          ? 0
+          : 1,
+      );
+    } finally {
+      await coordinator.stop();
+      await f.close();
+    }
+  });
 }
 
 test("sessions.seen never acknowledges an absent or retired durable owner as missing", async function seenUnavailable() {

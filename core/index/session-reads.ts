@@ -33,6 +33,7 @@ import {
   type SessionAdmission,
 } from "./ownership.ts";
 import {
+  NativeReadinessPending,
   requireInstanceReadable,
   unavailableSessionOwner,
   withHarnessFailure,
@@ -815,10 +816,15 @@ export class SessionReads {
           : readableSources();
         if (!sources.length) {
           const instances = [...(this.instances?.values() ?? [])];
-          const attaching = instances.find((instance) =>
+          const attaching = instances.filter((instance) =>
             !instance.nativeUnavailable()
           );
-          if (attaching) requireInstanceReadable(attaching);
+          if (attaching.length === 1) requireInstanceReadable(attaching[0]);
+          if (attaching.length > 1) {
+            throw new NativeReadinessPending(
+              attaching.map((instance) => instance.descriptor.id),
+            );
+          }
           const terminal = instances.map((instance) =>
             instance.nativeUnavailable()
           )

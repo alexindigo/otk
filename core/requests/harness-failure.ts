@@ -11,11 +11,14 @@ export class RoutedHarnessFailure extends OperationFailure {
 
 /** The core gate declined dispatch. No adapter effect was attempted. */
 export class NativeReadinessPending extends RoutedHarnessFailure {
-  constructor(harnessID: string) {
+  readonly harnessIDs: readonly string[];
+  constructor(harnessID: string | readonly string[]) {
+    const harnessIDs = typeof harnessID === "string" ? [harnessID] : harnessID;
     super(
-      harnessID,
+      harnessIDs[0],
       new OperationFailure("unavailable", "instance.unavailable", undefined),
     );
+    this.harnessIDs = harnessIDs;
   }
 }
 

@@ -115,7 +115,7 @@ interface Entry {
   lastConnection?: string;
   ownerAbort?: AbortController;
   readAdmitted?: boolean;
-  parked?: { harnessID: string; after: number; native: boolean };
+  parked?: { harnessIDs: readonly string[]; after: number; native: boolean };
   queue?: string;
   restarted?: true;
 }
@@ -361,14 +361,17 @@ export class RequestCoordinator {
   }
   #park(
     entry: Entry,
-    harnessID: string,
+    harnessID: string | readonly string[],
     after: number,
     native = false,
   ): void | Promise<void> {
-    const entries = this.#parked.get(harnessID) ?? new Set<Entry>();
-    this.#parked.set(harnessID, entries);
-    entries.add(entry);
-    entry.parked = { harnessID, after, native };
+    const harnessIDs = typeof harnessID === "string" ? [harnessID] : harnessID;
+    for (const id of harnessIDs) {
+      const entries = this.#parked.get(id) ?? new Set<Entry>();
+      this.#parked.set(id, entries);
+      entries.add(entry);
+    }
+    entry.parked = { harnessIDs, after, native };
     return this.#progress(entry, {
       phase: "waiting",
       code: "backend-unavailable",
@@ -380,7 +383,13 @@ export class RequestCoordinator {
     started: number,
   ): void | Promise<void> {
     if (cause instanceof RoutedHarnessFailure) {
-      return this.#park(entry, cause.harnessID, started);
+      return this.#park(
+        entry,
+        cause instanceof NativeReadinessPending
+          ? cause.harnessIDs
+          : cause.harnessID,
+        started,
+      );
     } else {
       // Without a harness readiness edge to wait for, leave the read resumable.
       return this.#progress(entry, { phase: "waiting", code: "working" });
@@ -388,34 +397,52 @@ export class RequestCoordinator {
   }
   #unpark(entry: Entry): void {
     if (!entry.parked) return;
-    const { harnessID } = entry.parked;
-    const entries = this.#parked.get(harnessID)!;
-    entries.delete(entry);
-    if (!entries.size) this.#parked.delete(harnessID);
+    for (const id of entry.parked.harnessIDs) {
+      const entries = this.#parked.get(id)!;
+      entries.delete(entry);
+      if (!entries.size) this.#parked.delete(id);
+    }
     entry.parked = undefined;
+  }
+  #parkedEdge(entry: Entry, harnessIDs: readonly string[]): number {
+    return Math.max(...harnessIDs.map((id) =>
+      parkedResumeEdge(
+        entry.policy.kind,
+        this.#readable.get(id)?.edge ?? 0,
+        this.#ready.get(id)?.edge ?? 0,
+      )
+    ));
   }
   #resumeParked(entry: Entry): void {
     if (terminal(entry.record)) return;
     const parked = entry.parked;
     if (!parked) return;
     if (parked.native || entry.record.dispatched_at === null) {
-      const failure = this.options.registry.nativeUnavailable(parked.harnessID);
-      if (failure) {
-        this.#settleParked(entry, failure);
+      const failures = parked.harnessIDs.map((id) =>
+        this.options.registry.nativeUnavailable(id)
+      );
+      if (failures.every((failure) => failure !== undefined)) {
+        this.#settleParked(entry, failures[0]);
+        return;
+      }
+      if (
+        parked.harnessIDs.length > 1 &&
+        failures.some((failure) => failure !== undefined)
+      ) {
+        // One owner failing cannot decide a list that another owner can serve.
+        // Rerun to use readable sources or wait on the remaining attaching set.
+        this.#resume(entry, true);
         return;
       }
     }
-    const edge = parkedResumeEdge(
-      entry.policy.kind,
-      this.#readable.get(parked.harnessID)?.edge ?? 0,
-      this.#ready.get(parked.harnessID)?.edge ?? 0,
-    );
+    const edge = this.#parkedEdge(entry, parked.harnessIDs);
     if (edge > parked.after) this.#resume(entry, true);
   }
   #settleParked(entry: Entry, failure: unknown): void {
     if (this.#storagePending.has(entry)) return;
     try {
       this.#fail(entry, failure);
+      this.#releaseTarget(entry);
       entry.prepared = undefined;
       this.#retire(entry);
     } catch (error) {
@@ -1848,11 +1875,11 @@ export class RequestCoordinator {
               recover && entry.policy.custody &&
                 entry.policy.recoverOnStart?.(entry.record))
           ) {
-            const unavailable = this.options.registry.nativeUnavailable(
-              cause.harnessID,
-            );
+            const unavailable = cause.harnessIDs.length === 1
+              ? this.options.registry.nativeUnavailable(cause.harnessID)
+              : undefined;
             if (unavailable) await this.#fail(entry, unavailable);
-            else await this.#park(entry, cause.harnessID, started, true);
+            else await this.#park(entry, cause.harnessIDs, started, true);
           } else if (
             cause instanceof OperationFailure &&
             cause.outcome === "unavailable" &&
