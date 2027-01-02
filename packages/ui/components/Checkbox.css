@@ -21,12 +21,6 @@
 .otk-checkbox.is-checked .otk-checkbox-mark-slot {
   color: var(--otk-accent);
 }
-.otk-checkbox.is-checked .otk-checkbox-mark > rect {
-  fill: currentColor;
-}
-.otk-checkbox-mark .otk-checkbox-dot {
-  fill: var(--otk-cta-label);
-}
 .otk-checkbox-input {
   appearance: none;
   inline-size: 100%;

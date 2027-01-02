@@ -1,41 +1,39 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { tooltip } from "./tooltip.ts";
 import { Show } from "solid-js";
+import ButtonFace from "./ButtonFace.tsx";
+import Icon from "./Icon.tsx";
 import "./EdgeTriangle.css" with { type: "text" };
 
-/** A stable, control-height slot; unavailable navigation has no control. */
+/** Unavailable navigation has no control; the caller owns reserved space. */
 export default function EdgeTriangle(props: {
   direction: "previous" | "next";
   visible: boolean;
   onClick(): void;
 }) {
   return (
-    <span class="otk-edge-slot">
-      <Show when={props.visible}>
-        <button
-          type="button"
-          class="otk-icon-button otk-edge-triangle"
-          data-direction={props.direction}
-          aria-label={props.direction === "next"
-            ? "Next tasks"
-            : "Previous tasks"}
-          {...tooltip(
-            props.direction === "next"
-              ? "Later tasks - scroll the task strip right."
-              : "Earlier tasks - scroll the task strip left.",
-          )}
-          onClick={() => props.onClick()}
-        >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <path
-              d={props.direction === "next"
-                ? "M5 3L11 8L5 13Z"
-                : "M11 3L5 8L11 13Z"}
-              fill="currentColor"
-            />
-          </svg>
-        </button>
-      </Show>
-    </span>
+    <Show when={props.visible}>
+      <ButtonFace
+        type="button"
+        class="otk-icon-button otk-edge-triangle"
+        data-direction={props.direction}
+        aria-label={props.direction === "next"
+          ? "Next tasks"
+          : "Previous tasks"}
+        help={props.direction === "next"
+          ? "Later tasks - scroll the task strip right."
+          : "Earlier tasks - scroll the task strip left."}
+        onClick={() => props.onClick()}
+      >
+        <Icon>
+          <path
+            d={props.direction === "next"
+              ? "M7.5 4.5L16.5 12L7.5 19.5Z"
+              : "M16.5 4.5L7.5 12L16.5 19.5Z"}
+            fill="currentColor"
+            stroke="none"
+          />
+        </Icon>
+      </ButtonFace>
+    </Show>
   );
 }

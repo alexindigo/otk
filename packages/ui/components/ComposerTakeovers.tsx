@@ -36,10 +36,13 @@ export function InlineTakeovers(
   const { keyboard } = useCommandPorts();
   return (
     <For each={props.items} keyed={(item) => item.id}>
-      {(item) =>
-        item().component({
-          opened: (home) => keyboard?.focusOwner.takeoverOpened(home),
-        })}
+      {(item) => (
+        <div class="otk-inline-takeover-slot">
+          {item().component({
+            opened: (home) => keyboard?.focusOwner.takeoverOpened(home),
+          })}
+        </div>
+      )}
     </For>
   );
 }

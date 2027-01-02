@@ -627,7 +627,7 @@ function SessionBox(
     <>
       <div
         id={terminalDockID(target.sessionID)}
-        class="otk-composer-surface"
+        class="otk-terminal-dock-host"
         hidden={target.box.mode !== "docked"}
         ref={(element) => {
           dock = element;

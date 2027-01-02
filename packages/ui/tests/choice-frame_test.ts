@@ -30,8 +30,7 @@ Deno.test("choice paint follows shared selection classes, not ARIA selectors", a
   );
   assert(css.includes(".otk-choice-frame.is-selected"));
   assert(css.includes("--choice-row-block"));
-  assert(css.includes(".otk-checkbox-dot"));
-  assert(css.includes("var(--otk-cta-label)"));
+  assert(!css.includes(".otk-checkbox-dot"));
   assert(!css.includes("--otk-accent-on"));
   const frame = await Deno.readTextFile(
     new URL("../components/ChoiceFrame.tsx", import.meta.url),
@@ -43,6 +42,15 @@ Deno.test("choice paint follows shared selection classes, not ARIA selectors", a
   );
   assert(icons.includes("export const CheckboxMarkIcon"));
   assert(icons.includes('class="otk-checkbox-dot"'));
+  const mark = icons.slice(
+    icons.indexOf("export const CheckboxMarkIcon"),
+    icons.indexOf("export const TaskStatusIcon"),
+  );
+  assert(mark.includes('fill={props.checked ? "currentColor" : "none"}'));
+  assert(
+    /<circle[\s\S]*?class="otk-checkbox-dot"[\s\S]*?fill="var\(--otk-cta-label\)"/
+      .test(mark),
+  );
   assert(icons.includes("export const TaskStatusIcon"));
   assert(!/\[aria-/.test(css));
   for (const selected of [false, true]) {

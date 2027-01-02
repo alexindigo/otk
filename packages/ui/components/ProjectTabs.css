@@ -28,6 +28,13 @@
   height: 100%;
   gap: var(--chrome-gap);
 }
+.otk-edge-slot {
+  flex: none;
+  display: grid;
+  place-items: center;
+  inline-size: var(--control-size);
+  block-size: var(--control-size);
+}
 .otk-tab {
   flex: 1 1 0;
   min-inline-size: min(var(--row-title-min), 100%);

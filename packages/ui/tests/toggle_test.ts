@@ -34,8 +34,17 @@ Deno.test("toggle consumers cannot acquire selection marks; shared checkboxes an
   assert(!/selection\(|data-otk-selection/.test(checkbox));
   const checkboxCss = await read("components/Checkbox.css");
   assert(checkboxCss.includes("var(--otk-accent)"));
-  assert(checkboxCss.includes(".otk-checkbox-dot"));
-  assert(checkboxCss.includes("var(--otk-cta-label)"));
+  assert(!checkboxCss.includes(".otk-checkbox-dot"));
+  const icons = await read("components/ChromeIcons.tsx");
+  const mark = icons.slice(
+    icons.indexOf("export const CheckboxMarkIcon"),
+    icons.indexOf("export const TaskStatusIcon"),
+  );
+  assert(mark.includes('fill={props.checked ? "currentColor" : "none"}'));
+  assert(
+    /<circle[\s\S]*?class="otk-checkbox-dot"[\s\S]*?fill="var\(--otk-cta-label\)"/
+      .test(mark),
+  );
   assert(!/selection\(|data-otk-selection/.test(binary));
   assert(controls.includes('control().kind === "segmented"'));
   assert(controls.includes("<ExclusiveSegment"));

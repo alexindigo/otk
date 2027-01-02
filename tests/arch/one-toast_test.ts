@@ -79,12 +79,19 @@ function transcriptOverlayOwned(text: string): boolean {
   );
   return uses.length === 1 && uses.every((use) => {
     const expression = source.parent.get(use);
-    const stage = expression && source.parent.get(expression);
-    const classes = stage?.type === "JSXElement"
+    const notifications = expression && source.parent.get(expression);
+    const stage = notifications && source.parent.get(notifications);
+    const layerClasses = notifications?.type === "JSXElement"
+      ? source.attr(notifications.openingElement, "class")
+      : undefined;
+    const stageClasses = stage?.type === "JSXElement"
       ? source.attr(stage.openingElement, "class")
       : undefined;
     return expression?.type === "JSXExpressionContainer" &&
-      !!classes && [...nodes(classes)].some((part) =>
+      !!layerClasses && [...nodes(layerClasses)].some((part) =>
+        source.string(part) === "otk-transcript-notifications"
+      ) &&
+      !!stageClasses && [...nodes(stageClasses)].some((part) =>
         source.string(part) === "otk-transcript-stage"
       );
   });
@@ -117,22 +124,48 @@ Deno.test("D85: the toast host consumes an overlay slot in the transcript, not t
       ?.declarations.get("position"),
     "static",
   );
-  const placement = rules(sources.get("packages/ui/shell/Shell.css")!)
+  const placement = rules(
+    sources.get("packages/ui/components/SessionView.css")!,
+  )
     .find((rule) => rule.selector === ".otk-transcript-notifications")
     ?.declarations;
   assertEquals(placement?.get("display"), "grid");
   assertEquals(placement?.get("contain"), "size");
 });
 
-Deno.test("D85: reject a toast overlay at the session root or inside the composer", () => {
+Deno.test("D85: the notification layer is directly inside the transcript stage", () => {
   const slot = "{props.transcriptOverlay}";
+  const layer = `<div class="otk-transcript-notifications">${slot}</div>`;
   assertEquals(
-    transcriptOverlayOwned(`<div class="otk-transcript-stage">${slot}</div>`),
+    transcriptOverlayOwned(`<div class="otk-transcript-stage">${layer}</div>`),
     true,
   );
-  for (const parent of ["otk-session-view", "otk-composer-dock"]) {
+  assertEquals(
+    transcriptOverlayOwned(
+      `<div class="otk-transcript-stage"><div class={["otk-transcript-notifications", POPOVER_BLOCK_CLEARANCE]}>${slot}</div></div>`,
+    ),
+    true,
+  );
+  for (
+    const parent of ["otk-session-view", "otk-composer-dock", "otk-composer"]
+  ) {
+    for (const child of [slot, layer]) {
+      assertEquals(
+        transcriptOverlayOwned(`<div class="${parent}">${child}</div>`),
+        false,
+      );
+    }
+  }
+  for (
+    const invalid of [
+      `<div class="otk-transcript-stage">${slot}</div>`,
+      `<div class="otk-transcript-stage"><div>${layer}</div></div>`,
+      `<div class="otk-transcript-stage"><div class="otk-transcript-notifications"><div>${slot}</div></div></div>`,
+      `<div class="otk-transcript-stage">${layer}${layer}</div>`,
+    ]
+  ) {
     assertEquals(
-      transcriptOverlayOwned(`<div class="${parent}">${slot}</div>`),
+      transcriptOverlayOwned(invalid),
       false,
     );
   }
