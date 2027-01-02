@@ -11,6 +11,7 @@ level = "info" # OTK_LOG_LEVEL - warn/info/debug; debug includes ignored native 
 [server]
 host = "127.0.0.1" # OTK_SERVER_HOST — listener address
 port = 1502 # OTK_SERVER_PORT — sidecar HTTP port
+name = "" # OTK_SERVER_NAME - optional server display name; empty uses hostname
 origins = [] # OTK_SERVER_ORIGINS — extra browser origins; comma-separated in env
 
 [auth]

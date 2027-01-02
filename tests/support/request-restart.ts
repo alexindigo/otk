@@ -111,7 +111,7 @@ export async function qualifyRequestRestart(compiled: boolean): Promise<void> {
         "--allow-read",
         "--allow-write",
         "--allow-env",
-        "--allow-sys=systemMemoryInfo",
+        "--allow-sys=systemMemoryInfo,hostname",
         join(source, "main.ts"),
       ],
       { cwd: root, env, stdio: ["ignore", "pipe", "pipe"] },

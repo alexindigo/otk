@@ -39,7 +39,7 @@ export const lanePermissions = [
   "--allow-env",
   "--allow-net",
   "--allow-run",
-  "--allow-sys=systemMemoryInfo",
+  "--allow-sys=systemMemoryInfo,hostname",
 ] as const;
 
 /** Environment passed to the lane: no OTK_TEST_* or browser settings. */

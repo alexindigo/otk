@@ -16,7 +16,7 @@ deno task build:web
 # Reflective routes and file-backed assets must be embedded as whole trees.
 # Keep this list here: source packages and release assets use this same recipe.
 deno compile --frozen --unstable-worker-options --node-modules-dir=none --exclude-unused-npm \
-  --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo \
+  --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo,hostname \
   --include "build/opencode-pty/$target/opencode-pty" \
   --include core/digest/worker.ts \
   --include core/plugins/worker-entry.ts \

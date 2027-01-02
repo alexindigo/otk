@@ -7,12 +7,12 @@
     "jsxImportSource": "@solidjs/web"
   },
   "tasks": {
-    "start": "deno run --unstable-worker-options --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo main.ts",
-    "dev": "deno run --unstable-worker-options --watch --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo main.ts",
+    "start": "deno run --unstable-worker-options --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo,hostname main.ts",
+    "dev": "deno run --unstable-worker-options --watch --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo,hostname main.ts",
     "pty:fetch": "deno run --allow-net --allow-read --allow-write scripts/fetch-opencode-pty.ts",
     "prepare:test": "deno run --allow-net --allow-read --allow-write --allow-env --allow-run tests/support/prepare-provider-cache.ts",
     "test": {
-      "command": "deno test --unstable-worker-options --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo",
+      "command": "deno test --unstable-worker-options --allow-net --allow-read --allow-write --allow-env --allow-run --allow-sys=systemMemoryInfo,hostname",
       "dependencies": ["prepare:test"]
     },
     "check": "deno check main.ts application.ts core/ packages/ plugins/ scripts/tests/ tests/arch/ tests/e2e/ tests/fixtures/ tests/integration/ tests/reuse/ tests/support/ tests/unit/ web/src/ web/vite.config.ts && npm --prefix tests/browser run check",

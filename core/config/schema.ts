@@ -12,7 +12,7 @@ export type LeafType = "string" | "int" | "float" | "bool" | "list";
 export type Schema = { [node: string]: LeafType | Schema };
 export const SERVICE_SCHEMA: Schema = {
   log: { level: "string" },
-  server: { host: "string", port: "int", origins: "list" },
+  server: { host: "string", port: "int", name: "string", origins: "list" },
   auth: {
     type: "string",
     username: "string",
@@ -99,7 +99,7 @@ export const SERVICE_SCHEMA: Schema = {
 };
 export interface ServiceConfig {
   log: { level: LogLevel };
-  server: { host: string; port: number; origins: string[] };
+  server: { host: string; port: number; name: string; origins: string[] };
   auth: {
     type: string;
     username: string;
@@ -147,6 +147,30 @@ export interface ServiceConfig {
   messages: MessagePolicy;
   hydration: HydrationSettings;
 }
+export interface ResolvedServerName {
+  /** Server display name (explicit config or OS hostname fallback), if available. */
+  readonly name?: string;
+  /** True only when `[server].name` / `OTK_SERVER_NAME` was explicitly set. */
+  readonly configured: boolean;
+}
+
+/** Single server-side authority for the display name advertised in `welcome.sidecar`. */
+export function resolveServerName(
+  configured: string | undefined,
+  hostname: () => string | undefined = () => Deno.hostname(),
+): ResolvedServerName {
+  const explicit = configured?.trim();
+  if (explicit) return { name: explicit, configured: true };
+  let host: string | undefined;
+  try {
+    host = hostname()?.trim();
+  } catch {
+    host = undefined;
+  }
+  if (host) return { name: host, configured: false };
+  return { configured: false };
+}
+
 /** Explicit safe subset; never serialize the service config into welcome/HTTP. */
 export function clientRequestPolicy(
   cfg: Pick<ServiceConfig, "requests" | "connection">,

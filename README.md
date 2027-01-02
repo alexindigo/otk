@@ -65,6 +65,7 @@ Enter your backend settings in `~/.config/otk/otk.toml`:
 [server]
 host = "127.0.0.1"
 port = 1502
+# name = "" # Optional display name (OTK_SERVER_NAME); defaults to hostname/URL host
 
 [harness]
 url = "http://127.0.0.1:4097"

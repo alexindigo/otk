@@ -2,7 +2,12 @@
 import { test } from "../../support/resources.ts";
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import { join } from "@std/path";
-import { config, ConfigError, loadServiceConfig } from "../../../core/mod.ts";
+import {
+  config,
+  ConfigError,
+  loadServiceConfig,
+  resolveServerName,
+} from "../../../core/mod.ts";
 import { cfg, defaultsPath, fixture } from "./support.ts";
 
 test("adapter override defaults off and preserves an explicit empty list", function adapterOverrideConfig() {
@@ -344,4 +349,42 @@ test("config never falls back from a broken user file or a missing explicit file
       defaultsPath,
       env: { HOME: home, OTK_CONFIG: join(home, "missing.toml") },
     }), ConfigError);
+});
+
+test("server.name layers defaults, TOML overlay, and OTK_SERVER_NAME env", async () => {
+  const defaults = loadServiceConfig({ defaultsPath, env: {} }).config;
+  assertEquals(defaults.server.name, "");
+  const overlayPath = join(await fixture(), "server-name.toml");
+  await Deno.writeTextFile(overlayPath, '[server]\nname = "Ark Lab"\n');
+  const fromFile = loadServiceConfig({ defaultsPath, overlayPath, env: {} });
+  assertEquals(fromFile.config.server.name, "Ark Lab");
+  assertEquals(fromFile.envOverridden, []);
+  const fromEnv = loadServiceConfig({
+    defaultsPath,
+    overlayPath,
+    env: { OTK_SERVER_NAME: "Ark Env" },
+  });
+  assertEquals(fromEnv.config.server.name, "Ark Env");
+  assert(fromEnv.envOverridden.includes("server.name"));
+});
+
+test("resolveServerName prefers configured name, falls back to hostname, and handles failures", () => {
+  assertEquals(
+    resolveServerName("  Ark Lab  ", () => "ark"),
+    { name: "Ark Lab", configured: true },
+  );
+  assertEquals(
+    resolveServerName("   ", () => "  ark  "),
+    { name: "ark", configured: false },
+  );
+  assertEquals(
+    resolveServerName("", () => "   "),
+    { configured: false },
+  );
+  assertEquals(
+    resolveServerName(undefined, () => {
+      throw new Error("no hostname");
+    }),
+    { configured: false },
+  );
 });
