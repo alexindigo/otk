@@ -888,6 +888,26 @@ export class ProjectSummaries {
       this.#retireProject(directory);
     }
   }
+  refreshInstance(instance: string): void {
+    const directories = new Set<string>();
+    this.states.publicationPacket(() => {
+      for (const row of this.#sessions.values()) {
+        if (row.instance !== instance) continue;
+        const marks = this.marks(row.entry.id);
+        this.states.session(row.entry, marks.seen, marks.finish);
+        directories.add(row.leaf);
+      }
+      for (const [scope, seed] of this.#seeds) {
+        if (seed.instance === instance) {
+          const leaf = this.#seedLocations.get(scope);
+          if (leaf) directories.add(leaf);
+        }
+      }
+      for (const directory of directories) {
+        if (this.#projects.has(directory)) this.#update(directory);
+      }
+    });
+  }
   authority(
     value: ProjectSummary["authority"],
     instance = this.identity.legacyInstance,
@@ -895,13 +915,15 @@ export class ProjectSummaries {
     this.#authority.set(instance, value);
     this.supervision.freshness(value !== "stale", instance);
     if (value !== "stale") this.#catalog.add(instance);
-    for (const row of this.#sessions.values()) {
-      if (row.instance === instance) {
-        const marks = this.marks(row.entry.id);
-        this.states.session(row.entry, marks.seen, marks.finish);
+    this.states.publicationPacket(() => {
+      for (const row of this.#sessions.values()) {
+        if (row.instance === instance) {
+          const marks = this.marks(row.entry.id);
+          this.states.session(row.entry, marks.seen, marks.finish);
+        }
       }
-    }
-    for (const directory of this.#projects.keys()) this.#update(directory);
+      for (const directory of this.#projects.keys()) this.#update(directory);
+    });
   }
   evictInstance(instance: string): void {
     this.#mutationEpoch++;
@@ -911,7 +933,7 @@ export class ProjectSummaries {
     this.#unknownScopes.delete(instance);
     this.#catalog.delete(instance);
     this.#seeded.delete(instance);
-    this.supervision.freshness(false, instance);
+    this.supervision.forgetInstance(instance);
     const dirty = new Set<string>();
     for (const [scope, seed] of this.#seeds) {
       if (seed.instance !== instance) continue;
