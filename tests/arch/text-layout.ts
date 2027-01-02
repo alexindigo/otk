@@ -42,8 +42,6 @@ const artWidths: Record<string, Record<string, string>> = {
   },
   "packages/ui/components/ProjectChip.css": {
     ".otk-project-avatar: width: calc(18*var(--otk-unit))": "Avatar artwork.",
-    ".otk-project-chip-menu-row svg: width: calc(16*var(--otk-unit))":
-      "Artwork in a menu control, not the menu width.",
   },
   "packages/ui/components/ScrollRegion.css": {
     ".otk-scroll-track-y>.otk-scroll-thumb: width: calc(4*var(--otk-unit))":

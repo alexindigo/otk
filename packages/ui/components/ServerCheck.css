@@ -5,11 +5,6 @@
   gap: var(--space-2);
   min-inline-size: 0;
 }
-.otk-server-check-head {
-  display: grid;
-  grid-template-columns: subgrid;
-  align-items: center;
-}
 .otk-server-check.has-leading {
   grid-template-columns: var(--control-size) [title] minmax(0, 1fr)
     var(--control-size);
@@ -18,10 +13,6 @@
 .otk-server-check-screen,
 .otk-server-check-foot {
   grid-column: 1 / -1;
-}
-.otk-server-check-head h3 {
-  margin: 0;
-  font: 600 var(--text-heading)/var(--line-heading) var(--font-ui);
 }
 .otk-server-check-screen {
   display: grid;

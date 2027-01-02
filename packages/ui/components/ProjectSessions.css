@@ -24,38 +24,6 @@
 .otk-project-session-disclosure {
   grid-row: disclosure;
 }
-.otk-session-search {
-  --control-height: var(--row-compact);
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  min-width: 0;
-  flex: 1;
-  border-radius: var(--radius-control);
-  color: var(--otk-fg-3);
-}
-.otk-session-search:hover {
-  background: var(--otk-hover);
-}
-.otk-session-search-icon {
-  width: var(--icon-compact);
-  height: var(--icon-compact);
-}
-.otk-project-sessions input[type="search"] {
-  width: 100%;
-  min-width: 0;
-  height: var(--row-compact);
-  padding: 0 var(--space-2) 0 0;
-  border: 0;
-  background: transparent;
-  color: var(--otk-fg-3);
-}
-.otk-project-sessions input[type="search"]:placeholder-shown:not(:focus) {
-  text-overflow: ellipsis;
-}
-.otk-project-sessions input::placeholder {
-  color: inherit;
-}
 .otk-project-session-tree {
   flex: 1;
   min-height: 0;
@@ -147,9 +115,6 @@
 .otk-session-map .otk-session-search {
   flex: 0 1 calc(280 * var(--otk-unit));
   min-inline-size: 0;
-  padding-inline: var(--space-2);
-  border: 1px solid var(--otk-border);
-  background: var(--otk-surface);
 }
 .otk-map-filters {
   display: flex;

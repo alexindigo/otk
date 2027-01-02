@@ -78,9 +78,13 @@ Deno.test("W2: every exported chrome and tool icon forwards the shared size and 
   );
 });
 
-Deno.test("W2: custom direct callers and tool rows retain their existing artwork sizes", async () => {
+Deno.test("W2: project menu artwork uses chrome defaults and tool rows retain compact sizes", async () => {
   const chip = await read("components/ProjectChip.tsx");
-  assertEquals((chip.match(/<Icon size="inherit"/g) ?? []).length, 4);
+  assertEquals((chip.match(/<Icon(?:\s|>)/g) ?? []).length, 4);
+  assertEquals(
+    (chip.match(/<Icon(?: class=\{props\.class\})?>/g) ?? []).length,
+    4,
+  );
   assert(
     (await read("components/parts/RecordRow.tsx")).includes(
       '<Icon size="compact">',

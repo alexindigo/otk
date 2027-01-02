@@ -1314,9 +1314,33 @@ Deno.test("UI convention: server update copy and actions share the title track",
       /\[title\]/,
     );
   }
+  const identity = rules(
+    await Deno.readTextFile(
+      new URL(
+        "../../packages/ui/components/ServerIdentity.css",
+        import.meta.url,
+      ),
+    ),
+  );
   assertEquals(
-    declaration(".otk-server-check-head", "grid-template-columns"),
+    identity.find((rule) =>
+      rule.selector.replaceAll('"', "") ===
+        ".otk-server-identity[data-layout=subgrid]" &&
+      !rule.condition
+    )?.declarations.get("grid-template-columns"),
     "subgrid",
+  );
+  const check = new Source(
+    await Deno.readTextFile(
+      new URL("../../packages/ui/components/ServerCheck.tsx", import.meta.url),
+    ),
+  );
+  assert(
+    check.all.some((node) =>
+      node.type === "JSXOpeningElement" &&
+      check.name(node.name) === "ServerIdentity" &&
+      check.string(check.attr(node, "layout")) === "subgrid"
+    ),
   );
   for (
     const selector of [

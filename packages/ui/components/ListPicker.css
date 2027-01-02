@@ -105,39 +105,6 @@
   min-block-size: var(--menu-row-height);
   padding-block: var(--space-1);
 }
-.otk-picker-search {
-  display: flex;
-  align-items: center;
-  block-size: var(--form-control-size);
-  background: var(--otk-bg);
-  border: 1px solid var(--otk-border);
-  border-radius: var(--radius-control);
-}
-.otk-picker-search:has(input:focus-visible) {
-  outline: 2px solid var(--otk-focus);
-  outline-offset: var(--focus-ring-offset);
-}
-.otk-picker-search-icon {
-  display: grid;
-  place-items: center;
-  block-size: 100%;
-  aspect-ratio: 1;
-  color: var(--otk-fg-faint);
-}
-.otk-picker-search-icon svg {
-  inline-size: var(--icon-compact);
-  block-size: var(--icon-compact);
-}
-.otk-picker-search input {
-  min-inline-size: 0;
-  padding: 0 var(--space-2) 0 0;
-  block-size: 100%;
-  background: transparent;
-  border: 0;
-}
-.otk-picker-search input:focus-visible {
-  outline: none;
-}
 .otk-picker-content.is-compact .otk-picker-row.is-selected {
   background: transparent;
   box-shadow: none;
@@ -153,4 +120,8 @@
 .otk-picker-list {
   flex: 1 1 auto;
   min-block-size: 0;
+}
+.otk-picker-footer {
+  border-block-start: 1px solid var(--otk-border);
+  padding: var(--space-1) var(--space-2);
 }

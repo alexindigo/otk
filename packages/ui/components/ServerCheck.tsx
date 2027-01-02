@@ -113,7 +113,10 @@ export default function ServerCheck(props: {
       data-check={check()?.kind ?? "updated"}
     >
       <ServerIdentity
-        variant="check"
+        layout="subgrid"
+        heading="h3"
+        class="otk-server-check-head"
+        labelClass="otk-control-label"
         label={props.title}
         labelId={props.titleId}
         leading={lamp()}

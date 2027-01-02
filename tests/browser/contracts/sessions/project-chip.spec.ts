@@ -19,7 +19,7 @@ test("sessions.project-chip-hides-unreported-native-facts", {
     .toHaveText("otk");
   await expect(menu.getByRole("heading").locator(".otk-project-avatar"))
     .toHaveCount(0);
-  await expect(menu.locator(".otk-project-chip-menu-row:visible")).toHaveCount(
+  await expect(menu.locator(".otk-menu-item-row:visible")).toHaveCount(
     1,
   );
   await expect(menu.locator("[disabled],[aria-disabled=true]")).toHaveCount(0);

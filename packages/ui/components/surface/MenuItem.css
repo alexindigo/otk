@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-menu-item-row {
+  --control-height: var(--menu-row-height);
+  --control-border: 0px;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  min-width: 0;
+  min-height: var(--menu-row-height);
+  padding: 0;
+}
+button.otk-menu-item-row {
+  padding: 0;
+}
+.otk-menu-item-row .otk-control-label {
+  padding-inline-end: var(--menu-item-inset);
+}
+.otk-menu-item-submenu-trigger {
+  width: 100%;
+  height: var(--menu-row-height);
+}
+.otk-menu-item-action {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  inline-size: 100%;
+  min-block-size: var(--menu-row-height);
+  padding: var(--space-1) var(--space-2);
+  color: var(--otk-fg-2);
+}
+.otk-menu-item-action-icon {
+  --control-height: var(--icon-compact);
+  --control-border: 0px;
+}
+.otk-menu-item-action .otk-chrome-icon {
+  inline-size: var(--icon-compact);
+  block-size: var(--icon-compact);
+}
+.otk-menu-item-command {
+  inline-size: 100%;
+}
+.otk-menu-item-command.is-destructive {
+  color: var(--otk-status-error);
+}
+.otk-menu-item-command.is-armed {
+  color: var(--otk-attention);
+}

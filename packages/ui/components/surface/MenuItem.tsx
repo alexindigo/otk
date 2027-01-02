@@ -7,6 +7,7 @@ import { ChevronIcon } from "../ChromeIcons.tsx";
 import ControlValue, { ControlIcon } from "../ControlValue.tsx";
 import { focusControl } from "../../keyboard/focus.ts";
 import Menu from "./Menu.tsx";
+import "./MenuItem.css" with { type: "text" };
 
 export interface MenuItemFocus {
   pending(): void;
@@ -52,7 +53,7 @@ type MenuItemProps =
     }
   );
 
-const detailClass = "otk-project-chip-menu-row";
+const rowClass = "otk-menu-item-row";
 
 /** One menu row face; the adapter preserves the owning activation contract. */
 export default function MenuItem(props: MenuItemProps): Element {
@@ -61,9 +62,10 @@ export default function MenuItem(props: MenuItemProps): Element {
       const action = props;
       return (
         <>
-          {action.icon?.()}
-          {action.statusIndicator}
-          {action.label}
+          <ControlIcon class="otk-menu-item-action-icon">
+            {action.icon?.() ?? action.statusIndicator}
+          </ControlIcon>
+          <span class="otk-control-label">{action.label}</span>
         </>
       );
     }
@@ -89,14 +91,14 @@ export default function MenuItem(props: MenuItemProps): Element {
       : label;
   };
 
-  if (props.kind === "fact") return <div class={detailClass}>{content()}</div>;
+  if (props.kind === "fact") return <div class={rowClass}>{content()}</div>;
   if (props.kind === "submenu") {
     return (
       <Menu
         label={props.label}
         tooltip={props.tooltip}
-        class="otk-project-chip-submenu"
-        triggerClass={`${detailClass} otk-project-chip-submenu-trigger`}
+        class="otk-menu-item-submenu"
+        triggerClass={`${rowClass} otk-menu-item-submenu-trigger`}
         trigger={content()}
       >
         {props.children}
@@ -106,6 +108,7 @@ export default function MenuItem(props: MenuItemProps): Element {
   if (props.kind === "action") {
     return (
       <ActionButton
+        class="otk-menu-item-action"
         action={props.action}
         tooltip={props.tooltip}
         title={props.title}
@@ -127,7 +130,7 @@ export default function MenuItem(props: MenuItemProps): Element {
     });
     return (
       <ActionSlot
-        class="otk-command-menu-row"
+        class="otk-menu-item-command-row"
         pending={command.pending}
         pendingLabel="Working..."
         showStatus={command.showStatus}
@@ -147,7 +150,7 @@ export default function MenuItem(props: MenuItemProps): Element {
             "data-context-command-name": command.commandName,
           }}
           class={[
-            "otk-command-menu-button",
+            "otk-menu-item-command",
             command.destructive ? "is-destructive" : "",
             command.armed ? "is-armed" : "",
           ].filter(Boolean).join(" ")}
@@ -163,7 +166,7 @@ export default function MenuItem(props: MenuItemProps): Element {
       menu={{ kind: "row" }}
       tooltip={props.tooltip}
       label={props.kind === "plain" ? props.ariaLabel : undefined}
-      class={props.kind === "plain" ? props.class : detailClass}
+      class={props.kind === "plain" ? props.class : rowClass}
     >
       {content()}
     </ActionButton>
