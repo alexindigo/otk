@@ -9,7 +9,7 @@ import type {
   SidecarConnection,
 } from "@otk/client";
 import { failureFeedback, FailurePresenter, type Feedback } from "@otk/client";
-import type { IndexEntry } from "@otk/protocol";
+import type { IndexEntry, TaskRecord } from "@otk/protocol";
 import type {
   PanelDefinition,
   PanelViewState,
@@ -23,6 +23,9 @@ import {
   type PluginPanelContext,
   type PluginPanelProject,
   type PluginPanelSession,
+  pluginPanelSession,
+  type PluginPanelTask,
+  pluginPanelTask,
   pluginPanelViewState,
 } from "./plugin-panel.ts";
 import type { PluginPanelView } from "@otk/client";
@@ -37,6 +40,9 @@ export type {
   PluginModuleLoader,
   PluginPanelContext,
   PluginPanelModule,
+  PluginPanelProject,
+  PluginPanelSession,
+  PluginPanelTask,
 } from "./plugin-panel.ts";
 interface PluginPanelsPorts {
   registry: SurfaceRegistry<PanelDefinition>;
@@ -46,6 +52,7 @@ interface PluginPanelsPorts {
   plugins(id: string): Plugins;
   selection(): Selection | undefined;
   project(): ProjectSelection | undefined;
+  task(): TaskRecord | undefined;
   entry(sidecarId: string, sessionID: string): IndexEntry | undefined;
   projectLabel(sidecarId: string, directory: string): string;
   fileFacts(id: string): FileFacts;
@@ -71,18 +78,21 @@ function PluginPanel(
   const projectListeners = new Set<
     (value: PluginPanelProject | undefined) => void
   >();
+  const taskListeners = new Set<(value: PluginPanelTask | undefined) => void>();
   const report = useOperationReporter();
   let root!: HTMLDivElement;
   function session(): PluginPanelSession | undefined {
     const selected = ports.selection();
-    if (!selected || selected.sidecarId !== sidecarId) return;
-    const entry = ports.entry(sidecarId, selected.sessionID);
-    return {
+    return pluginPanelSession(
       sidecarId,
-      sessionID: selected.sessionID,
-      projectID: entry?.projectID,
-      directory: entry?.directory,
-    };
+      selected,
+      selected?.sidecarId === sidecarId
+        ? ports.entry(sidecarId, selected.sessionID)
+        : undefined,
+    );
+  }
+  function task(): PluginPanelTask | undefined {
+    return pluginPanelTask(sidecarId, ports.project(), ports.task());
   }
   function project(): PluginPanelProject | undefined {
     const selected = ports.project();
@@ -98,6 +108,9 @@ function PluginPanel(
   });
   createEffect(() => JSON.stringify(project()), () => {
     for (const listener of projectListeners) listener(project());
+  });
+  createEffect(() => JSON.stringify(task()), () => {
+    for (const listener of taskListeners) listener(task());
   });
   async function openFile(path: string, line?: number): Promise<void> {
     const selected = session();
@@ -158,9 +171,11 @@ function PluginPanel(
       source: panel.source,
       session,
       project,
+      task,
       openFile,
       onSessionChange: (listener) => subscribe(sessionListeners, listener),
       onProjectChange: (listener) => subscribe(projectListeners, listener),
+      onTaskChange: (listener) => subscribe(taskListeners, listener),
       call(method, params) {
         lifetime.signal.throwIfAborted();
         return ports.plugins(sidecarId).callPanel(

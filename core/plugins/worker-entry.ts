@@ -151,6 +151,7 @@ function context(
       global: dataContext({ kind: "global" }),
       project: (projectKey: string) =>
         dataContext({ kind: "project", projectKey }),
+      task: (taskID: string) => dataContext({ kind: "task", taskID }),
     }),
     hooks: Object.freeze({
       on<K extends PluginHook>(

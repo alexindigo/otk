@@ -670,6 +670,9 @@ test("Worker ctx.data global/project/CAS/batch publish committed scoped invalida
         const deleted = await global.delete("same", { expectedRevision: 1 });
         const recreated = await global.set("same", "recreated", { expectedRevision: 0 });
         await project.batch([{ op: "delete", key: "missing" }]);
+        await ctx.data.task("task-1").set("same", "task");
+        await ctx.data.task("task-2").set("same", "other task");
+        await ctx.data.task("task-1").set("same", "updated task");
         return { absent, set, conflict, batch, failed, values, missingDelete, deleted, recreated,
           global: await global.get("same"), project: await project.get("same") };
       });
@@ -752,6 +755,15 @@ test("Worker ctx.data global/project/CAS/batch publish committed scoped invalida
         scope: { kind: "global" },
         revision: 3,
       },
+      ...([["task-1", 1], ["task-2", 1], ["task-1", 2]] as const).map((
+        [taskID, revision],
+      ) => ({
+        t: "plugins.data" as const,
+        source: "builtin" as const,
+        pluginId: "example",
+        scope: { kind: "task" as const, taskID },
+        revision,
+      })),
     ]);
   } finally {
     detach();

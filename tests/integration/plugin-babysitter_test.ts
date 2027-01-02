@@ -326,10 +326,15 @@ test("@composer @attention babysitter user override remains inert until approval
   const f = await nativeBabysitter(true);
   const before = await f.catalog();
   assert(before.userPluginsAllowed);
-  assertEquals(before.plugins.map((p) => [p.source, p.enabled, p.paused]), [
-    ["builtin", true, false],
-    ["user", false, false],
-  ]);
+  assertEquals(
+    before.plugins.filter((p) => p.pluginId === pluginId).map((
+      p,
+    ) => [p.source, p.enabled, p.paused]),
+    [
+      ["builtin", true, false],
+      ["user", false, false],
+    ],
+  );
   await f.turn("Seed override session", "Override selection ready.", "plan");
   await f.toggle(true);
   const builtin = f.record();
@@ -343,8 +348,12 @@ test("@composer @attention babysitter user override remains inert until approval
   await waitFor(
     f.catalog,
     (c) =>
-      c.plugins.some((p) => p.source === "user" && p.status === "ready") &&
-      c.plugins.some((p) => p.source === "builtin" && p.paused),
+      c.plugins.some((p) =>
+        p.pluginId === pluginId && p.source === "user" && p.status === "ready"
+      ) &&
+      c.plugins.some((p) =>
+        p.pluginId === pluginId && p.source === "builtin" && p.paused
+      ),
   );
   await f.toggle(true, "user");
   await waitFor(() => f.record("user"), Boolean);
@@ -359,7 +368,8 @@ test("@composer @attention babysitter user override remains inert until approval
     f.catalog,
     (c) =>
       c.plugins.some((p) =>
-        p.source === "builtin" && p.status === "ready" && !p.paused
+        p.pluginId === pluginId && p.source === "builtin" &&
+        p.status === "ready" && !p.paused
       ),
   );
   assertEquals(f.record(), builtin);

@@ -21,7 +21,11 @@ export function rebasePluginCssUrls(
     if (
       !raw || raw.startsWith("#") || raw.startsWith("/") || URL.canParse(raw)
     ) return token;
-    return `url("${new URL(raw, stylesheetUrl).href}")`;
+    try {
+      return `url("${new URL(raw, stylesheetUrl).href}")`;
+    } catch {
+      return token;
+    }
   }
   return css.replace(tokens, rebase);
 }

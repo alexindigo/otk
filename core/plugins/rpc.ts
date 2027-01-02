@@ -129,6 +129,7 @@ export interface PluginContext {
   readonly data: {
     global: PluginData;
     project(projectKey: string): PluginData;
+    task(taskID: string): PluginData;
   };
   readonly hooks: {
     on<K extends PluginHook>(
@@ -314,7 +315,11 @@ function validateDataRpc(method: WorkerOperation, args: unknown[]): void {
       scope.kind === "project" && Object.keys(scope).length === 2 &&
         typeof scope.projectKey === "string" && !!scope.projectKey.length &&
         scope.projectKey.length <= 512 && !scope.projectKey.includes("\0") &&
-        scope.projectKey.isWellFormed())
+        scope.projectKey.isWellFormed() ||
+      scope.kind === "task" && Object.keys(scope).length === 2 &&
+        typeof scope.taskID === "string" && !!scope.taskID.length &&
+        scope.taskID.length <= 512 && !scope.taskID.includes("\0") &&
+        scope.taskID.isWellFormed())
   ) throw new TypeError("Invalid plugin data scope");
   if (method === "data.batch") {
     if (

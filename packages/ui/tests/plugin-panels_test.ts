@@ -7,6 +7,8 @@ import {
   panelDataMatches,
   type PluginPanelContext,
   type PluginPanelModule,
+  pluginPanelSession,
+  pluginPanelTask,
   pluginPanelViewState,
 } from "../features/plugin-panel.ts";
 import { SurfaceRegistry } from "../registries/shell.ts";
@@ -22,6 +24,40 @@ const panel: PluginPanelView = {
   clientEntry: "client.js",
   panelKey: "plugin:example:board",
 };
+Deno.test("panel task/session identity follows selection, including Task Home and foreign sidecars", () => {
+  const task = {
+    id: "task-1",
+    name: "Tickets",
+    directory: "/repo/worktree",
+    order: 0,
+    sessions: ["s"],
+  };
+  const project = { sidecarId: "one", directory: "/repo" };
+  assertEquals(pluginPanelTask("one", project, task), {
+    sidecarId: "one",
+    taskID: "task-1",
+    name: "Tickets",
+    directory: "/repo/worktree",
+    projectKey: "/repo",
+  });
+  assertEquals(pluginPanelTask("two", project, task), undefined);
+  assertEquals(pluginPanelTask("one", project, undefined), undefined);
+  assertEquals(pluginPanelTask("one", undefined, task), undefined);
+  const selected = { sidecarId: "one", sessionID: "s" };
+  const entry = {
+    projectID: "p",
+    directory: "/repo/worktree",
+    hierarchy: { taskID: "task-1" },
+  } as import("@otk/protocol").IndexEntry;
+  assertEquals(pluginPanelSession("one", selected, entry), {
+    ...selected,
+    projectID: "p",
+    taskID: "task-1",
+    directory: "/repo/worktree",
+  });
+  assertEquals(pluginPanelSession("two", selected, entry), undefined);
+  assertEquals(pluginPanelSession("one", undefined, entry), undefined);
+});
 Deno.test("reactive contributions keep static winners and filter support, with detachable providers", () => {
   const registry = new SurfaceRegistry<
     { id: string; capability?: "plugins"; value: number }
@@ -167,8 +203,10 @@ function mountFixture(module: Promise<PluginPanelModule>, styles?: string) {
         source: panel.source,
         session: () => undefined,
         project: () => undefined,
+        task: () => undefined,
         onSessionChange: () => () => {},
         onProjectChange: () => () => {},
+        onTaskChange: () => () => {},
         call: () => Promise.resolve(),
         onDataChanged: () => () => {},
         openFile: () => Promise.resolve(),

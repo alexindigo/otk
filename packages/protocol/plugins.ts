@@ -4,7 +4,8 @@ import type { RequestMetadata } from "./request-metadata.ts";
 export type PluginSource = "builtin" | "user";
 export type PluginDataScope =
   | { kind: "global" }
-  | { kind: "project"; projectKey: string };
+  | { kind: "project"; projectKey: string }
+  | { kind: "task"; taskID: string };
 export type PluginStatus =
   | "ready"
   | "starting"

@@ -692,10 +692,15 @@ Deno.test("data RPC rejects unpaired surrogates in every identifier path", () =>
     check({ kind: "global" }, malformed, false);
     check({ kind: "project", projectKey: "/valid" }, malformed, false);
     check({ kind: "project", projectKey: malformed }, "valid", false);
+    check({ kind: "task", taskID: malformed }, "valid", false);
   }
   for (const valid of ["\uFFFD", "\uD83D\uDE80"]) {
     check({ kind: "global" }, valid, true);
     check({ kind: "project", projectKey: valid }, valid, true);
+    check({ kind: "task", taskID: valid }, valid, true);
+  }
+  for (const taskID of ["", "x".repeat(513), "bad\0id"]) {
+    check({ kind: "task", taskID }, "valid", false);
   }
 });
 
