@@ -22,6 +22,7 @@ interface Pending {
   optional: boolean;
   job: DigestJob;
   priority: DigestPriority;
+  readyAt: number;
   order: number;
   changed: boolean;
   active: boolean;
@@ -43,6 +44,34 @@ interface Lifetime {
   optional(): boolean;
   preempt?: Pick<AbortController, "abort">;
 }
+export interface DigestJobOrderKey {
+  optional: boolean;
+  membership: number;
+  priority: number;
+  readyAt: number;
+  updated: number;
+  order: number;
+}
+
+/** Strict weak ordering for queued digest jobs:
+ * 1. Required (`optional: false`) before optional (`optional: true`).
+ * 2. High/selected membership (`0`) before normal membership (`1`).
+ * 3. Higher effective priority (`interactive < attention < visible < background`).
+ * 4. Earliest dispatch epoch (`readyAt`) so unfinished, backed-off, and newly
+ *    re-enqueued jobs rotate behind peers already waiting in the same tier.
+ * 5. Newest `updated` within the same dispatch epoch, then insertion `order`. */
+export function compareDigestJobOrder(
+  a: DigestJobOrderKey,
+  b: DigestJobOrderKey,
+): boolean {
+  if (a.optional !== b.optional) return !a.optional;
+  if (a.membership !== b.membership) return a.membership < b.membership;
+  if (a.priority !== b.priority) return a.priority < b.priority;
+  if (a.readyAt !== b.readyAt) return a.readyAt < b.readyAt;
+  if (a.updated !== b.updated) return a.updated > b.updated;
+  return a.order < b.order;
+}
+
 /** Decayed least-squares fit of step work = fixed + rows x per-row cost.
  * Only per-row cost limits the quota; a fixed proof/commit/publication cost is
  * paid once per step, so shrinking rows would only repeat it more often. */
@@ -94,6 +123,7 @@ export class DigestScheduler {
   #interactive = new Set<string>();
   #controller = new AbortController();
   #executing?: Promise<boolean>;
+  #dispatch = 0;
   #order = 0;
   #stopping?: Promise<void>;
   #ready = new Set<Turn>();
@@ -114,13 +144,24 @@ export class DigestScheduler {
           (b.signal.aborted ? -1 : b.priority()) && a.order < b.order
   );
   #jobs = new ReadyQueue<Pending>((a, b) =>
-    !a.optional && b.optional || a.optional === b.optional &&
-      (this.#membership(a) < this.#membership(b) ||
-        this.#membership(a) === this.#membership(b) &&
-          (this.#priority(a) < this.#priority(b) ||
-            this.#priority(a) === this.#priority(b) &&
-              (a.job.updated > b.job.updated ||
-                a.job.updated === b.job.updated && a.order < b.order)))
+    compareDigestJobOrder(
+      {
+        optional: a.optional,
+        membership: this.#membership(a),
+        priority: this.#priority(a),
+        readyAt: a.readyAt,
+        updated: a.job.updated,
+        order: a.order,
+      },
+      {
+        optional: b.optional,
+        membership: this.#membership(b),
+        priority: this.#priority(b),
+        readyAt: b.readyAt,
+        updated: b.job.updated,
+        order: b.order,
+      },
+    )
   );
   #viewers = true;
   #cost = new DigestRowCost();
@@ -220,6 +261,9 @@ export class DigestScheduler {
       if (identity.backfill === "high") pending.job.backfill = "high";
       if (!optional) pending.optional = false;
       if (rank[priority] < rank[pending.priority]) pending.priority = priority;
+      if (identity.directory !== undefined) {
+        pending.job.directory = identity.directory;
+      }
       pending.job.updated = Math.max(pending.job.updated, identity.updated);
       pending.job.revision = Math.max(
         pending.job.revision,
@@ -246,6 +290,7 @@ export class DigestScheduler {
             : undefined,
         },
         priority,
+        readyAt: this.#dispatch,
         order: this.#order++,
         changed: false,
         active: false,
@@ -260,6 +305,10 @@ export class DigestScheduler {
     if (!pending) return false;
     if (identity.backfill === "high") pending.job.backfill = "high";
     if (rank[priority] < rank[pending.priority]) pending.priority = priority;
+    if (identity.directory !== undefined) {
+      pending.job.directory = identity.directory;
+    }
+    pending.job.updated = Math.max(pending.job.updated, identity.updated);
     if (!pending.active) this.#jobs.add(pending);
     this.#reindexTurns();
     this.#wake();
@@ -398,19 +447,28 @@ export class DigestScheduler {
     // An admitted slice drains its bounded commit/publication and I/O cleanup.
     // Only its source-free cursor is parked, never a permission or credit.
     if ((!this.#viewers || this.#pendingPages) && pending.active) {
-      return rank.attention;
+      return Math.min(rank[pending.priority], rank.attention);
     }
-    if (pending.job.backfill === "high") return rank.attention;
     const priority = rank[pending.priority];
+    if (
+      pending.job.backfill === "high" ||
+      this.#visibleSessions.has(pending.job.sessionID)
+    ) {
+      return Math.min(priority, rank.attention);
+    }
     return priority > rank.visible &&
-        (this.#visibleSessions.has(pending.job.sessionID) ||
-          pending.job.directory !== undefined &&
-            this.#visibleDirectories.has(pending.job.directory))
+        pending.job.directory !== undefined &&
+        this.#visibleDirectories.has(pending.job.directory)
       ? rank.visible
       : priority;
   }
   #membership(pending: Pending): number {
-    return pending.optional && pending.job.backfill !== "high" ? 1 : 0;
+    return pending.optional &&
+        pending.job.backfill !== "high" &&
+        !this.#visibleSessions.has(pending.job.sessionID) &&
+        rank[pending.priority] !== rank.interactive
+      ? 1
+      : 0;
   }
   execute<T>(
     run: (signal: AbortSignal, execution: DigestExecution) => Promise<T>,
@@ -793,6 +851,7 @@ export class DigestScheduler {
       pending.active = true;
       if (optional) this.#batches++;
       this.#jobs.delete(pending);
+      this.#dispatch++;
       pending.changed = false;
       void this.#job(
         async (signal, execution) => {
@@ -834,6 +893,7 @@ export class DigestScheduler {
           }).finally(() => {
             pending.active = false;
             if (this.#pending.has(this.#key(pending.job))) {
+              pending.readyAt = ++this.#dispatch;
               this.#jobs.add(pending);
             }
             this.#backoffs.delete(backoff);
@@ -843,6 +903,7 @@ export class DigestScheduler {
         } else {
           pending.active = false;
           if (this.#pending.has(this.#key(pending.job))) {
+            pending.readyAt = ++this.#dispatch;
             this.#jobs.add(pending);
           }
         }

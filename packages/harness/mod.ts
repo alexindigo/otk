@@ -21,7 +21,11 @@ export * from "./digest-images.ts";
 export * from "./session-lists.ts";
 export * from "./history-reads.ts";
 export * from "./clock-reads.ts";
-export { DigestScheduler } from "./digest-scheduler.ts";
+export {
+  compareDigestJobOrder,
+  type DigestJobOrderKey,
+  DigestScheduler,
+} from "./digest-scheduler.ts";
 export { type NativeReadLane, ReadAdmission } from "./read-admission.ts";
 export { NativeReadiness, type WaitForNativeRead } from "./native-readiness.ts";
 export { createSerializedReview, reviewActivity } from "./activity-review.ts";
