@@ -5,6 +5,7 @@ import {
   type IndexEntry,
   ledgerLabel,
   type Message,
+  MESSAGE_PAGE_SIZE,
   type MessagePolicy,
   PROTOCOL_VERSION,
   supersededTranscript,
@@ -12,6 +13,7 @@ import {
 } from "@otk/protocol";
 import { SidecarConnection } from "../connection.ts";
 import { RequestFailure } from "../failures.ts";
+import { failureValue } from "../failure-features.ts";
 import { createMemoryCacheStorage, LocalCache } from "../local-cache.ts";
 import { createSessionVerdicts } from "../session-verdicts.ts";
 import {
@@ -22,8 +24,11 @@ import {
   isNewerReadInProgress,
   isPagingRetired,
   isPagingWaitingForNewest,
+  isTranscriptResumingActive,
   isTranscriptRetryDelayCapped,
   reconcileNewerPage,
+  type ReconcileSettledNewerInput,
+  reconcileSettledNewerMessages,
   TRANSCRIPT_READ_DEADLINE_MS,
   type TranscriptState,
 } from "../transcript.ts";
@@ -194,6 +199,42 @@ function makeFixture(options: {
   };
 }
 
+function directFixture(options: {
+  entry?: (sidecar: string, session: string) => IndexEntry | undefined;
+  acquire?: Parameters<typeof createTranscript>[3];
+} = {}) {
+  const f = makeFixture();
+  const target = { sidecarId: "server", sessionID: "pilot" };
+  const entry = options.entry ?? (() => undefined);
+  const verdicts = createSessionVerdicts(entry);
+  const transcript = createTranscript(
+    target,
+    () => f.connection,
+    entry,
+    options.acquire ?? ((run) => run()),
+    undefined,
+    () => policy,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    verdicts,
+    undefined,
+    undefined,
+    f.timers.environment,
+  );
+  return {
+    ...f,
+    target,
+    transcript,
+    verdicts,
+    stop() {
+      transcript.stop();
+      f.stop();
+    },
+  };
+}
+
 /** Shared invariant: behind on screen means loading (with an in-flight read),
  * waiting with something that wakes it (retry/resume timer, lane blocker, or
  * policy/connection wait), or failed (with Retry). When not behind, newerMessages
@@ -253,6 +294,697 @@ function assertNewerMessagesInvariant(
     `${context}: not behind on screen yet newerMessages is loading`,
   );
 }
+
+Deno.test("a head received while the initial lane is queued becomes loading when reading starts", async () => {
+  const gate = Promise.withResolvers<void>();
+  const f = directFixture({
+    acquire: async (run) => {
+      await gate.promise;
+      return await run();
+    },
+  });
+  const tr = f.transcript;
+  try {
+    tr.temperature("screen");
+    tr.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 9 },
+    });
+    assertEquals(tr.state.newerMessages, { kind: "waiting", reason: "lane" });
+    assertEquals(f.requests.length, 0);
+    gate.resolve();
+    await turns();
+    assertEquals(f.requests.length, 1);
+    assertEquals(tr.state.newerMessages.kind, "loading");
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 1,
+      pendingTimers: f.timers.pendingCount(),
+    }, "head during lane admission");
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 9,
+    });
+    assertEquals(tr.state.behind, false);
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "admitted initial read settled");
+  } finally {
+    gate.resolve();
+    f.stop();
+  }
+});
+
+Deno.test("post-settle reconciliation clears a refusal arriving during superseded catch-up", async () => {
+  const f = directFixture();
+  const tr = f.transcript;
+  try {
+    tr.temperature("screen");
+    await turns();
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 5,
+    });
+    tr.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 8 },
+    });
+    await turns();
+    const catchup = f.requests.shift()!;
+    f.verdicts.refuse(
+      f.target,
+      new RequestFailure({
+        code: "session.missing",
+        retry: "none",
+        diagnosticID: "during-catchup",
+      }),
+    );
+    replyRequest(
+      f.connection.rpc,
+      catchup,
+      supersededTranscript({
+        owner: { sessionID: "pilot" },
+        version: { generation: 0, revision: 0 },
+        clock: { epoch: "e1", seq: 5 },
+      }),
+    );
+    await turns();
+    assertEquals(tr.state.behind, false);
+    assertEquals(tr.state.newerMessages.kind, "idle");
+    assertEquals(f.requests.length, 0);
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "post-settle refusal");
+    let notifications = 0;
+    let newerNotifications = 0;
+    const settledNewer = tr.state.newerMessages;
+    const release = tr.subscribe((state) => {
+      notifications++;
+      if (state.newerMessages !== settledNewer) newerNotifications++;
+    });
+    tr.temperature("screen");
+    assertEquals(notifications, 0, "settled refused wake must not publish");
+    tr.temperature("warm");
+    const afterCooling = notifications;
+    tr.temperature("warm");
+    assertEquals(
+      notifications,
+      afterCooling,
+      "same warm temperature must not publish",
+    );
+    tr.temperature("screen");
+    assertEquals(
+      newerNotifications,
+      0,
+      "temperature and attention publications must not reset settled newerMessages",
+    );
+    release();
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("settled deleted transcript repeated wakes do not publish redundant state", async () => {
+  let deleted = false;
+  const f = directFixture({
+    entry: () =>
+      deleted
+        ? { id: "pilot", deleted: { at: 1000, how: "otk" } } as IndexEntry
+        : undefined,
+  });
+  const tr = f.transcript;
+  try {
+    tr.temperature("screen");
+    await turns();
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 5,
+    });
+    deleted = true;
+    let notifications = 0;
+    let newerNotifications = 0;
+    const settledNewer = tr.state.newerMessages;
+    const release = tr.subscribe((state) => {
+      notifications++;
+      if (state.newerMessages !== settledNewer) newerNotifications++;
+    });
+    tr.temperature("screen");
+    assertEquals(notifications, 0);
+    tr.temperature("warm");
+    tr.temperature("screen");
+    assertEquals(
+      newerNotifications,
+      0,
+      "temperature and attention publications must not reset settled newerMessages",
+    );
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "settled deleted wake");
+    release();
+  } finally {
+    f.stop();
+  }
+});
+
+Deno.test("queued supersession wake survives screen reapplication without duplicate reads", async () => {
+  const f = directFixture();
+  const tr = f.transcript;
+  const original = globalThis.queueMicrotask;
+  const wakes: VoidFunction[] = [];
+  try {
+    tr.temperature("screen");
+    await turns();
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 5,
+    });
+    tr.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 9 },
+    });
+    await turns();
+    globalThis.queueMicrotask = (run) => wakes.push(run);
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      supersededTranscript({
+        owner: { sessionID: "pilot" },
+        version: { generation: 0, revision: 1 },
+        clock: { epoch: "e1", seq: 9 },
+      }),
+    );
+    await turns();
+    assert(wakes.length > 0);
+    const state = tr.state.newerMessages;
+    assert(isNewerReadInProgress(state));
+    tr.temperature("screen");
+    assertEquals(tr.state.newerMessages, state);
+    assertEquals(f.requests.length, 0, "queued successor owns the next read");
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 1,
+      pendingTimers: f.timers.pendingCount(),
+      laneBlocked: true,
+    }, "scheduled wake");
+    globalThis.queueMicrotask = original;
+    while (wakes.length) wakes.shift()!();
+    await turns();
+    assertEquals(f.requests.length, 1);
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1), userMsg("m2", 2)], {
+      epoch: "e1",
+      seq: 9,
+    }, { version: { generation: 0, revision: 1 } });
+    assertEquals(tr.state.behind, false);
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "successor settled");
+  } finally {
+    globalThis.queueMicrotask = original;
+    f.stop();
+  }
+});
+
+Deno.test("superseded wake bailout reconciles after a replacement read has already settled behind", async () => {
+  const f = directFixture();
+  const tr = f.transcript;
+  const original = globalThis.queueMicrotask;
+  const wakes: VoidFunction[] = [];
+  try {
+    tr.temperature("screen");
+    await turns();
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 5,
+    });
+    tr.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 9 },
+    });
+    await turns();
+    globalThis.queueMicrotask = (run) => wakes.push(run);
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      supersededTranscript({
+        owner: { sessionID: "pilot" },
+        version: { generation: 0, revision: 1 },
+        clock: { epoch: "e1", seq: 9 },
+      }),
+    );
+    await turns();
+    assert(wakes.length > 0);
+    void tr.refetch();
+    await turns();
+    assertEquals(f.requests.length, 1);
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 8,
+    }, { version: { generation: 0, revision: 1 } });
+    globalThis.queueMicrotask = original;
+    while (wakes.length) wakes.shift()!();
+    await turns();
+    assertEquals(
+      f.requests.length,
+      0,
+      "retired wake must not duplicate its replacement",
+    );
+    assertEquals(tr.state.behind, true);
+    assert(
+      tr.state.newerMessages.kind === "waiting" &&
+        tr.state.newerMessages.reason === "retry",
+    );
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "superseded wake bailout");
+  } finally {
+    globalThis.queueMicrotask = original;
+    f.stop();
+  }
+});
+
+Deno.test("invalidation retires a queued supersession wake and preserves behind-screen recovery", async () => {
+  const f = directFixture();
+  const tr = f.transcript;
+  const original = globalThis.queueMicrotask;
+  const wakes: VoidFunction[] = [];
+  try {
+    tr.temperature("screen");
+    await turns();
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+      epoch: "e1",
+      seq: 5,
+    });
+    tr.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 9 },
+    });
+    await turns();
+    globalThis.queueMicrotask = (run) => wakes.push(run);
+    replyRequest(
+      f.connection.rpc,
+      f.requests.shift()!,
+      supersededTranscript({
+        owner: { sessionID: "pilot" },
+        version: { generation: 0, revision: 1 },
+        clock: { epoch: "e1", seq: 9 },
+      }),
+    );
+    await turns();
+    assert(wakes.length > 0);
+    tr.receive("server", {
+      t: "content",
+      sessionID: "pilot",
+      event: { op: "stream.reconcile" },
+    });
+    globalThis.queueMicrotask = original;
+    while (wakes.length) wakes.shift()!();
+    await turns();
+    assertEquals(f.requests.length, 0);
+    assertEquals(tr.state.behind, true);
+    assertEquals(tr.state.newerMessages.kind, "waiting");
+    assert(
+      tr.state.newerMessages.kind === "waiting" &&
+        tr.state.newerMessages.reason === "retry",
+    );
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "invalidated queued wake");
+    f.timers.advance(policy.retryms);
+    await turns();
+    assertEquals(f.requests.length, 1);
+    await f.reply(f.requests.shift()!, [userMsg("m1", 1), userMsg("m2", 2)], {
+      epoch: "e1",
+      seq: 9,
+    }, { version: { generation: 0, revision: 1 } });
+    assertEquals(tr.state.behind, false);
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "invalidated wake recovered");
+  } finally {
+    globalThis.queueMicrotask = original;
+    f.stop();
+  }
+});
+
+for (const source of ["page", "resume"] as const) {
+  Deno.test(`bailed ${source} follow-up microtask settles its lane wait after cooling`, async () => {
+    const f = directFixture();
+    const tr = f.transcript;
+    const original = globalThis.queueMicrotask;
+    const wakes: VoidFunction[] = [];
+    try {
+      tr.temperature("screen");
+      await turns();
+      await f.reply(f.requests.shift()!, [userMsg("m1", 1)], {
+        epoch: "e1",
+        seq: 5,
+      });
+      if (source === "resume") {
+        f.connection.resumingTranscript = () => true;
+        tr.receive("server", {
+          t: "welcome",
+          protocol: PROTOCOL_VERSION,
+          transcriptResume: true,
+          messages: policy,
+          requests: fixtureRequests(),
+          sidecar: {
+            version: "test",
+            build: "test",
+            instance: "inst-1",
+            harness: { kind: "test", version: "1", url: "" },
+          },
+        });
+      }
+      tr.receive("server", {
+        t: "content.head",
+        sessionID: "pilot",
+        clock: { epoch: "e1", seq: 9 },
+      });
+      await turns();
+      globalThis.queueMicrotask = (run) => wakes.push(run);
+      if (source === "resume") {
+        f.connection.resumingTranscript = () => false;
+        tr.receive("server", {
+          t: "transcript.resume",
+          sessionID: "pilot",
+          delta: {
+            from: {
+              clock: { epoch: "e1", seq: 5 },
+              version: { generation: 0, revision: 0 },
+            },
+            clock: { epoch: "e1", seq: 5 },
+            events: [],
+          },
+        });
+      } else {
+        tr.receive("server", {
+          t: "content.head",
+          sessionID: "pilot",
+          clock: { epoch: "e1", seq: 10 },
+        });
+        replyRequest(
+          f.connection.rpc,
+          f.requests.shift()!,
+          fixturePage("pilot", [userMsg("m1", 1)], undefined, undefined, {
+            epoch: "e1",
+            seq: 9,
+          }),
+        );
+      }
+      await turns();
+      assert(wakes.length > 0);
+      assertEquals(tr.state.newerMessages, { kind: "waiting", reason: "lane" });
+      tr.temperature("warm");
+      globalThis.queueMicrotask = original;
+      while (wakes.length) wakes.shift()!();
+      await turns();
+      assertEquals(tr.state.behind, true);
+      assertEquals(tr.state.newerMessages.kind, "idle");
+      assertEquals(f.requests.length, 0);
+      assertNewerMessagesInvariant(tr.state, {
+        inFlightReads: 0,
+        pendingTimers: f.timers.pendingCount(),
+      }, `bailed ${source} follow-up`);
+    } finally {
+      globalThis.queueMicrotask = original;
+      f.stop();
+    }
+  });
+}
+
+Deno.test("returning to warm content.head catches up through held preview and paints the final reply", async () => {
+  const f = directFixture();
+  const tr = f.transcript;
+  const first = userMsg("m1", 1);
+  const final: Message = {
+    id: "final",
+    sessionID: "pilot",
+    role: "assistant",
+    replyTo: "m1",
+    sourceOrder: 2,
+    time: { created: 2, completed: 3 },
+    agent: "build",
+    model: { provider: "test", model: "test" },
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    cost: 0,
+    interrupted: false,
+    parts: [{
+      kind: "text",
+      id: "final-text",
+      synthetic: false,
+      blocks: [{
+        b: "paragraph",
+        inline: [{ i: "text", text: "The final reply" }],
+      }],
+    }],
+  };
+  try {
+    tr.temperature("screen");
+    await turns();
+    await f.reply(f.requests.shift()!, [first], { epoch: "e1", seq: 5 });
+    tr.temperature("warm");
+    tr.receive("server", {
+      t: "content.head",
+      sessionID: "pilot",
+      clock: { epoch: "e1", seq: 9 },
+      messageID: "final",
+    });
+    const states: string[] = [];
+    const release = tr.subscribe((state) =>
+      states.push(
+        state.newerMessages.kind === "waiting"
+          ? `waiting:${state.newerMessages.reason}`
+          : state.newerMessages.kind,
+      )
+    );
+    tr.temperature("screen");
+    assert(states.includes("waiting:lane"));
+    await turns();
+    assertEquals(tr.state.newerMessages.kind, "loading");
+    const request = f.requests.shift()!;
+    tr.receive("server", {
+      t: "load.chunk",
+      request: request.ref,
+      epoch: f.connection.viewEpoch,
+      load: {
+        id: request.ref.key,
+        scope: { kind: "session-messages", sessionID: "pilot" },
+        boundary: { kind: "page", limit: MESSAGE_PAGE_SIZE },
+        generation: "pending",
+        revision: 0,
+        state: "loading",
+      },
+      data: {
+        kind: "message-page",
+        page: null,
+        held: { generation: 0, items: [first, final] },
+      },
+    });
+    assertEquals(tr.state.newerMessages.kind, "loading");
+    assertEquals(
+      tr.state.messageIDs,
+      ["m1"],
+      "clockless held rows cannot replace a clocked baseline",
+    );
+    await f.reply(request, [first, final], { epoch: "e1", seq: 9 });
+    assertEquals(tr.state.newerMessages.kind, "idle");
+    assertEquals(tr.state.behind, false);
+    assert(tr.state.messageIDs.includes("final"));
+    assert(
+      JSON.stringify(tr.state.messagesByID.final).includes("The final reply"),
+    );
+    assert(states.indexOf("waiting:lane") < states.indexOf("loading"));
+    assert(states.lastIndexOf("loading") < states.lastIndexOf("idle"));
+    assertNewerMessagesInvariant(tr.state, {
+      inFlightReads: 0,
+      pendingTimers: f.timers.pendingCount(),
+    }, "held final reply settled");
+    release();
+  } finally {
+    f.stop();
+  }
+});
+
+for (const trigger of ["wake", "prefetch", "harness", "head"] as const) {
+  Deno.test(`stale local resume clears at ${trigger} and catches up without its deadline`, async () => {
+    const f = makeFixture();
+    const target = { sidecarId: "server", sessionID: "pilot" };
+    const messages = [userMsg("m1", 1)];
+    try {
+      f.owner.setDemand({ sessions: [target], selected: target });
+      await turns();
+      await f.reply(f.requests.shift()!, messages, { epoch: "e1", seq: 5 });
+      const tr = f.owner.get(target)!;
+      if (trigger === "wake" || trigger === "prefetch") {
+        f.owner.setDemand({ sessions: [target] });
+      }
+      f.connection.resumingTranscript = () => true;
+      f.owner.receive("server", {
+        t: "welcome",
+        protocol: PROTOCOL_VERSION,
+        transcriptResume: true,
+        contentHead: true,
+        messages: policy,
+        requests: fixtureRequests(),
+        sidecar: {
+          version: "test",
+          build: "test",
+          instance: "inst-1",
+          harness: { kind: "test", version: "1", url: "" },
+        },
+      }, true);
+      f.owner.receive("server", {
+        t: "content.head",
+        sessionID: "pilot",
+        clock: { epoch: "e1", seq: 8 },
+        messageID: "m2",
+      }, true);
+      await turns();
+      assertEquals(f.requests.length, 0);
+      assertEquals(tr.state.newerMessages, {
+        kind: "waiting",
+        reason: "resume",
+      });
+      f.connection.resumingTranscript = () => false;
+      if (trigger === "wake") {
+        f.owner.setDemand({ sessions: [target], selected: target });
+      } else if (trigger === "prefetch") {
+        assert(tr.prefetchHead);
+        void tr.prefetchHead();
+      } else if (trigger === "harness") {
+        tr.receive("server", { t: "harness", state: "reconnecting" });
+        tr.receive("server", { t: "harness", state: "connected" });
+      } else {
+        tr.receive("server", {
+          t: "content.head",
+          sessionID: "pilot",
+          clock: { epoch: "e1", seq: 9 },
+          messageID: "m2",
+        });
+      }
+      await turns();
+      assertEquals(f.requests.length, 1);
+      assertEquals(tr.state.newerMessages.kind, "loading");
+      if (tr.state.temperature === "screen") {
+        assertNewerMessagesInvariant(tr.state, {
+          inFlightReads: 1,
+          pendingTimers: f.timers.pendingCount(),
+        }, `stale resume ${trigger} reading`);
+      }
+      await f.reply(f.requests.shift()!, [...messages, userMsg("m2", 2)], {
+        epoch: "e1",
+        seq: 9,
+      });
+      assertEquals(tr.state.behind, false);
+      assertEquals(tr.state.newerMessages.kind, "idle");
+      assert(tr.state.messageIDs.includes("m2"));
+      assertNewerMessagesInvariant(tr.state, {
+        inFlightReads: 0,
+        pendingTimers: f.timers.pendingCount(),
+      }, `stale resume ${trigger} settled`);
+    } finally {
+      f.stop();
+    }
+  });
+}
+
+Deno.test("isTranscriptResumingActive follows connection authority without inventing a resume", () => {
+  for (const local of [false, true]) {
+    for (const remote of [false, true, undefined]) {
+      assertEquals(
+        isTranscriptResumingActive(local, remote),
+        local && remote !== false,
+      );
+    }
+  }
+});
+
+Deno.test("reconcileSettledNewerMessages covers every settled decision and never idles an active behind screen", () => {
+  const retry = () => Promise.resolve();
+  const base: ReconcileSettledNewerInput = {
+    current: { kind: "loading" },
+    behind: true,
+    temperature: "screen",
+    selected: true,
+    refused: false,
+    deleted: false,
+    resuming: false,
+    hasPolicy: true,
+    policyWaitReason: "policy",
+    retryScheduled: false,
+    retryAttempt: 0,
+    retryCapped: false,
+    hasPageError: false,
+    retry,
+  };
+  const decide = (patch: Partial<ReconcileSettledNewerInput> = {}) =>
+    reconcileSettledNewerMessages({ ...base, ...patch });
+  assertEquals(decide(), { kind: "recover" });
+  for (const flag of ["refused", "deleted"] as const) {
+    assertEquals(decide({ [flag]: true }), { kind: "clear-behind" });
+    assertEquals(decide({ [flag]: true, behind: false }), {
+      kind: "set",
+      state: { kind: "idle" },
+    });
+  }
+  for (
+    const patch of [
+      { selected: false },
+      { behind: false },
+      { temperature: "warm" as const },
+      { temperature: "cold" as const },
+    ]
+  ) {
+    assertEquals(decide(patch), { kind: "set", state: { kind: "idle" } });
+  }
+  assertEquals(decide({ resuming: true }), {
+    kind: "set",
+    state: { kind: "waiting", reason: "resume" },
+  });
+  for (const reason of ["connection", "policy"] as const) {
+    assertEquals(decide({ hasPolicy: false, policyWaitReason: reason }), {
+      kind: "set",
+      state: { kind: "waiting", reason },
+    });
+  }
+  for (const patch of [{ retryCapped: true }, { hasPageError: true }]) {
+    assertEquals(decide(patch), {
+      kind: "set",
+      state: { kind: "failed", failure: undefined, retry },
+    });
+    const failure = failureValue(
+      new RequestFailure({
+        code: "read.failed",
+        retry: "none",
+        diagnosticID: "settled",
+      }),
+    );
+    assertEquals(
+      decide({ ...patch, current: { kind: "failed", failure, retry } }),
+      { kind: "set", state: { kind: "failed", failure, retry } },
+    );
+  }
+  for (const attempt of [0, 3]) {
+    assertEquals(decide({ retryScheduled: true, retryAttempt: attempt }), {
+      kind: "set",
+      state: {
+        kind: "waiting",
+        reason: "retry",
+        attempt: Math.max(1, attempt),
+      },
+    });
+  }
+});
 
 Deno.test("reconcileNewerPage pure rules cover every epoch, sequence, clockless, and mid-flight case", () => {
   const headE1Seq10 = {

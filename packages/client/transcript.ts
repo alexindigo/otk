@@ -822,6 +822,95 @@ export function decideScreenWake(input: {
   return "noop";
 }
 
+/** Fence the local resume flag against the connection's pending authority. */
+export function isTranscriptResumingActive(
+  localResuming: boolean,
+  connectionResuming: boolean | undefined,
+): boolean {
+  return localResuming && connectionResuming !== false;
+}
+
+export interface ReconcileSettledNewerInput {
+  current: NewerMessagesState;
+  behind: boolean;
+  temperature: Temperature;
+  selected: boolean;
+  refused: boolean;
+  deleted: boolean;
+  resuming: boolean;
+  hasPolicy: boolean;
+  policyWaitReason: NewerMessagesWaitReason;
+  retryScheduled: boolean;
+  retryAttempt: number;
+  retryCapped: boolean;
+  hasPageError: boolean;
+  retry: () => Promise<void>;
+}
+
+export type SettledNewerDecision =
+  | { kind: "set"; state: NewerMessagesState }
+  | { kind: "clear-behind" }
+  | { kind: "recover" };
+
+/** Reconcile only after all reads and queued wakes settle. A behind screen
+ * transcript must have an authentic wait/failure or request recovery, not idle. */
+export function reconcileSettledNewerMessages(
+  input: ReconcileSettledNewerInput,
+): SettledNewerDecision {
+  if (input.refused || input.deleted) {
+    return input.behind
+      ? { kind: "clear-behind" }
+      : { kind: "set", state: { kind: "idle" } };
+  }
+  if (!input.selected || !input.behind || input.temperature !== "screen") {
+    return { kind: "set", state: { kind: "idle" } };
+  }
+  if (input.resuming) {
+    return { kind: "set", state: { kind: "waiting", reason: "resume" } };
+  }
+  if (!input.hasPolicy) {
+    return {
+      kind: "set",
+      state: { kind: "waiting", reason: input.policyWaitReason },
+    };
+  }
+  if (input.retryCapped) {
+    return {
+      kind: "set",
+      state: {
+        kind: "failed",
+        failure: input.current.kind === "failed"
+          ? input.current.failure
+          : undefined,
+        retry: input.retry,
+      },
+    };
+  }
+  if (input.retryScheduled) {
+    return {
+      kind: "set",
+      state: {
+        kind: "waiting",
+        reason: "retry",
+        attempt: Math.max(1, input.retryAttempt),
+      },
+    };
+  }
+  if (input.hasPageError) {
+    return {
+      kind: "set",
+      state: {
+        kind: "failed",
+        failure: input.current.kind === "failed"
+          ? input.current.failure
+          : undefined,
+        retry: input.retry,
+      },
+    };
+  }
+  return { kind: "recover" };
+}
+
 /** Decide how a superseded transcript read settles so loading is never orphaned
  * without a successor and a populated transcript missing continuity or still
  * behind the server never silently freezes as "ready". */
@@ -1646,6 +1735,88 @@ export function createTranscript(
       ? "connection"
       : "policy";
   }
+  const hasNewestActivity = () => !!(fetching || newestRead || scheduledWake);
+
+  function sameNewerMessages(
+    a: NewerMessagesState,
+    b: NewerMessagesState,
+  ): boolean {
+    if (a.kind !== b.kind) return false;
+    if (a.kind === "waiting" && b.kind === "waiting") {
+      return a.reason === b.reason && a.attempt === b.attempt;
+    }
+    if (a.kind === "failed" && b.kind === "failed") {
+      return a.failure === b.failure;
+    }
+    return true;
+  }
+
+  function syncResuming(): boolean {
+    if (!resuming) return false;
+    const active = isTranscriptResumingActive(
+      resuming,
+      selected
+        ? connection(selected.sidecarId).resumingTranscript?.(
+          selected.sessionID,
+        )
+        : false,
+    );
+    if (!active) {
+      resuming = false;
+      clearResumeTimer();
+    }
+    return resuming;
+  }
+
+  function reconcileSettledNewer(): void {
+    if (hasNewestActivity()) return;
+    const refusal = selected ? verdicts?.refused(selected) : undefined;
+    const deleted =
+      !!(selected && entry(selected.sidecarId, selected.sessionID)?.deleted);
+    const decision = reconcileSettledNewerMessages({
+      current: state.newerMessages,
+      behind: state.behind,
+      temperature: state.temperature,
+      selected: !!selected,
+      refused: refusal !== undefined,
+      deleted,
+      resuming: syncResuming(),
+      hasPolicy: !!policy(),
+      policyWaitReason: policyWaitReason(),
+      retryScheduled: retry !== undefined,
+      retryAttempt,
+      retryCapped: newerRetryCapped,
+      hasPageError: hasNewestPageError(),
+      retry: retryNewer,
+    });
+    if (decision.kind === "clear-behind") {
+      serverHead = undefined;
+      newerRetryCapped = false;
+      setState((draft) => {
+        draft.serverHead = undefined;
+        draft.behind = false;
+        applyNewerMessages(draft, { kind: "idle" });
+        if (refusal !== undefined) {
+          draft.loading = false;
+          draft.continuity = "missing";
+          draft.load = undefined;
+          draft.pageError = draft.error = refusal;
+        }
+      });
+      return;
+    }
+    if (decision.kind === "recover") {
+      schedule(recoverNewest, false);
+      return;
+    }
+    if (
+      decision.state.kind === "waiting" && decision.state.reason === "resume" &&
+      resumeTimer === undefined
+    ) armResumeTimer();
+    if (!sameNewerMessages(state.newerMessages, decision.state)) {
+      setState((draft) => applyNewerMessages(draft, decision.state));
+    }
+  }
   // Earlier reads can overlap live changes, including removals of bodies yet
   // to be acquired. Keep only bounded clocked identity evidence, not bodies.
   const mutations = new Map<
@@ -1908,7 +2079,10 @@ export function createTranscript(
       if (
         !current(lifetime, request) || !selected || fetching ||
         !observedWitness || !witnessAdvanced(observedWitness, consumed)
-      ) return;
+      ) {
+        reconcileSettledNewer();
+        return;
+      }
       void reacquireNewest("resync").then(() => {
         if (
           lifetime === generation && !fetching && !missing && !scheduledWake
@@ -2084,8 +2258,14 @@ export function createTranscript(
     if (
       !selected || state.temperature === "cold" ||
       verdicts?.refused(selected) !== undefined
-    ) return;
-    if (retry !== undefined && !immediate) return;
+    ) {
+      reconcileSettledNewer();
+      return;
+    }
+    if (retry !== undefined && !immediate) {
+      reconcileSettledNewer();
+      return;
+    }
     const settings = policy();
     if (!settings) {
       if (state.behind) {
@@ -2145,6 +2325,7 @@ export function createTranscript(
       }
     });
     schedule();
+    reconcileSettledNewer();
   }
   function failNewest(error: unknown, label: string, automatic = false): void {
     const disposition = handleReadFailure(error, label, automatic);
@@ -2209,6 +2390,7 @@ export function createTranscript(
     controller?.abort();
     retirePaging();
     newestRead = undefined;
+    scheduledWake = undefined;
     boundaryRead = undefined;
     fetching = false;
     readAdmitted = false;
@@ -2223,6 +2405,7 @@ export function createTranscript(
       publishGaps(draft);
     });
     schedule();
+    reconcileSettledNewer();
   };
   const accept = (frame: ClockedContent): boolean => {
     const next = advanceContiguousClock(clock, frame.clock);
@@ -2502,11 +2685,17 @@ export function createTranscript(
           };
           if (
             request === load && state.behind &&
-            state.temperature === "screen" && !fetching && !missing && !resuming
+            state.temperature === "screen" && !fetching && !missing &&
+            !syncResuming()
           ) {
-            void reacquireNewest("catchup").finally(finish);
+            if (newestRead === pending) newestRead = undefined;
+            void reacquireNewest("catchup").finally(() => {
+              finish();
+              reconcileSettledNewer();
+            });
           } else {
             finish();
+            reconcileSettledNewer();
           }
         });
       } else {
@@ -2530,14 +2719,12 @@ export function createTranscript(
     cause: NewestCause,
     retryRecovery = false,
   ) => {
-    if (!selected) return;
+    if (!selected) {
+      reconcileSettledNewer();
+      return;
+    }
     if (!policy()) {
-      if (state.behind) {
-        const reason = policyWaitReason();
-        setState((draft) => {
-          applyNewerMessages(draft, { kind: "waiting", reason });
-        });
-      }
+      reconcileSettledNewer();
       return;
     }
     cancelReadRetry();
@@ -2664,7 +2851,10 @@ export function createTranscript(
             headAtSend = serverHead;
             headVersionAtSend = headVersion;
             readStage("reading", progressGeneration);
-            if (trackNewer && current(id, request)) {
+            if (
+              (trackNewer || (!keepCappedFailed && state.behind)) &&
+              current(id, request)
+            ) {
               setState((draft) => {
                 applyNewerMessages(draft, { kind: "loading" });
               });
@@ -2796,7 +2986,9 @@ export function createTranscript(
         // A replaced read never reaches this lifetime's failure path.
         failNewest(error, "Loading messages");
       } finally {
+        const wasCurrent = newestRead === tracked;
         settleNewest();
+        if (wasCurrent && !hasNewestActivity()) reconcileSettledNewer();
       }
     })();
     return await run;
@@ -2953,14 +3145,29 @@ export function createTranscript(
       state.behind && state.temperature === "screen" && !fetching && !missing
     ) {
       const request = load;
+      const deferred = Promise.withResolvers<void>();
+      const pending = newestRead = deferred.promise;
       queueMicrotask(() => {
+        const finish = () => {
+          if (newestRead === pending) newestRead = undefined;
+          deferred.resolve();
+        };
         if (
           request === load && state.behind && state.temperature === "screen" &&
-          !fetching && !missing && !resuming
+          !fetching && !missing && !syncResuming()
         ) {
-          void reacquireNewest("catchup");
+          if (newestRead === pending) newestRead = undefined;
+          void reacquireNewest("catchup").finally(() => {
+            finish();
+            reconcileSettledNewer();
+          });
+        } else {
+          finish();
+          reconcileSettledNewer();
         }
       });
+    } else if (state.behind) {
+      reconcileSettledNewer();
     }
     refreshAttention();
     connection(target.sidecarId).firstPage?.(target.sessionID)();
@@ -3467,10 +3674,11 @@ export function createTranscript(
       const retentionChanged = retainedWindow !== retained;
       retainedWindow = retained;
       const wakeScreen = (selectedNow: boolean) => {
+        const activeResuming = syncResuming();
         const action = decideScreenWake({
           selectedNow,
-          resuming,
-          fetching: fetching || !!newestRead,
+          resuming: activeResuming,
+          fetching: hasNewestActivity(),
           retryScheduled: retry !== undefined,
           hasPendingRecovery: !!pendingRecovery,
           missing,
@@ -3481,7 +3689,11 @@ export function createTranscript(
         switch (action) {
           case "wait-resume":
             if (resumeTimer === undefined) armResumeTimer();
-            if (state.behind && state.newerMessages.kind !== "waiting") {
+            if (
+              state.behind &&
+              (state.newerMessages.kind !== "waiting" ||
+                state.newerMessages.reason !== "resume")
+            ) {
               setState((draft) => {
                 applyNewerMessages(draft, {
                   kind: "waiting",
@@ -3510,6 +3722,7 @@ export function createTranscript(
             void reacquireNewest("recovery");
             return;
           case "noop":
+            reconcileSettledNewer();
             return;
         }
       };
@@ -3552,6 +3765,7 @@ export function createTranscript(
         } else {
           retireReadNotice();
           retireAttention();
+          reconcileSettledNewer();
         }
         trim();
         reserve();
@@ -3728,7 +3942,7 @@ export function createTranscript(
     prefetchHead() {
       if (
         !selected || state.temperature !== "warm" || !state.behind ||
-        fetching || missing || resuming
+        fetching || missing || syncResuming()
       ) return Promise.resolve();
       return reacquireNewest("prefetch");
     },
@@ -3767,7 +3981,7 @@ export function createTranscript(
               schedule(pendingRecovery, true);
             } else if (
               state.behind && state.temperature === "screen" && !fetching &&
-              !resuming && !hasNewestPageError()
+              !syncResuming() && !hasNewestPageError()
             ) {
               void reacquireNewest("catchup");
             }
@@ -3971,6 +4185,7 @@ export function createTranscript(
       }
       if (frame.t === "content.head") {
         if (frame.sessionID !== selected.sessionID) return;
+        syncResuming();
         const nextHead: TranscriptServerHead = {
           ...(frame.clock ? { clock: frame.clock } : {}),
           ...(frame.messageID ? { messageID: frame.messageID } : {}),
@@ -4030,6 +4245,8 @@ export function createTranscript(
             retryAttempt = 0;
             newerRetryCapped = false;
             void reacquireNewest("catchup");
+          } else {
+            reconcileSettledNewer();
           }
         }
         return;

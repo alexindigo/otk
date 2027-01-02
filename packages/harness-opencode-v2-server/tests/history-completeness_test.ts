@@ -23,10 +23,58 @@ import {
 import { factsFrom, scalarMessage } from "../transcript-reads.ts";
 import { readNativeTranscriptHead } from "../native-transcript-position.ts";
 import { requestFailureFacts } from "../request-failure.ts";
+import { shouldSkipUnchangedHistoryPoint } from "../transcript.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { hostedTranscript } from "./hosted-transcript-fixture.ts";
 
 const sessionID = "opcv2-ses_history";
+
+Deno.test("shouldSkipUnchangedHistoryPoint preserves forced repairs, targets, deferred points and scalar completeness", () => {
+  const witness = { id: "anchor", seq: 2, updated: 100 };
+  const base = {
+    point: "anchor",
+    witness,
+    current: witness,
+    explicitTarget: false,
+    deferred: false,
+    forced: false,
+    fromCheckpoint: false,
+  };
+  for (const fromCheckpoint of [false, true]) {
+    for (const forced of [false, true]) {
+      for (const explicitTarget of [false, true]) {
+        for (const deferred of [false, true]) {
+          assertEquals(
+            shouldSkipUnchangedHistoryPoint({
+              ...base,
+              fromCheckpoint,
+              forced,
+              explicitTarget,
+              deferred,
+            }),
+            fromCheckpoint || !(forced || explicitTarget || deferred),
+          );
+        }
+      }
+    }
+  }
+  for (
+    const current of [
+      undefined,
+      { id: "other", seq: 2, updated: 100 },
+      { id: "anchor", updated: 100 },
+      { id: "anchor", seq: 2 },
+      { id: "anchor", seq: 3, updated: 100 },
+      { id: "anchor", seq: 2, updated: 101 },
+    ]
+  ) {
+    assertEquals(shouldSkipUnchangedHistoryPoint({ ...base, current }), false);
+    assertEquals(
+      shouldSkipUnchangedHistoryPoint({ ...base, witness: current }),
+      false,
+    );
+  }
+});
 const policy: MessagePolicy = {
   bridgepages: 4,
   prefetchms: 1000,
@@ -210,6 +258,60 @@ function useHead(
 ) {
   x.transcript.options.head = () => Promise.resolve(head());
 }
+
+for (const mode of ["normal", "forced", "targeted", "mutated"] as const) {
+  Deno.test(`history anchor ${mode}: only normal unchanged scans skip old idle publication`, async () => {
+    const x = fixture();
+    x.rows.push({
+      id: "msg_idle_old",
+      type: "idle",
+      outcome: "succeeded",
+      time: { created: 2 },
+    });
+    let updated = 100;
+    x.transcript.options.head = ({ messageID }) => {
+      const row = messageID
+        ? x.rows.find((row) => row.id === messageID)!
+        : x.rows.at(-1)!;
+      return Promise.resolve({
+        id: row.id,
+        seq: x.rows.indexOf(row) + 1,
+        updated: row.id === "msg_idle_old" ? updated : 200,
+      });
+    };
+    try {
+      x.projection.reset((await x.transcript.page(sessionID)).items);
+      await x.transcript.check(sessionID);
+      x.gets.length = 0;
+      const capture = x.transcript.replay.capture(sessionID);
+      x.rows.push(prompt("msg_prompt_new", 3));
+      if (mode === "mutated") updated++;
+      if (mode === "forced" || mode === "targeted") {
+        await x.transcript.event({
+          type: "session.message.content.updated",
+          data: {
+            sessionID: "ses_history",
+            ...(mode === "targeted" ? { messageID: "msg_idle_old" } : {}),
+          },
+        });
+      }
+      await x.transcript.check(sessionID);
+      assertEquals(x.gets.includes("msg_idle_old"), mode !== "normal");
+      assert(x.projection.state.messageIDs.includes("msg_prompt_new"));
+      const delta = capture.seal();
+      capture.release();
+      assertEquals(
+        delta.events.some(({ event }) =>
+          event.op === "message.upsert" && event.message.id === "msg_idle_old"
+        ),
+        mode !== "normal",
+      );
+    } finally {
+      await x.transcript.stop();
+    }
+  });
+}
+
 test("native head is a keyed scalar witness and respects a staged boundary", async function witness() {
   const path = `${await tempDir("v2-history-witness-")}/native.db`;
   const db = new DatabaseSync(path);

@@ -72,6 +72,7 @@ import {
   collapseBridgedContentEvents,
   collapseLiveContentEvent,
   contentEventMessageID,
+  formatContentDeliveryReason,
   invalidateStaleCollapsedParts,
   isPromptAdmissionMethod,
   isPromptContinuationMethod,
@@ -931,6 +932,8 @@ export class Connections {
     };
     let fullDelivered = 0;
     let headDelivered = 0;
+    const headReasons: ("unarmed" | "gap-unbridgeable" | "outbox-overflow")[] =
+      [];
     for (const c of this.#connections) {
       if (
         !c.welcomed || !c.open() ||
@@ -1018,6 +1021,7 @@ export class Connections {
               )
               : undefined;
             if (bridge === undefined) {
+              headReasons.push("gap-unbridgeable");
               markHead(c);
               headDelivered++;
               continue;
@@ -1035,6 +1039,7 @@ export class Connections {
             }
             batch.push(ensureCollapsed(c));
             if (!c.outbox.orderedBatch(orderedKey, batch)) {
+              headReasons.push("outbox-overflow");
               markHead(c);
               headDelivered++;
               continue;
@@ -1052,6 +1057,7 @@ export class Connections {
               ? undefined
               : canCompactUnclockedOrdered(event);
             if (!c.outbox.ordered(orderedKey, serialized, compactKey)) {
+              headReasons.push("outbox-overflow");
               markHead(c);
               headDelivered++;
               continue;
@@ -1067,6 +1073,7 @@ export class Connections {
           }
         }
       } else {
+        headReasons.push("unarmed");
         markHead(c);
         headDelivered++;
       }
@@ -1074,12 +1081,18 @@ export class Connections {
     if (clock && !attention) {
       this.#journal.record(sessionID, clock, resolveCollapsed());
     }
-    this.promptResponses.observeContent(
+    const observation = this.promptResponses.observeContent(
       sessionID,
       event,
       this.index.getMetadata(sessionID)?.status,
       clock,
     );
+    const deliveryReason = formatContentDeliveryReason({
+      headRecipients: headDelivered,
+      headReasons,
+      lastRetireReason: this.promptResponses.lastRetireReason(sessionID),
+      observation,
+    });
     const totalDelivered = fullDelivered + headDelivered;
     const deliveredTier = resolveDeliveryTier(fullDelivered, headDelivered);
     this.contentDelivery.record({
@@ -1091,6 +1104,7 @@ export class Connections {
       ...(deliveredTier ? { tier: deliveredTier } : {}),
       fullRecipients: fullDelivered,
       headRecipients: headDelivered,
+      ...(deliveryReason ? { reason: deliveryReason } : {}),
       ...(event.op === "message.upsert" ? { messageID: event.message.id } : {}),
     });
   }
