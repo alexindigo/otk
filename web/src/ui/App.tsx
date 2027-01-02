@@ -3,6 +3,7 @@ import { parseJson } from "@otk/json";
 import { apiBase } from "@otk/client";
 import { Shell, type ThemeEngine } from "@otk/ui";
 import { clientRequestPolicyFrom } from "@otk/protocol";
+import { pluginModuleLoader } from "../plugin-module-loader.ts";
 export default function App(props: { theme: ThemeEngine }) {
   const bootstrap = document.getElementById("otk-bootstrap")?.textContent;
   const boot = bootstrap ? parseJson<Record<string, unknown>>(bootstrap) : {};
@@ -14,6 +15,7 @@ export default function App(props: { theme: ThemeEngine }) {
       policy={policy}
       build={typeof boot.build === "string" ? boot.build : undefined}
       legacyTextSize={boot.legacyTextSize}
+      pluginModuleLoader={pluginModuleLoader}
     />
   );
 }

@@ -29,13 +29,18 @@ export default function RightPanel(props: {
   collapseToggle?: Element;
   ready: boolean;
   controlsReady: boolean;
+  viewLoading?: (viewId: string) => boolean;
   supports(capability: CapabilityName): boolean;
   onLayout(patch: Partial<Preferences["shellLayout"]>): Promise<void>;
 }): import("solid-js").Element {
   const registry = useUiRegistries().panels;
   const views = createMemo(() => registry.available(props.supports));
+  const loading = () =>
+    !views().some((v) => v.id === props.layout.rightView) &&
+    props.viewLoading?.(props.layout.rightView ?? "") === true;
   const active = createMemo(() =>
-    views().find((v) => v.id === props.layout.rightView) ?? views()[0]
+    views().find((v) => v.id === props.layout.rightView) ??
+      (loading() ? undefined : views()[0])
   );
   const report = useOperationReporter();
   const fail = (cause: unknown) =>
@@ -141,7 +146,13 @@ export default function RightPanel(props: {
             <Show
               when={!props.layout.rightCollapsed && active()}
               keyed
-              fallback={<PaneState message="No available views." />}
+              fallback={
+                <PaneState
+                  message={loading()
+                    ? "Loading panel..."
+                    : "No available views."}
+                />
+              }
             >
               {(view) => (
                 <section

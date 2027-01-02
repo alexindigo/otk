@@ -23,6 +23,15 @@ export function BabyIcon() {
   );
 }
 export const pluginIcons = { baby: BabyIcon };
+import PluginSvgIcon from "./PluginSvgIcon.tsx";
+
+/** Approved SVG bytes borrow the same foreground as built-in artwork. */
+export function PluginPanelIcon(props: { name: string; dataUri?: string }) {
+  const builtin = pluginIcons[props.name as keyof typeof pluginIcons];
+  return props.dataUri
+    ? <PluginSvgIcon dataUri={props.dataUri} />
+    : builtin?.();
+}
 
 export function ServerIcon() {
   return (

@@ -89,6 +89,7 @@ export class SurfaceRegistry<
   T extends { id: string; capability?: CapabilityName },
 > {
   #items = new Map<string, T>();
+  #providers = new Set<() => readonly T[]>();
   register(definition: T): void {
     if (this.#items.has(definition.id)) {
       throw new Error(`Duplicate surface: ${definition.id}`);
@@ -96,8 +97,20 @@ export class SurfaceRegistry<
     this.#items.set(definition.id, definition);
   }
   available(supports: (capability: CapabilityName) => boolean): T[] {
-    return [...this.#items.values()].filter((item) =>
+    const items = new Map(this.#items);
+    for (const provider of this.#providers) {
+      for (const item of provider()) {
+        if (!items.has(item.id)) items.set(item.id, item);
+      }
+    }
+    return [...items.values()].filter((item) =>
       !item.capability || supports(item.capability)
     );
+  }
+  contribute(provider: () => readonly T[]): () => void {
+    this.#providers.add(provider);
+    return () => {
+      this.#providers.delete(provider);
+    };
   }
 }

@@ -1,0 +1,8 @@
+/* SPDX-License-Identifier: LGPL-3.0-only */
+.otk-plugin-panel-host {
+  min-inline-size: 0;
+  min-block-size: 0;
+}
+.otk-plugin-panel-root {
+  min-inline-size: 0;
+}

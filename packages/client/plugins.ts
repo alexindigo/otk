@@ -6,6 +6,7 @@ import {
   type PluginControlDecl,
   type PluginControlReceipt,
   type PluginControlState,
+  type PluginPanelSummary,
   type PluginPolicyReceipt,
   type PluginsFrame,
   type PluginSource,
@@ -15,6 +16,7 @@ import {
 import type { SidecarConnection } from "./connection.ts";
 import { durableChoices } from "./publish-intent.ts";
 import { createState, type StateFactory } from "./state.ts";
+import { RequestFailure } from "./failures.ts";
 
 export type PluginCatalogState =
   | { tag: "unsupported" | "loading" }
@@ -25,6 +27,51 @@ export interface PluginControlView extends PluginControlState {
   requested?: boolean;
 }
 export type PluginSettingView = PluginSummary & { requested?: boolean };
+export interface PluginPanelView extends PluginPanelSummary {
+  source: PluginSource;
+  pluginId: string;
+  digest: string;
+  clientEntry: string;
+  panelKey: string;
+}
+/** Resolve against the owning sidecar, retaining any reverse-proxy path prefix. */
+export function pluginAssetUrl(
+  api: URL,
+  source: PluginSource,
+  pluginId: string,
+  digest: string,
+  path: string,
+): string {
+  if (
+    !/^[a-z0-9][a-z0-9-]{0,63}$/.test(pluginId) ||
+    !/^[a-f0-9]{64}$/.test(digest) ||
+    !path || /[\\\0:%?#]/.test(path) ||
+    path.split("/").some((part) => !part || part === "." || part === "..")
+  ) throw new TypeError("Invalid plugin asset");
+  return new URL(
+    `plugins/${source}/${pluginId}/${digest}/${
+      path.split("/").map(encodeURIComponent).join("/")
+    }`,
+    api,
+  ).href;
+}
+export function pluginPanels(
+  catalog: PluginCatalogSnapshot,
+): PluginPanelView[] {
+  return catalog.plugins.flatMap((plugin) =>
+    !plugin.enabled || plugin.paused || plugin.approvalExpired ||
+      !plugin.digest || !plugin.clientEntry
+      ? []
+      : (plugin.panels ?? []).map((panel) => ({
+        ...panel,
+        source: plugin.source,
+        pluginId: plugin.pluginId,
+        digest: plugin.digest!,
+        clientEntry: plugin.clientEntry!,
+        panelKey: `plugin:${plugin.pluginId}:${panel.id}`,
+      }))
+  );
+}
 export type PluginDataChange = Extract<PluginsFrame, { t: "plugins.data" }> | {
   t: "reconnect";
 };
@@ -40,6 +87,14 @@ type Choice =
 export interface Plugins {
   readonly catalog: PluginCatalogState;
   settings(): readonly PluginSettingView[];
+  panels(): readonly PluginPanelView[];
+  callPanel(
+    source: PluginSource,
+    pluginId: string,
+    method: string,
+    params?: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown>;
   fileRendererFor(nameOrPath: string): EffectiveFileRenderer | undefined;
   controls(sessionID: string): readonly PluginControlView[];
   chooseControl(input: Omit<PluginControlReceipt, "revision">): void;
@@ -257,6 +312,28 @@ export function createPlugins(o: {
   return {
     get catalog() {
       return state.state.catalog;
+    },
+    panels() {
+      const current = state.state.catalog;
+      return current.tag === "ready" ? pluginPanels(current.value) : [];
+    },
+    async callPanel(source, pluginId, method, params, signal) {
+      try {
+        return (await connection.rpc.call("plugins.panel.call", {
+          source,
+          pluginId,
+          method,
+          params,
+        }, {
+          presentation: "feature-owned",
+          signal,
+        })).value;
+      } catch (cause) {
+        if (cause instanceof RequestFailure) {
+          throw new Error(cause.failure.facts?.reason ?? cause.message);
+        }
+        throw cause;
+      }
     },
     fileRendererFor(nameOrPath) {
       const current = state.state.catalog;
