@@ -76,6 +76,7 @@ function publisher(id: string, createID = id) {
       version: "1",
       start: (target) => {
         sink = target;
+        target.connection?.("connected");
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),

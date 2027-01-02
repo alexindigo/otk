@@ -301,7 +301,7 @@ export function register(
         state: retained ? "loading" : "complete",
       },
     };
-    if (!retained) lists.set(key, result);
+    if (!retained) lists.set(acquired.key, result);
     return result;
   };
   rpc.register("sessions.list", {

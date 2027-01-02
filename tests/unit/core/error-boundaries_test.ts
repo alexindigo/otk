@@ -32,7 +32,10 @@ function backend(get: (id: string) => never = () => {
     core: {
       kind: "error-boundary",
       version: "1",
-      start: async () => {},
+      start: (sink) => {
+        sink.connection?.("connected");
+        return Promise.resolve();
+      },
       stop: async () => {},
       subscriptions() {},
       getSession: get,

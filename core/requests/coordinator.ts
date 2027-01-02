@@ -142,12 +142,14 @@ const terminal = (record: RequestRecord) =>
   ["succeeded", "failed", "released"].includes(record.state);
 const reloadable = (policy: Entry["policy"]) =>
   policy.kind === "read" || policy.kind === "lease";
-function parkedResumeEdge(
+export function parkedResumeEdge(
   kind: Entry["policy"]["kind"],
   readable: number,
   ready: number,
 ): number {
-  return kind === "read" ? Math.max(readable, ready) : ready;
+  return kind === "read" || kind === "prepared-local"
+    ? Math.max(readable, ready)
+    : ready;
 }
 const scheduledRead = (
   policy: Entry["policy"],
@@ -396,7 +398,7 @@ export class RequestCoordinator {
     if (terminal(entry.record)) return;
     const parked = entry.parked;
     if (!parked) return;
-    if (parked.native) {
+    if (parked.native || entry.record.dispatched_at === null) {
       const failure = this.options.registry.nativeUnavailable(parked.harnessID);
       if (failure) {
         this.#settleParked(entry, failure);
@@ -422,8 +424,8 @@ export class RequestCoordinator {
   }
   /** Publish a definite no-dispatch result before the failed owner is retired. */
   settleNativeUnavailable(harnessID: string): void {
-    for (const entry of this.#parked.get(harnessID) ?? []) {
-      if (entry.parked?.native) this.#resumeParked(entry);
+    for (const entry of [...(this.#parked.get(harnessID) ?? [])]) {
+      this.#resumeParked(entry);
     }
   }
   #resume(entry: Entry, afterWake = false): void {

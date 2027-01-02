@@ -140,19 +140,19 @@ test("the same parked transcript read returns at the readable edge before start 
     assert(waiting.t === "request.progress");
     assert(coordinator);
     await coordinator.idle();
-    assertEquals(reads.length, 1);
+    assertEquals(reads.length, 0);
     readable = true;
     report.status({ state: "connected" });
     await coordinator.idle();
     assertEquals(
       reads.length,
-      2,
+      1,
       "the readable edge replays the parked intent",
     );
     assertEquals(instances.default.status, "starting");
     assertEquals(instances.default.nativeReady, false);
     assertEquals(readyEffects, []);
-    assertEquals(reads, ["foreground", "foreground"]);
+    assertEquals(reads, ["foreground"]);
     assert(JSON.stringify(await parked).includes("readable-body"));
     assert(
       client.frames.some((frame) =>
