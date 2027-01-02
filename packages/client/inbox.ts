@@ -984,7 +984,13 @@ export function createInbox(
     }
   };
   const answerTasks = (scope: string, tasks?: TaskRecord[]) => {
-    const leaf = deleteCanonicalTaskAnswer(
+    const leaf = resolveDirectory(scope);
+    const existingIDs = new Set(
+      (liveProjectTasks.get(leaf) ?? projectTasks.get(leaf) ?? []).map((t) =>
+        t.id
+      ),
+    );
+    deleteCanonicalTaskAnswer(
       retainedTaskAnswers,
       scope,
       resolveDirectory,
@@ -994,7 +1000,8 @@ export function createInbox(
       scope,
       tasks ??
         current.inbox.tasks.filter((task) =>
-          resolveDirectory(task.directory) === leaf
+          resolveDirectory(task.directory) === leaf ||
+          existingIDs.has(task.id)
         ),
       resolveDirectory,
     );

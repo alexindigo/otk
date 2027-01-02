@@ -1759,3 +1759,101 @@ Deno.test("2.471: 3-way baseline taskDirectory, scoped inbox.patch, targeted tas
     inbox.stop();
   }
 });
+
+Deno.test("2.471: answerTasks retains admitted cross-directory tasks across inbox.patch without leaking un-admitted sibling tasks", () => {
+  const activeScope = "/projA";
+  const taskA: TaskRecord = {
+    id: "t-a",
+    directory: "/projA",
+    name: "Local A",
+    order: 0,
+    sessions: ["sa"],
+  };
+  const taskB: TaskRecord = {
+    id: "t-b-admitted",
+    directory: "/projB",
+    name: "Admitted Cross-Dir B",
+    order: 1,
+    sessions: ["sb-admitted"],
+  };
+  const taskC: TaskRecord = {
+    id: "t-c-sibling",
+    directory: "/projB",
+    name: "Un-admitted Sibling C",
+    order: 2,
+    sessions: ["sc-sibling"],
+  };
+  const inbox = createInboxReplica(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 1,
+    undefined,
+    () => activeScope,
+  );
+  try {
+    // Seed un-admitted sibling /projB taskC before live /projA baseline.
+    inbox.seedProjects!([{ directory: "/projB", tasks: [taskC] }]);
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), [
+      "t-c-sibling",
+    ]);
+
+    // 1. Scoped baseline for /projA delivers local taskA + admitted cross-directory taskB.
+    // Un-admitted sibling taskC stays in current.inbox.tasks and /projB, NOT /projA.
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 1,
+      taskDirectory: "/projA",
+      generation: "g-cross",
+      revision: 0,
+      taskRevision: 1,
+      inbox: {
+        ...snapshot(),
+        tasks: [taskA, taskB],
+      },
+    });
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), [
+      "t-a",
+      "t-b-admitted",
+    ]);
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), [
+      "t-c-sibling",
+    ]);
+
+    // 2. Patch updating taskA retains admitted cross-directory taskB and excludes taskC.
+    const taskAUpdated: TaskRecord = { ...taskA, name: "Local A Updated" };
+    inbox.receive({
+      t: "inbox.patch",
+      generation: "g-cross",
+      from: 0,
+      revision: 1,
+      taskRevision: 2,
+      ops: [{ op: "task.upsert", task: taskAUpdated }],
+    });
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), [
+      "t-a",
+      "t-b-admitted",
+    ]);
+    assertEquals(inbox.projectTasks("/projA")?.[0]?.name, "Local A Updated");
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), [
+      "t-c-sibling",
+    ]);
+
+    // 3. Removing admitted taskB via task.remove removes it from /projA's answer;
+    // un-admitted sibling taskC still does not leak into /projA.
+    inbox.receive({
+      t: "inbox.patch",
+      generation: "g-cross",
+      from: 1,
+      revision: 2,
+      taskRevision: 3,
+      ops: [{ op: "task.remove", id: "t-b-admitted" }],
+    });
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), ["t-a"]);
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), [
+      "t-c-sibling",
+    ]);
+  } finally {
+    inbox.stop();
+  }
+});
