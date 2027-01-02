@@ -9,6 +9,7 @@ import { entityKey, sessionAncestors, taskEntityID } from "@otk/protocol";
 import type { InboxStatus, OperationAttention } from "./inbox.ts";
 import {
   createEntityStateStore,
+  entityLamp,
   type EntityStateStore,
 } from "./entity-state.ts";
 import { publishedTaskGroups, type TabGroup } from "./tab-groups.ts";
@@ -98,7 +99,7 @@ export function createTrail() {
       const verdict = stale
         ? undefined
         : entities.get(entityKey("session", id));
-      const status = verdict?.state ?? "none";
+      const status = entityLamp(verdict).state;
       const dependencies = verdict?.dependencies;
       const unsentDrafts = verdict?.unsentDrafts;
       const previous = before[depth];

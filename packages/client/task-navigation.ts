@@ -18,8 +18,8 @@ import {
   type SessionMapSession,
 } from "./tabs.ts";
 import {
+  entityLamp,
   type EntityStateStore,
-  entityWorking,
   sessionEvidence,
 } from "./entity-state.ts";
 import type { OpenedMark } from "./inbox.ts";
@@ -586,7 +586,7 @@ export function createTaskNavigation(
       ? [{
         id: pending.id,
         title: "New session",
-        lamp: { state: pendingEntity?.state ?? "none" },
+        lamp: entityLamp(pendingEntity),
         dependencies: pendingEntity?.dependencies,
         unsentDrafts: pendingEntity?.unsentDrafts,
         required: true,
@@ -673,8 +673,6 @@ export function createTaskNavigation(
       // Retain last-known attention for fitting across a disconnected gap;
       // do not paint a live lamp while the replica is stale.
       const entity = entities?.get(entityKey("session", id));
-      const state = stale ? "none" : entity?.state ?? "none";
-      const working = !stale && entityWorking(entity);
       return {
         id,
         title: sessionTitle(
@@ -682,7 +680,7 @@ export function createTaskNavigation(
           entry(id)?.title ?? record(id)?.title ??
             sources?.title?.(location, id),
         ),
-        lamp: working ? { state, working: true } : { state },
+        lamp: entityLamp(stale ? undefined : entity),
         dependencies: stale ? undefined : entity?.dependencies,
         unsentDrafts: stale ? undefined : entity?.unsentDrafts,
         required: entityRequiresVisibility(entity),

@@ -13,7 +13,11 @@ import {
   createEntityStateStore,
   createTabs,
   createTaskNavigation,
+  effectiveLampState,
+  entityLabel,
+  entityLamp,
   entityWorking,
+  lamp,
   lampRunning,
   presentedEntity,
 } from "@otk/client";
@@ -310,6 +314,277 @@ Deno.test("createTabs and createTaskNavigation propagate lamp.working reactively
     assertEquals(tabs.taskTabs()[0].lamp, { state: "finished" });
     assertEquals(tabs.discovered()?.lamp, { state: "blocked" });
     assertEquals(nav.current().crumbs[0].lamp, { state: "finished" });
+  } finally {
+    tabs.stop();
+    store.stop();
+  }
+});
+
+Deno.test("effectiveLampState promotes neutral running entities to working and preserves all other states", () => {
+  assertEquals(effectiveLampState("none", true), "working");
+  assertEquals(effectiveLampState("blocked", true), "blocked");
+  assertEquals(effectiveLampState("finished", true), "finished");
+  assertEquals(effectiveLampState("dependencies", true), "dependencies");
+  assertEquals(effectiveLampState("working", true), "working");
+
+  for (
+    const state of [
+      "blocked",
+      "working",
+      "finished",
+      "dependencies",
+      "none",
+    ] as const
+  ) {
+    assertEquals(effectiveLampState(state, false), state, state);
+  }
+});
+
+Deno.test("entityLamp, lamp, and entityLabel project neutral running entities to working while keeping stale fence and dependencies", () => {
+  assertEquals(entityLamp(undefined), { state: "none" });
+  assertEquals(lamp({ state: "none", working: true }), "working");
+  assertEquals(lamp({ state: "none" }), "none");
+  assertEquals(lamp({ state: "blocked", working: true }), "blocked");
+  assertEquals(lamp({ state: "finished", working: true }), "finished");
+  assertEquals(lamp({ state: "dependencies", working: true }), "dependencies");
+
+  const sessionKey = entityKey("session", "idle-parent");
+  const taskKey = entityKey("task", "task/live");
+  const projectKey = entityKey("project", "/p");
+  const draftParentKey = entityKey("session", "draft-parent");
+  const idleParent = makeEntity("session", "idle-parent", "none", {
+    counts: { ...zeroCounts },
+    evidence: {
+      work: false,
+      permissions: 0,
+      questions: 0,
+      descendants: { ...zeroCounts, working: 1 },
+    },
+  });
+  const liveTask = makeEntity("task", "task/live", "none", {
+    counts: { ...zeroCounts },
+    liveWork: true,
+  });
+  const workingCountProject = makeEntity("project", "/p", "none", {
+    counts: { ...zeroCounts, working: 1 },
+  });
+  const draftParent = makeEntity("session", "draft-parent", "dependencies", {
+    counts: { ...zeroCounts },
+    unsentDrafts: 1,
+    evidence: {
+      work: false,
+      permissions: 0,
+      questions: 0,
+      descendants: { ...zeroCounts, working: 1 },
+    },
+  });
+
+  assertEquals(entityLamp(idleParent), { state: "working", working: true });
+  assertEquals(entityLamp(liveTask), { state: "working", working: true });
+  assertEquals(entityLamp(workingCountProject), {
+    state: "working",
+    working: true,
+  });
+  assertEquals(entityLamp(draftParent), {
+    state: "dependencies",
+    working: true,
+  });
+
+  const values: Record<string, EntityState> = {
+    [sessionKey]: idleParent,
+    [taskKey]: liveTask,
+    [projectKey]: workingCountProject,
+    [draftParentKey]: draftParent,
+  };
+  const store = createEntityStateStore({ read: () => values });
+  try {
+    assertEquals(lamp(store, sessionKey), "working");
+    assertEquals(lampRunning(store, sessionKey), true);
+    assertEquals(entityLabel(store, sessionKey), "Working");
+    assertEquals(lamp(store, taskKey), "working");
+    assertEquals(lamp(store, projectKey), "working");
+    assertEquals(lamp(store, draftParentKey), "dependencies");
+    assertEquals(lampRunning(store, draftParentKey), true);
+
+    store.stale(true);
+    assertEquals(lamp(store, sessionKey), "none");
+    assertEquals(lampRunning(store, sessionKey), false);
+    assertEquals(entityLabel(store, sessionKey), "No known activity");
+  } finally {
+    store.stop();
+  }
+});
+
+Deno.test("combinedLamp projects neutral scopes with liveWork or working counts to working", () => {
+  const kLive = entityKey("task", "discovered//live");
+  const kCount = entityKey("task", "discovered//count");
+  const values: Record<string, EntityState> = {
+    [kLive]: makeEntity("task", "discovered//live", "none", {
+      counts: { ...zeroCounts },
+      liveWork: true,
+    }),
+    [kCount]: makeEntity("task", "discovered//count", "none", {
+      counts: { ...zeroCounts, working: 1 },
+    }),
+  };
+  const store = createEntityStateStore({ read: () => values });
+  try {
+    assertEquals(combinedLamp(store, [kLive]), {
+      state: "working",
+      working: true,
+    });
+    assertEquals(combinedLamp(store, [kCount]), {
+      state: "working",
+      working: true,
+    });
+  } finally {
+    store.stop();
+  }
+});
+
+Deno.test("createTabs and createTaskNavigation project idle parents with running descendants to working and preserve dependencies", () => {
+  const row: IndexMetadata = {
+    id: "root",
+    directory: "/p",
+    projectID: "p",
+    title: "Parent session",
+    timeCreated: 1,
+    timeUpdated: 1,
+    archived: false,
+    status: "idle",
+    hierarchy: {
+      familyID: "root",
+      anchorID: "root",
+      projectDirectory: "/p",
+      ancestry: "complete",
+      rootID: "root",
+      rootDirectory: "/p",
+      taskID: "t1",
+      taskDirectory: "/p",
+      mandatory: true,
+      followParent: false,
+      membership: {
+        kind: "assigned",
+        taskID: "t1",
+        taskDirectory: "/p",
+        rootID: "root",
+      },
+    },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const taskID = taskEntityID("task", "t1");
+  const taskKey = entityKey("task", taskID);
+  const sessionKey = entityKey("session", "root");
+  const task: TaskRecord = {
+    id: "t1",
+    directory: "/p",
+    name: "Idle parent task",
+    sessions: ["root"],
+    order: 0,
+  };
+  const entitiesMap: Record<string, EntityState> = {
+    [taskKey]: makeEntity("task", taskID, "none", {
+      counts: { ...zeroCounts },
+      liveWork: true,
+    }),
+    [sessionKey]: makeEntity("session", "root", "none", {
+      counts: { ...zeroCounts },
+      opened: true,
+      evidence: {
+        work: false,
+        permissions: 0,
+        questions: 0,
+        descendants: { ...zeroCounts, working: 1 },
+      },
+    }),
+  };
+  const inbox: InboxSnapshot = {
+    projects: [],
+    tasks: [task],
+    seen: {},
+    finishes: {},
+    pathTemplates: [],
+    entities: entitiesMap,
+  };
+  const store = createEntityStateStore({ read: () => entitiesMap });
+  const tabs = createTabs(() => Promise.reject(new Error("unused")));
+  const nav = createTaskNavigation(() => task, undefined, {
+    entry: () => ({ title: "Parent session" }),
+    entities: () => store,
+    opened: () => new Map([["root", {}]]),
+  });
+  try {
+    store.observe("all", "live");
+    tabs.update({ directory: "/p", entries: [row], inbox, entities: store });
+    tabs.observeSelection("root");
+    nav.accept({
+      sidecarId: "local",
+      directory: "/p",
+      kind: "task",
+      taskID: "t1",
+      member: "root",
+    });
+
+    assertEquals(tabs.taskTabs()[0].lamp, { state: "working", working: true });
+    assertEquals(tabs.taskTabs()[0].status, "working");
+    assertEquals(nav.current().crumbs[0].lamp, {
+      state: "working",
+      working: true,
+    });
+    assertEquals(tabs.taskMembers("t1")[0].lamp, {
+      state: "working",
+      working: true,
+    });
+    assertEquals(tabs.crumbs()[0].status, "working");
+
+    entitiesMap[taskKey] = makeEntity("task", taskID, "none", {
+      counts: { ...zeroCounts },
+    });
+    entitiesMap[sessionKey] = makeEntity("session", "root", "none", {
+      counts: { ...zeroCounts },
+      opened: true,
+      evidence: {
+        work: false,
+        permissions: 0,
+        questions: 0,
+        descendants: { ...zeroCounts },
+      },
+    });
+    store.observe([taskKey, sessionKey], "live");
+
+    assertEquals(tabs.taskTabs()[0].lamp, { state: "none" });
+    assertEquals(tabs.taskTabs()[0].status, "none");
+    assertEquals(nav.current().crumbs[0].lamp, { state: "none" });
+    assertEquals(tabs.taskMembers("t1")[0].lamp, { state: "none" });
+    assertEquals(tabs.crumbs()[0].status, "none");
+
+    entitiesMap[sessionKey] = makeEntity("session", "root", "dependencies", {
+      counts: { ...zeroCounts },
+      opened: true,
+      unsentDrafts: 1,
+      evidence: {
+        work: false,
+        permissions: 0,
+        questions: 0,
+        descendants: { ...zeroCounts, working: 1 },
+      },
+    });
+    store.observe([sessionKey], "live");
+
+    assertEquals(nav.current().crumbs[0].lamp, {
+      state: "dependencies",
+      working: true,
+    });
+    assertEquals(tabs.taskMembers("t1")[0].lamp, {
+      state: "dependencies",
+      working: true,
+    });
+    assertEquals(tabs.crumbs()[0].status, "dependencies");
   } finally {
     tabs.stop();
     store.stop();
