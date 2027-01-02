@@ -10,6 +10,7 @@ import {
 export { createShellPresence, livePresence, type PresenceSnapshot };
 import { entityKey } from "@otk/protocol";
 import {
+  activeTurnKey,
   type BranchHistory,
   browserEnvironment,
   type ClientSession,
@@ -20,6 +21,7 @@ import {
   createLiveClock,
   type createServerResources,
   type createSessionActions,
+  createSessionActivityCut,
   createTextSize,
   type CurrentClient,
   type DesktopBridge,
@@ -34,10 +36,12 @@ import {
   permissionTool,
   preferenceFailure,
   type ProjectSelection,
+  projectTurnActivity,
   type Selection,
   type ServerResources,
   SESSION_TREE_DISCLOSURES,
   type SessionActions,
+  type SessionActivityCut,
   sessionKey,
   type SessionRename,
   type SessionRevert,
@@ -46,6 +50,7 @@ import {
   type TranscriptOwner,
   WorkPanel,
 } from "@otk/client";
+import { isAssistantTerminal } from "@otk/protocol";
 import {
   disclosureLayoutField,
   projectLayoutKey,
@@ -72,6 +77,7 @@ export interface ShellState {
   listInteraction(project: ProjectSelection, task?: string): ListInteraction;
   disclosures: Disclosures;
   work: ShellWork;
+  activityCut(target?: Selection): SessionActivityCut;
   liveClock: import("../components/live-clock.ts").LiveClock;
   toggles: Toggles;
   resources: ServerResources;
@@ -263,6 +269,11 @@ export function createShellState(
     retain: workClock.retain,
   };
   onCleanup(workClock.stop);
+  const activityCut = (target?: Selection) =>
+    createSessionActivityCut(
+      target ? resources.entities(target.sidecarId) : undefined,
+      target?.sessionID,
+    );
   const workModels = new WeakMap<
     TranscriptOwner,
     ReturnType<typeof createWorkModel>
@@ -274,6 +285,14 @@ export function createShellState(
     if (!transcript) return;
     let model = workModels.get(transcript);
     if (!model) {
+      // Cached models outlive the computation that first selects them.
+      const liveReplyKey = () =>
+        activeTurnKey(
+          activityCut(target),
+          transcript.state.replyIDs,
+          transcript.state.repliesByID,
+          transcript.state.queuedIDs,
+        );
       const prefs = () => toggles.state.prefs;
       const context = () => ({
         directory: entry(target.sidecarId, target.sessionID)?.directory,
@@ -296,6 +315,7 @@ export function createShellState(
         reply: (key) => transcript.state.repliesByID[key],
         replyKeys: () => transcript.state.replyIDs,
         replyRevision: () => transcript.state.revision,
+        turnLive: (key) => key === liveReplyKey(),
         presentation: (part) => o.parts.presentation(part, prefs(), context()),
         panelPresentation: (part) => o.parts.presentation(part, prefs()),
         prepareTool: (part) => {
@@ -383,6 +403,19 @@ export function createShellState(
       turns,
       shown,
       reply,
+      turnActivity: reply && records
+        ? projectTurnActivity(activityCut(target), {
+          isActiveTurn: reply.key === activeTurnKey(
+            activityCut(target),
+            records.state.replyIDs,
+            records.state.repliesByID,
+            records.state.queuedIDs,
+          ),
+          isTailSlice: reply.isTailRun !== false,
+          messageTerminal: isAssistantTerminal(reply.message),
+          hasActiveRecord: false,
+        })
+        : undefined,
       title,
       visible: rightView === "work" && !rightCollapsed,
       runs: shown.turn ? model?.runs(shown.turn) : undefined,
@@ -392,8 +425,8 @@ export function createShellState(
   const work: ShellWork = {
     read,
     runs: (target, turn) => workModel(target)?.runs(turn),
-    sliceRuns: (target, turn, segments) =>
-      workModel(target)?.sliceRuns(turn, segments),
+    sliceRuns: (target, turn, segments, isTailSlice) =>
+      workModel(target)?.sliceRuns(turn, segments, isTailSlice),
     show(target) {
       const current = selection();
       if (
@@ -444,6 +477,7 @@ export function createShellState(
     listInteraction: listScopes.get,
     disclosures,
     work,
+    activityCut,
     liveClock,
     toggles,
     resources,

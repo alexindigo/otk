@@ -7,6 +7,7 @@ export function registerReasoningPart(parts: PartRegistry): void {
     (props) => (
       <Reasoning
         part={props.part}
+        live={props.turnLive}
         mode={props.prefs.thinking}
         conceal={props.prefs.conceal}
       />

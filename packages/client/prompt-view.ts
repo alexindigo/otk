@@ -69,6 +69,11 @@ export function isUncommittedPromptView(view: PromptView | undefined): boolean {
     (view.unsettled || !!view.waiting || view.sendState !== undefined);
 }
 
+/** Custody persists while paused or failed; only actual delivery animates. */
+export function isAnimatingPromptView(view: PromptView | undefined): boolean {
+  return !!view && (view.unsettled || !!view.waiting && !view.paused);
+}
+
 const on = (label: string): PromptAction => ({ enabled: true, label });
 const off = (label: string, reason: string): PromptAction => ({
   enabled: false,

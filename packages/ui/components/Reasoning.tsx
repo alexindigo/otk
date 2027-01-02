@@ -14,6 +14,7 @@ export default function Reasoning(
   props: {
     part: Extract<Part, { kind: "reasoning" }>;
     mode: "show" | "hide";
+    live?: boolean;
     conceal?: boolean;
   },
 ) {
@@ -38,11 +39,14 @@ export default function Reasoning(
       : pending;
   };
   const title = () => props.part.title || heading();
+  const thinking = () =>
+    props.live === true && props.part.time.end === undefined;
+  const duration = () => segmentTime(props.part.time);
   function Heading() {
     return (
       <>
-        {props.part.time.end === undefined ? "Thinking..." : "Thought for"}
-        <Show when={segmentTime(props.part.time)}>
+        {thinking() ? "Thinking..." : duration() ? "Thought for" : "Thought"}
+        <Show when={duration()}>
           {(time) => (
             <>
               {" "}
@@ -66,7 +70,7 @@ export default function Reasoning(
       hasContent={hasContent}
       lead={() => (
         <Show
-          when={props.part.time.end === undefined}
+          when={thinking()}
           fallback={<ActivityIcon />}
         >
           <ActivityIndicator small decorative />

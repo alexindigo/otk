@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { Show } from "solid-js";
 import {
+  isToolCallLive,
   permissionTool,
   toolFailure,
   toolFailureEvidence,
@@ -36,6 +37,7 @@ export function registerToolPart(
         >
           <ToolLine
             call={call()}
+            turnLive={props.turnLive}
             row={props.row}
             prefs={props.prefs}
             onOpenChild={props.onOpenChild}
@@ -52,7 +54,7 @@ export function registerToolPart(
       const failureReason = evidence?.message;
       const required = !!failureReason;
       const work = admitsTool(prefs.toolDetails, call, required)
-        ? call.time
+        ? { ...call.time, liveEligible: isToolCallLive(true, call) }
         : undefined;
       return {
         required,

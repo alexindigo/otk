@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { For, Show } from "solid-js";
+import { isToolCallLive } from "@otk/client";
 import type { ToolProps } from "../registries/renderers.ts";
 import { useUiRegistries } from "../registries/context.tsx";
 import ToolFrame from "./tools/ToolFrame.tsx";
@@ -11,9 +12,11 @@ export default function ToolLine(props: ToolProps): import("solid-js").Element {
   const { tools } = useUiRegistries();
   const paths = usePathSemantics();
   const renderer = () => tools.resolve(props.call);
+  const live = () => isToolCallLive(Boolean(props.turnLive), props.call);
   return (
     <ToolFrame
       call={props.call}
+      live={live()}
       row={props.row}
       waiting={props.waiting}
       prefs={props.prefs}
@@ -30,7 +33,13 @@ export default function ToolLine(props: ToolProps): import("solid-js").Element {
         const resolved = tools.resolve(call);
         return (
           <Show when={resolved} keyed>
-            {(Component) => <Component {...props} call={call} />}
+            {(Component) => (
+              <Component
+                {...props}
+                call={call}
+                live={isToolCallLive(Boolean(props.turnLive), call)}
+              />
+            )}
           </Show>
         );
       }}

@@ -155,6 +155,91 @@ function run(overrides: Partial<WorkRun> = {}): WorkRun {
   };
 }
 
+Deno.test("2.481b: stale tool and skill statuses cannot overrule the WorkRun verdict", () => {
+  for (const tool of ["read", "skill"] as const) {
+    const part: Part = {
+      id: "p",
+      kind: "tool",
+      call: tool === "read"
+        ? {
+          tool,
+          callID: "c",
+          status: "running",
+          time: { start: 0 },
+          path: "x",
+          loaded: [],
+        }
+        : {
+          tool,
+          callID: "c",
+          status: "pending",
+          time: { start: 0 },
+          name: "skill",
+        },
+    };
+    for (const live of [false, true]) {
+      const stop = turnPathRunStop(
+        "owner",
+        run({ partIDs: ["p"], live }),
+        new Map([["p", part]]),
+      );
+      assertEquals(stop.executionState, live ? "live" : "completed");
+    }
+  }
+});
+
+Deno.test("2.481b: absorbed external records and standalone permission stops honor allowLive", () => {
+  for (const kind of ["system", "permission"]) {
+    const part: Part = {
+      id: "p",
+      kind: "external",
+      name: "record",
+      activity: {
+        kindLabel: "Record",
+        title: "Update",
+        category: "record",
+        layout: "row",
+        tone: "normal",
+        summary: { kind, noun: "record", plural: "records" },
+        state: {
+          key: "pending",
+          label: "Pending",
+          facts: { active: true, terminal: false },
+        },
+      },
+    };
+    const reply: TranscriptReply = {
+      key: "ctx",
+      firstID: "ctx",
+      lastID: "ctx",
+      messageIDs: ["ctx"],
+      revision: 1,
+      segments: [{ messageID: "ctx", parts: [part] }],
+      message: {
+        id: "ctx",
+        sessionID: "s",
+        role: "context",
+        time: { created: 0 },
+        parts: [part],
+      },
+    };
+    for (const live of [false, true]) {
+      assertEquals(
+        turnPathRunStops(
+          "owner",
+          run({ live, partIDs: ["p"] }),
+          new Map([["p", part]]),
+        )[0].executionState,
+        live ? "live" : "completed",
+      );
+      assertEquals(
+        projectContextRecordStop("ctx", reply, "group", live).executionState,
+        live ? "live" : "completed",
+      );
+    }
+  }
+});
+
 Deno.test("2.420: a single completed shell after prose folds as one inspectable step", async () => {
   const { partitionProgressiveTurnSteps } = await import("@otk/client");
   const { summarizeTurnStepStops } = await import(

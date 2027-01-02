@@ -21,7 +21,13 @@ import { taskToolTarget } from "./task-target.ts";
 export function registerTaskTool(tools: ToolRegistry): void {
   tools.registerTyped(
     "task",
-    (props) => <TaskTool call={props.call} onOpenChild={props.onOpenChild} />,
+    (props) => (
+      <TaskTool
+        call={props.call}
+        live={props.live}
+        onOpenChild={props.onOpenChild}
+      />
+    ),
     (call) => ({
       icon: DelegateIcon,
       verb: "Delegate",
@@ -37,6 +43,7 @@ export function registerTaskTool(tools: ToolRegistry): void {
 export default function TaskTool(
   props: {
     call: TaskCall;
+    live?: boolean;
     open?: ActionControl;
     onOpenChild?(id: string): void;
   },
@@ -59,7 +66,7 @@ export default function TaskTool(
         ? "Preparing progress..."
         : "Progress unavailable";
     }
-    if (props.call.status === "running" && value.current) {
+    if (props.live && value.current) {
       return `${value.current.name} ${value.current.title ?? ""}`.trim();
     }
     const time = value.time;

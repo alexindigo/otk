@@ -33,6 +33,7 @@ import {
 
 export default function ToolFrame(props: {
   call: ToolCall;
+  live?: boolean;
   row?: PartRowSlots;
   waiting: boolean;
   body(call?: ToolCall): Element;
@@ -155,7 +156,7 @@ export default function ToolFrame(props: {
                   </>
                 )}
               </Show>
-              <Show when={props.call.status === "running" && !props.waiting}>
+              <Show when={props.live === true && !props.waiting}>
                 <ActivityIndicator small />
                 {" "}
               </Show>

@@ -182,6 +182,7 @@ export * from "./turn-path.ts";
 export * from "./turn-path-collapse.ts";
 export * from "./question-transcript.ts";
 export * from "./activity-spans.ts";
+export * from "./activity-cut.ts";
 export * from "./boundaries.ts";
 export * from "./transcript-interaction.ts";
 export * from "./tool-failure.ts";

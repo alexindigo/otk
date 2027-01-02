@@ -7,7 +7,12 @@ import {
 } from "@std/assert";
 import ts from "typescript";
 import type { MessageBodyFrame } from "../components/Message.tsx";
-import { DEFAULT_PREFS, type Part, type UserMessage } from "@otk/protocol";
+import {
+  DEFAULT_PREFS,
+  isAssistantTerminal,
+  type Part,
+  type UserMessage,
+} from "@otk/protocol";
 import { PartRegistry } from "../registries/renderers.ts";
 import {
   createMessageLayout,
@@ -19,7 +24,18 @@ import {
   partGroupHasNext,
 } from "../components/message-layout.ts";
 import { workRuns } from "../components/work-log.ts";
-import { createTranscriptProjection } from "@otk/client";
+import {
+  activeTurnKey,
+  countLabel,
+  createSessionActivityCut,
+  createTranscriptProjection,
+  helperOpenLabel,
+  OPEN_HELPER,
+  projectTurnActivity,
+  segmentTime,
+} from "@otk/client";
+import { tailNewerPresentation } from "../components/transcript-status.ts";
+import { derivedValue, knownDerived } from "@otk/protocol";
 import { recoveredRetryMessages } from "../../../tests/support/visual-recovered-retry.ts";
 import { rules } from "../../../tests/arch/styles.ts";
 
@@ -73,6 +89,15 @@ Deno.test("MessageBodyFrame marks only uncommitted user bubbles and clears commi
     assertEquals(!!flags["otk-surface-glimmer"], false);
     assertEquals(attributes["data-uncommitted"], undefined);
   }
+  const paused = frame({
+    user: true,
+    uncommitted: true,
+    glimmer: false,
+    children: "Prompt",
+  });
+  const [, pausedFlags] = paused.class as [string, Record<string, boolean>];
+  assertEquals(pausedFlags["is-uncommitted"], true);
+  assertEquals(pausedFlags["otk-surface-glimmer"], false);
 });
 
 Deno.test("Message binds uncommitted bubble paint to its single prompt projection", async () => {
@@ -82,6 +107,7 @@ Deno.test("Message binds uncommitted bubble paint to its single prompt projectio
   assert(
     source.includes("uncommitted={isUncommittedPromptView(promptBubble())}"),
   );
+  assert(source.includes("glimmer={isAnimatingPromptView(promptBubble())}"));
   const css = await Deno.readTextFile(
     new URL("../components/Message.css", import.meta.url),
   );
@@ -146,6 +172,330 @@ Deno.test("Message binds uncommitted bubble paint to its single prompt projectio
       { animation: "none", "background-image": "none" },
       "Motion suppression must remove the glimmer without hiding or resizing the bubble",
     );
+  }
+});
+
+/** Exercise the real component functions with JSX captured instead of a DOM. */
+async function activityComponent(
+  path: string,
+  name: string,
+  bindings: Record<string, unknown>,
+): Promise<(props: Record<string, unknown>) => unknown> {
+  const source = await Deno.readTextFile(new URL(path, import.meta.url));
+  const file = ts.createSourceFile(
+    path,
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  const declaration = file.statements.find((node) =>
+    ts.isFunctionDeclaration(node) && node.name?.text === name
+  );
+  assertExists(declaration);
+  const { outputText } = ts.transpileModule(
+    declaration.getText(file).replace("export default ", "").replace(
+      "export ",
+      "",
+    ),
+    {
+      compilerOptions: {
+        target: ts.ScriptTarget.ESNext,
+        jsx: ts.JsxEmit.React,
+        jsxFactory: "capture",
+        jsxFragmentFactory: "Fragment",
+      },
+    },
+  );
+  const capture = (
+    tag: unknown,
+    props: Record<string, unknown> | null,
+    ...children: unknown[]
+  ): unknown => {
+    const inputs = {
+      ...props,
+      children: children.length === 1 ? children[0] : children,
+    };
+    return typeof tag === "function" ? tag(inputs) : { tag, children };
+  };
+  const show = (props: Record<string, unknown>) =>
+    props.when
+      ? typeof props.children === "function"
+        ? props.children(() => props.when)
+        : props.children
+      : props.fallback;
+  const deps = { capture, Fragment: "fragment", Show: show, ...bindings };
+  return new Function(...Object.keys(deps), `${outputText}\nreturn ${name};`)(
+    ...Object.values(deps),
+  );
+}
+
+function activityText(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (Array.isArray(value)) return value.map(activityText).join("");
+  if (value && typeof value === "object" && "children" in value) {
+    return activityText(value.children);
+  }
+  return "";
+}
+
+Deno.test("2.481b: recorded reasoning renders Thought without live paint or a dangling for", async () => {
+  const render = await activityComponent(
+    "../components/Reasoning.tsx",
+    "Reasoning",
+    {
+      transcriptDisclosureIdentity: () => () => ({}),
+      segmentTime,
+      Disclosure: (props: unknown) => props,
+      ActivityIcon: "icon",
+      ActivityIndicator: "spinner",
+      TreeNode: "tree",
+      TreeItem: "item",
+      Blocks: "blocks",
+      TimeText: "time",
+    },
+  );
+  for (const live of [true, false, undefined]) {
+    const view = render({
+      live,
+      mode: "hide",
+      part: {
+        id: "r",
+        kind: "reasoning",
+        time: { start: 0 },
+        blocks: [],
+      },
+    }) as { labelContent(): unknown; lead(): unknown };
+    assertEquals(
+      activityText(view.labelContent()),
+      live ? "Thinking..." : "Thought",
+    );
+    assertEquals(view.lead(), { tag: live ? "spinner" : "icon", children: [] });
+  }
+  const measured = render({
+    live: true,
+    mode: "hide",
+    part: {
+      id: "r",
+      kind: "reasoning",
+      time: { start: 0, end: 1000 },
+      blocks: [],
+    },
+  }) as { labelContent(): unknown; lead(): unknown };
+  assertEquals(activityText(measured.labelContent()).trim(), "Thought for");
+  assertEquals(measured.lead(), { tag: "icon", children: [] });
+});
+
+Deno.test("2.481b: TaskTool current progress follows live eligibility, not stale running status", async () => {
+  const render = await activityComponent(
+    "../components/tools/TaskTool.tsx",
+    "TaskTool",
+    {
+      createMemo: (fn: unknown) => fn,
+      useCommandPorts: () => ({ commands: {} }),
+      derivedValue,
+      segmentTime,
+      helperOpenLabel,
+      OPEN_HELPER,
+      countLabel,
+      MetaText: "meta",
+      ActionButton: "button",
+      ToolOutput: "output",
+    },
+  );
+  const call = {
+    tool: "task",
+    callID: "c",
+    status: "running",
+    time: { start: 0 },
+    progress: {
+      progress: knownDerived(
+        { current: { name: "Read", title: "plan.md" }, toolCount: 1 },
+        "fixture",
+        1,
+      ),
+    },
+  };
+  for (const live of [true, false, undefined]) {
+    assertEquals(
+      activityText(render({ call, live, open: {} })).includes("Read plan.md"),
+      !!live,
+    );
+  }
+});
+
+Deno.test("2.481b: ToolFrame spinner gate requires explicit live and no permission wait", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../components/tools/ToolFrame.tsx", import.meta.url),
+  );
+  const file = ts.createSourceFile(
+    "ToolFrame.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let expression: ts.Expression | undefined;
+  function inspect(node: ts.Node): void {
+    if (
+      ts.isJsxAttribute(node) && node.name.getText(file) === "when" &&
+      node.initializer && ts.isJsxExpression(node.initializer) &&
+      node.initializer.expression?.getText(file).includes("props.live")
+    ) {
+      expression = node.initializer.expression;
+    }
+    ts.forEachChild(node, inspect);
+  }
+  inspect(file);
+  assertExists(expression);
+  const gate = new Function("props", `return ${expression.getText(file)};`);
+  for (const live of [true, false, undefined]) {
+    for (const waiting of [true, false]) {
+      assertEquals(
+        gate({ live, waiting, call: { status: "running" } }),
+        live === true && !waiting,
+      );
+    }
+  }
+});
+
+Deno.test("2.481b: a live context record owns progress, never assistant prose streaming", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../components/SessionView.tsx", import.meta.url),
+  );
+  const file = ts.createSourceFile(
+    "SessionView.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let expression: ts.Expression | undefined;
+  function inspect(node: ts.Node): void {
+    if (
+      ts.isPropertyAssignment(node) &&
+      node.name.getText(file) === "messageTerminal"
+    ) {
+      expression = node.initializer;
+    }
+    ts.forEachChild(node, inspect);
+  }
+  inspect(file);
+  assertExists(expression);
+  const terminal = new Function(
+    "message",
+    "isAssistantTerminal",
+    `return ${expression.getText(file)};`,
+  );
+  const message = {
+    role: "context",
+    id: "record",
+    sessionID: "s",
+    time: { created: 0 },
+    parts: [],
+  } as const;
+  const activity = projectTurnActivity(
+    createSessionActivityCut(undefined, undefined, true),
+    {
+      isActiveTurn: true,
+      isTailSlice: true,
+      hasActiveRecord: true,
+      messageTerminal: terminal(() => message, isAssistantTerminal),
+    },
+  );
+  assertEquals(activity, {
+    live: true,
+    streaming: false,
+    progress: true,
+    counting: true,
+  });
+});
+
+Deno.test("2.481b: running sessions retain newer-message recovery until live content is resident", async () => {
+  const source = await Deno.readTextFile(
+    new URL("../components/SessionView.tsx", import.meta.url),
+  );
+  const file = ts.createSourceFile(
+    "SessionView.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  let expression: ts.Expression | undefined;
+  function inspect(node: ts.Node): void {
+    if (
+      ts.isPropertyAssignment(node) &&
+      node.name.getText(file) === "liveStreaming"
+    ) expression = node.initializer;
+    ts.forEachChild(node, inspect);
+  }
+  inspect(file);
+  assertExists(expression);
+  const residentProgress = new Function(
+    "cut",
+    "liveReplyKey",
+    "progressRecord",
+    `return ${expression.getText(file)};`,
+  );
+  const cut = createSessionActivityCut(undefined, undefined, true);
+  const projection = createTranscriptProjection();
+  projection.reset([{
+    id: "old",
+    sessionID: "s",
+    role: "assistant",
+    time: { created: 0, completed: 1 },
+    agent: "build",
+    cost: null,
+    interrupted: false,
+    parts: [],
+    tokens: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cache: { read: null, write: null },
+    },
+  }, {
+    id: "new",
+    sessionID: "s",
+    role: "user",
+    time: { created: 2 },
+    parts: [],
+  }]);
+  const liveReplyKey = () =>
+    activeTurnKey(
+      cut,
+      projection.state.replyIDs,
+      projection.state.repliesByID,
+      projection.state.queuedIDs,
+    );
+  assertEquals(liveReplyKey(), undefined);
+  for (
+    const newerMessages of [
+      { kind: "loading" },
+      { kind: "failed", retry: () => Promise.resolve() },
+    ] as const
+  ) {
+    for (
+      const [reply, record, expected] of [
+        [undefined, undefined, newerMessages.kind],
+        ["reply:new", undefined, "none"],
+        [undefined, "record:active", "none"],
+      ] as const
+    ) {
+      assertEquals(
+        tailNewerPresentation({
+          newerMessages,
+          messageCount: projection.state.messageIDs.length,
+          liveStreaming: residentProgress(
+            () => cut,
+            reply ? () => reply : liveReplyKey,
+            () => record,
+          ),
+        }),
+        expected,
+      );
+    }
   }
 });
 

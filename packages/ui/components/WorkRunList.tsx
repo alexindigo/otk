@@ -84,6 +84,7 @@ export default function WorkRunList(props: {
   directory?: string;
   permissions: PermissionRequest[];
   streaming: boolean;
+  turnLive?: boolean;
   onOpenChild(id: string): void;
   childAction(id: string): ActionControl;
   onFeedback: NonNullable<Parameters<typeof ActionButton>[0]["onFeedback"]>;
@@ -109,6 +110,7 @@ export default function WorkRunList(props: {
       tree
       user={false}
       streaming={props.streaming}
+      turnLive={props.turnLive}
       prefs={props.prefs}
       directory={props.directory}
       permissions={props.permissions}
