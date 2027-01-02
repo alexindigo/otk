@@ -255,6 +255,31 @@ export function nextLiveSourceOrder(
     : revision;
 }
 
+/** Reuse a scalar history witness only when it proves the point unchanged.
+ * Forced repairs, explicit targets and deferred points never reuse scan heads. */
+export function shouldSkipUnchangedHistoryPoint(input: {
+  point: string;
+  witness: NativeHead | undefined;
+  current: NativeHead | undefined;
+  explicitTarget: boolean;
+  deferred: boolean;
+  forced: boolean;
+  fromCheckpoint: boolean;
+}): boolean {
+  const { witness, current } = input;
+  if (!witness || !current) return false;
+  if (witness.id !== input.point || current.id !== input.point) return false;
+  if (
+    !input.fromCheckpoint &&
+    (input.forced || input.explicitTarget || input.deferred)
+  ) return false;
+  if (
+    witness.seq === undefined || witness.updated === undefined ||
+    current.seq === undefined || current.updated === undefined
+  ) return false;
+  return current.seq === witness.seq && current.updated === witness.updated;
+}
+
 function replaceBaselineSession(baseline: Baseline, raw: NativeSession): void {
   baseline.raw = raw;
   baseline.presentation = undefined;
@@ -1009,10 +1034,11 @@ export class Transcript {
               work.deferred.delete(raw.id);
             }
           };
-          const points = new Set([
-            ...targets.filter((target) => baseline.contexts.has(target)),
-            ...deferred,
-          ]);
+          const explicitTargets = new Set(
+            targets.filter((target) => baseline.contexts.has(target)),
+          );
+          const deferredPoints = new Set(deferred);
+          const points = new Set([...explicitTargets, ...deferredPoints]);
           const anchor = work.anchor;
           const scan = forced || !unchanged;
           if (scan && anchor) points.add(anchor);
@@ -1020,8 +1046,16 @@ export class Transcript {
             // In-place changes may target an older, acquired native identity.
             for (const point of points) {
               if (defer(point)) continue;
-              const checkpoint = work.checkpoint;
-              if (checkpoint?.id === point) {
+              const fromCheckpoint = work.checkpoint?.id === point;
+              const witness = fromCheckpoint
+                ? work.checkpoint
+                : !forced && point === anchor &&
+                    !explicitTargets.has(point) && !deferredPoints.has(point) &&
+                    work.head?.id === point && work.head.seq !== undefined &&
+                    work.head.updated !== undefined
+                ? work.head
+                : undefined;
+              if (witness) {
                 const current = nativeHead?.id === point
                   ? nativeHead
                   : await this.options.head?.({
@@ -1032,11 +1066,20 @@ export class Transcript {
                 signal.throwIfAborted();
                 if (defer(point)) continue;
                 if (
-                  current?.id === point && current.seq === checkpoint.seq &&
-                  current.updated === checkpoint.updated
+                  shouldSkipUnchangedHistoryPoint({
+                    point,
+                    witness,
+                    current: current ?? undefined,
+                    explicitTarget: explicitTargets.has(point),
+                    deferred: deferredPoints.has(point),
+                    forced,
+                    fromCheckpoint,
+                  })
                 ) {
-                  work.deferred.delete(point);
-                  work.checkpoint = undefined;
+                  if (fromCheckpoint) {
+                    work.deferred.delete(point);
+                    work.checkpoint = undefined;
+                  }
                   continue;
                 }
               }
