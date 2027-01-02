@@ -21,19 +21,23 @@ import {
   canCompactUnclockedOrdered,
   classifyContentDelivery,
   classifyResumeDelivery,
+  classifySettlementAgainstWindow,
   collapseBridgedContentEvents,
   CollapsedPartCache,
   collapseLiveContentEvent,
   Connections,
   contentEventMessageID,
   DEFAULT_SETTLED_WATERMARK_TTL_MS,
+  formatContentDeliveryReason,
   IndexStore,
   invalidateStaleCollapsedParts,
   isFallbackTerminalAssistantOp,
+  isHistoricalOrForeignAssistantOp,
   isPromptAdmissionMethod,
   isPromptContinuationMethod,
   isTurnSettlementContentOp,
   lastDeltaMessageID,
+  MAX_SETTLED_TURN_IDS,
   prefsOptions,
   PromptResponseRegistry,
   registerSessions,
@@ -43,6 +47,7 @@ import {
   RpcRegistry,
   selectGapBridgeEvents,
   SessionContentJournal,
+  settlementEventTimestamp,
   shouldHoldArmedSubscription,
   shouldResumeSettledResponse,
   shouldRetireArmedWindowOnIdle,
@@ -74,6 +79,7 @@ function assistantMessage(
   options: {
     sessionID?: string;
     terminal?: boolean;
+    created?: number;
     completed?: number;
     replyTo?: string;
     runStatus?: AssistantMessage["runStatus"];
@@ -88,7 +94,7 @@ function assistantMessage(
     ...(options.replyTo ? { replyTo: options.replyTo } : {}),
     ...(options.runStatus ? { runStatus: options.runStatus } : {}),
     time: {
-      created: 20,
+      created: options.created ?? Date.now(),
       ...(options.completed !== undefined
         ? { completed: options.completed }
         : {}),
@@ -112,17 +118,18 @@ function contextDoneMessage(
   turnID: string,
   state: "done" | "failed" = "done",
   sessionID = "tstv1-a",
+  at = Date.now(),
 ): ContextMessage {
   return {
     id,
     sessionID,
     role: "context",
     replyTo: turnID,
-    time: { created: 100 },
+    time: { created: at },
     parts: [],
     runStatus: state === "failed"
-      ? { turnID, at: 100, state: "failed", cause: "boom" }
-      : { turnID, at: 100, state: "done" },
+      ? { turnID, at, state: "failed", cause: "boom" }
+      : { turnID, at, state: "done" },
   };
 }
 
@@ -170,6 +177,457 @@ function partBlocks(messageID: string, text = "delta"): ContentOp {
     baseVersion: 0,
   };
 }
+
+Deno.test("settlementEventTimestamp prefers valid run time and rejects invalid timestamps", () => {
+  assertEquals(
+    settlementEventTimestamp({ op: "session.error", error: "failed" }),
+    undefined,
+  );
+  assertEquals(settlementEventTimestamp(textPartUpsert("a")), undefined);
+  assertEquals(
+    settlementEventTimestamp({
+      op: "message.upsert",
+      message: userMessage("u"),
+    }),
+    undefined,
+  );
+  for (const at of [0, -1, NaN, Infinity]) {
+    const message = contextDoneMessage("ctx", "u", "done", "s", at);
+    message.time.created = 42;
+    assertEquals(
+      settlementEventTimestamp({ op: "message.upsert", message }),
+      42,
+    );
+    message.time.created = at;
+    assertEquals(
+      settlementEventTimestamp({ op: "message.upsert", message }),
+      undefined,
+    );
+  }
+  const message = contextDoneMessage("ctx", "u", "done", "s", 50);
+  message.time.created = 40;
+  assertEquals(settlementEventTimestamp({ op: "message.upsert", message }), 50);
+});
+
+Deno.test("classifySettlementAgainstWindow orders settled, matching, queued, historical and foreign turns", () => {
+  const window = {
+    turnArmedAt: 2000,
+    knownPromptIDs: new Set(["u2"]),
+    settledTurnIDs: new Set(["u1", "u2"]),
+    queuedTurns: 1,
+  };
+  const done = (turn: string, at = 2100): ContentOp => ({
+    op: "message.upsert",
+    message: contextDoneMessage("ctx", turn, "done", "s", at),
+  });
+  assertEquals(
+    classifySettlementAgainstWindow(window, {
+      op: "session.error",
+      error: "bad",
+    }),
+    "unattributed",
+  );
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("u2")),
+    "ignore-historical",
+  );
+  window.settledTurnIDs.delete("u2");
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("u2", 1990)),
+    "match",
+  );
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("prior", 1990)),
+    "prior-active-turn",
+  );
+  window.queuedTurns = 0;
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("prior", 1990)),
+    "ignore-historical",
+  );
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("prior")),
+    "ignore-foreign",
+  );
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("u1")),
+    "ignore-historical",
+  );
+  window.knownPromptIDs.clear();
+  assertEquals(
+    classifySettlementAgainstWindow(window, done("prior")),
+    "unattributed",
+  );
+  assertEquals(
+    classifySettlementAgainstWindow(window, textPartUpsert("a")),
+    "unattributed",
+  );
+});
+
+Deno.test("isHistoricalOrForeignAssistantOp preserves in-progress continuations and queued prior assistants", () => {
+  const window = {
+    turnArmedAt: 5000,
+    knownPromptIDs: new Set(["u2"]),
+    settledTurnIDs: new Set(["settled"]),
+    queuedTurns: 0,
+    continuationOnly: false,
+  };
+  const assistant = (replyTo?: string, completed?: number): ContentOp => ({
+    op: "message.upsert",
+    message: assistantMessage("a", { replyTo, created: 1010, completed }),
+  });
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, textPartUpsert("a")),
+    false,
+  );
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, {
+      op: "message.upsert",
+      message: userMessage("u"),
+    }),
+    false,
+  );
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant("settled")),
+    true,
+  );
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant("u2", 900)),
+    false,
+  );
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant(undefined, 900)),
+    true,
+  );
+  for (const completed of [undefined, 0, NaN, Infinity, 5000, 5500]) {
+    assertEquals(
+      isHistoricalOrForeignAssistantOp(window, assistant(undefined, completed)),
+      false,
+    );
+  }
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant("prior")),
+    true,
+  );
+  window.queuedTurns = 1;
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant("prior")),
+    false,
+  );
+  window.queuedTurns = 0;
+  window.continuationOnly = true;
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant("prior")),
+    false,
+  );
+  window.knownPromptIDs.clear();
+  assertEquals(
+    isHistoricalOrForeignAssistantOp(window, assistant("prior")),
+    false,
+  );
+});
+
+Deno.test("formatContentDeliveryReason explains every observation and deduplicates head causes", () => {
+  const format = (
+    observation: Parameters<
+      typeof formatContentDeliveryReason
+    >[0]["observation"],
+  ) =>
+    formatContentDeliveryReason({
+      headRecipients: 0,
+      headReasons: [],
+      observation,
+    });
+  assertEquals(format({ action: "none" }), undefined);
+  assertEquals(
+    format({ action: "retired", reason: "turn-settlement" }),
+    "window-retired:turn-settlement",
+  );
+  assertEquals(
+    format({ action: "scheduled-retire", reason: "index-idle" }),
+    "window-retire-scheduled:index-idle",
+  );
+  assertEquals(
+    format({ action: "ignored-historical-settlement" }),
+    "settlement-ignored:historical",
+  );
+  assertEquals(
+    format({ action: "ignored-foreign-settlement" }),
+    "settlement-ignored:foreign-turn",
+  );
+  assertEquals(
+    format({ action: "ignored-historical-assistant" }),
+    "assistant-ignored:historical",
+  );
+  assertEquals(
+    format({ action: "consumed-prior-turn" }),
+    "prior-turn-consumed",
+  );
+  for (
+    const lastRetireReason of [
+      undefined,
+      "turn-settlement",
+      "index-idle",
+    ] as const
+  ) {
+    assertEquals(
+      formatContentDeliveryReason({
+        headRecipients: 1,
+        headReasons: ["unarmed"],
+        lastRetireReason,
+        observation: { action: "none" },
+      }),
+      lastRetireReason ? `unarmed:retired(${lastRetireReason})` : "unarmed",
+    );
+  }
+  assertEquals(
+    formatContentDeliveryReason({
+      headRecipients: 3,
+      headReasons: ["gap-unbridgeable", "outbox-overflow", "gap-unbridgeable"],
+      observation: { action: "none" },
+    }),
+    "armed:gap-unbridgeable,armed:outbox-overflow",
+  );
+});
+
+Deno.test("delayed prior settlement cannot retire the new turn after both assistants start", () => {
+  const registry = new PromptResponseRegistry({ now: () => 2000 });
+  registry.arm("s", { promptMessageID: "u2", sessionBusy: true });
+  for (const replyTo of ["u1", "u2"]) {
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: assistantMessage(`a-${replyTo}`, { replyTo, created: 2010 }),
+    }, "busy");
+  }
+  assertEquals(registry.window("s")?.pendingPromptIDs.size, 0);
+  assertEquals(registry.window("s")?.queuedTurns, 0);
+  assertEquals(
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: contextDoneMessage("ctx-u1", "u1", "done", "s", 2100),
+    }),
+    { action: "ignored-foreign-settlement" },
+  );
+  assertEquals(registry.window("s")?.hasResponseActivity, true);
+  assertEquals(registry.window("s")?.observedBusy, true);
+  assertEquals(registry.isArmed("s"), true);
+  assertEquals(
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: contextDoneMessage("ctx-u2", "u2", "done", "s", 2200),
+    }),
+    { action: "retired", reason: "turn-settlement" },
+  );
+});
+
+Deno.test("fallback terminal assistant without replyTo consumes a queued prior turn", () => {
+  const registry = new PromptResponseRegistry({ now: () => 1000 });
+  registry.arm("s", { promptMessageID: "u1" });
+  registry.arm("s", { promptMessageID: "u2" });
+  assertEquals(registry.window("s")?.queuedTurns, 1);
+  assertEquals(
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: assistantMessage("a1", { created: 1010, completed: 1020 }),
+    }, "idle"),
+    { action: "consumed-prior-turn" },
+  );
+  assertEquals(registry.window("s")?.queuedTurns, 0);
+  assertEquals([...registry.window("s")!.pendingPromptIDs], ["u2"]);
+  assertEquals(registry.isArmed("s"), true);
+});
+
+Deno.test("settled turn replay cannot double-consume or retire a later known turn", () => {
+  const registry = new PromptResponseRegistry({ now: () => 1000 });
+  registry.arm("s", { promptMessageID: "u1" });
+  registry.arm("s", { promptMessageID: "u2" });
+  const prior: ContentOp = {
+    op: "message.upsert",
+    message: contextDoneMessage("ctx-u1", "u1", "done", "s", 1100),
+  };
+  assertEquals(registry.observeContent("s", prior), {
+    action: "consumed-prior-turn",
+  });
+  assertEquals(registry.window("s")?.queuedTurns, 0);
+  assertEquals([...registry.window("s")!.settledTurnIDs], ["u1"]);
+  registry.observeContent("s", {
+    op: "message.upsert",
+    message: assistantMessage("a2", { replyTo: "u2" }),
+  });
+  assertEquals(registry.observeContent("s", prior), {
+    action: "ignored-historical-settlement",
+  });
+  assertEquals(registry.window("s")?.hasResponseActivity, true);
+  assertEquals(registry.isArmed("s"), true);
+  registry.observeContent("s", {
+    op: "message.upsert",
+    message: contextDoneMessage("ctx-u2", "u2", "done", "s", 1200),
+  });
+  assertEquals(registry.isArmed("s"), false);
+});
+
+Deno.test("settled IDs persist across windows, stay bounded, and clear on explicit lifecycle boundaries", () => {
+  const registry = new PromptResponseRegistry({
+    now: () => 1000,
+    maxEntries: 2,
+  });
+  for (let i = 0; i <= MAX_SETTLED_TURN_IDS; i++) {
+    const turn = `u${i}`;
+    registry.arm("s", { promptMessageID: turn });
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: contextDoneMessage(`ctx-${i}`, turn, "done", "s", 1100),
+    });
+  }
+  registry.arm("s", { continuation: true });
+  assertEquals(registry.window("s")?.settledTurnIDs.size, MAX_SETTLED_TURN_IDS);
+  assertEquals(registry.window("s")?.settledTurnIDs.has("u0"), false);
+  assertEquals(registry.window("s")?.settledTurnIDs.has("u64"), true);
+  registry.disarm("s");
+  registry.arm("s", { continuation: true });
+  assertEquals(registry.window("s")?.settledTurnIDs.size, 0);
+  registry.clear();
+  for (const s of ["a", "b", "c"]) {
+    registry.arm(s, { promptMessageID: "u" });
+    registry.observeContent(s, {
+      op: "message.upsert",
+      message: contextDoneMessage("ctx", "u", "done", s, 1100),
+    });
+  }
+  registry.arm("a", { continuation: true });
+  assertEquals(
+    registry.window("a")?.settledTurnIDs.size,
+    0,
+    "oldest settled session is evicted",
+  );
+  registry.arm("c", { continuation: true });
+  assertEquals(registry.window("c")?.settledTurnIDs.has("u"), true);
+  registry.observeIndex({
+    id: "c",
+    deleted: { at: 1000, how: "otk" },
+    status: "idle",
+  });
+  registry.arm("c", { continuation: true });
+  assertEquals(registry.window("c")?.settledTurnIDs.size, 0);
+  registry.clear();
+  registry.arm("b", { continuation: true });
+  assertEquals(registry.window("b")?.settledTurnIDs.size, 0);
+});
+
+Deno.test("turn fence survives heartbeat, continuation and dedup while new prompts advance it monotonically", () => {
+  let now = 1000;
+  const registry = new PromptResponseRegistry({ now: () => now });
+  registry.arm("s", { promptMessageID: "u1", intentKey: "k1" });
+  now = 5000;
+  registry.arm("s", { continuation: true });
+  registry.arm("s", { intentKey: "k1" });
+  registry.observeContent("s", textPartUpsert("a"));
+  registry.observeIndex({ id: "s", status: "busy" });
+  assertEquals(registry.window("s")?.turnArmedAt, 1000);
+  assertEquals(registry.window("s")?.armedAt, 5000);
+  registry.arm("s", { promptMessageID: "u2" });
+  assertEquals(registry.window("s")?.turnArmedAt, 5000);
+  now = 4000;
+  registry.arm("s", { promptMessageID: "u3" });
+  assertEquals(registry.window("s")?.turnArmedAt, 5000);
+});
+
+Deno.test("fresh continuation accepts old-created in-progress assistant but ignores old completed assistant", () => {
+  const registry = new PromptResponseRegistry({ now: () => 5000 });
+  registry.arm("s", { continuation: true });
+  assertEquals(
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: assistantMessage("old", {
+        replyTo: "old",
+        created: 800,
+        completed: 900,
+      }),
+    }),
+    { action: "ignored-historical-assistant" },
+  );
+  assertEquals(registry.window("s")?.hasResponseActivity, false);
+  assertEquals(
+    registry.observeContent("s", {
+      op: "message.upsert",
+      message: assistantMessage("a1", { replyTo: "u1", created: 1010 }),
+    }),
+    { action: "none" },
+  );
+  assertEquals(registry.window("s")?.hasResponseActivity, true);
+  registry.observeContent("s", {
+    op: "message.upsert",
+    message: contextDoneMessage("ctx", "u1", "done", "s", 5500),
+  });
+  assertEquals(registry.isArmed("s"), false);
+});
+
+Deno.test("unsettled pre-arm prior turn consumes queuedTurns once without popping the new prompt", () => {
+  const registry = new PromptResponseRegistry({ now: () => 2000 });
+  registry.arm("s", { promptMessageID: "u2", sessionBusy: true });
+  const event: ContentOp = {
+    op: "message.upsert",
+    message: contextDoneMessage("ctx-u1", "u1", "done", "s", 1990),
+  };
+  assertEquals(registry.observeContent("s", event), {
+    action: "consumed-prior-turn",
+  });
+  assertEquals(registry.window("s")?.queuedTurns, 0);
+  assertEquals([...registry.window("s")!.pendingPromptIDs], ["u2"]);
+  assertEquals(registry.window("s")?.settledTurnIDs.has("u1"), true);
+  assertEquals(registry.observeContent("s", event), {
+    action: "ignored-historical-settlement",
+  });
+  assertEquals(registry.isArmed("s"), true);
+});
+
+Deno.test("dedup arm registers late prompt identity, cancels retirement, and retains the turn fence", () => {
+  let now = 1000;
+  const pending: (() => void)[] = [];
+  const registry = new PromptResponseRegistry({
+    now: () => now,
+    scheduleRetire: (run) => pending.push(run),
+  });
+  registry.arm("s", { intentKey: "k1" });
+  registry.observeContent("s", {
+    op: "message.upsert",
+    message: assistantMessage("a", { created: now, completed: now }),
+  }, "idle");
+  assertEquals(registry.window("s")?.retiring, true);
+  now = 2000;
+  registry.arm("s", { intentKey: "k1", promptMessageID: "new" });
+  assertEquals(registry.window("s")?.retiring, false);
+  assertEquals([...registry.window("s")!.pendingPromptIDs], ["new"]);
+  assertEquals(registry.window("s")?.turnArmedAt, 1000);
+  pending.forEach((run) => run());
+  assertEquals(registry.isArmed("s"), true);
+});
+
+Deno.test("retirement reasons are bounded, reset on arm/clear, and delivered to callbacks", () => {
+  let now = 1000;
+  const retired: string[] = [];
+  const registry = new PromptResponseRegistry({
+    now: () => now,
+    ttlMs: 10,
+    maxEntries: 1,
+    onRetire: (_id, _settled, reason) => retired.push(reason),
+  });
+  registry.arm("a");
+  registry.arm("b");
+  assertEquals(registry.lastRetireReason("a"), "evicted");
+  now += 11;
+  assertEquals(registry.isArmed("b"), false);
+  assertEquals(registry.lastRetireReason("b"), "ttl-expired");
+  assertEquals(registry.lastRetireReason("a"), undefined);
+  registry.arm("b");
+  assertEquals(registry.lastRetireReason("b"), undefined);
+  registry.disarm("b");
+  assertEquals(registry.lastRetireReason("b"), "disarmed");
+  registry.arm("b");
+  registry.clear();
+  assertEquals(registry.lastRetireReason("b"), undefined);
+  assertEquals(retired, ["evicted", "ttl-expired", "disarmed", "cleared"]);
+});
 
 Deno.test("BackgroundContentPolicy: live vs metadata tiers and attention bypass", () => {
   const policy = new BackgroundContentPolicy();
@@ -1961,7 +2419,11 @@ Deno.test("Addendum 1 pure contracts: cleared session.error, busy TTL immunity, 
     "s1",
     {
       op: "message.upsert",
-      message: assistantMessage("a1", { sessionID: "s1", replyTo: "u1" }),
+      message: assistantMessage("a1", {
+        sessionID: "s1",
+        replyTo: "u1",
+        created: now,
+      }),
     },
     "busy",
     { epoch: "e1", seq: 3 },
@@ -1970,7 +2432,7 @@ Deno.test("Addendum 1 pure contracts: cleared session.error, busy TTL immunity, 
     "s1",
     {
       op: "message.upsert",
-      message: contextDoneMessage("ctx-u1", "u1", "done", "s1"),
+      message: contextDoneMessage("ctx-u1", "u1", "done", "s1", now),
     },
     "busy",
     { epoch: "e1", seq: 4 },
@@ -1986,7 +2448,11 @@ Deno.test("Addendum 1 pure contracts: cleared session.error, busy TTL immunity, 
     "s1",
     {
       op: "message.upsert",
-      message: assistantMessage("a2", { sessionID: "s1", replyTo: "u2" }),
+      message: assistantMessage("a2", {
+        sessionID: "s1",
+        replyTo: "u2",
+        created: now,
+      }),
     },
     "busy",
     { epoch: "e1", seq: 6 },
@@ -1995,7 +2461,7 @@ Deno.test("Addendum 1 pure contracts: cleared session.error, busy TTL immunity, 
     "s1",
     {
       op: "message.upsert",
-      message: contextDoneMessage("ctx-u2", "u2", "done", "s1"),
+      message: contextDoneMessage("ctx-u2", "u2", "done", "s1", now),
     },
     "busy",
     { epoch: "e1", seq: 7 },
@@ -3036,6 +3502,7 @@ test("Connections delivers 750-op armed background turn contiguously as tier:ful
     assertEquals(lastReceipt?.recipients, 1);
     assertEquals(lastReceipt?.fullRecipients, 1);
     assertEquals(lastReceipt?.headRecipients, 0);
+    assertEquals(lastReceipt?.reason, "window-retired:turn-settlement");
 
     // Release backpressure and wait for deferred outbox drain.
     (bgClient.socket as unknown as { bufferedAmount: number }).bufferedAmount =
@@ -3078,6 +3545,7 @@ test("Connections delivers 750-op armed background turn contiguously as tier:ful
     assertEquals(headReceipt?.recipients, 1);
     assertEquals(headReceipt?.fullRecipients, 0);
     assertEquals(headReceipt?.headRecipients, 1);
+    assertEquals(headReceipt?.reason, "unarmed");
 
     // 3. Mixed recipients (1 selected + 1 unarmed background) logs full=1, head=1, tier="full".
     const selectedClient = await openClient(prodConnections, "tstv1-c");
@@ -3117,6 +3585,70 @@ test("Connections delivers 750-op armed background turn contiguously as tier:ful
     assertEquals(overflowReceipt?.recipients, 1);
     assertEquals(overflowReceipt?.fullRecipients, 0);
     assertEquals(overflowReceipt?.headRecipients, 1);
+    assertEquals(overflowReceipt?.reason, "armed:outbox-overflow");
+
+    // A historical idle replay must not change delivery for any arm source.
+    for (const mode of ["prompt-id", "prompt", "continuation"]) {
+      const at = Date.now();
+      const turn = `msg_new_${mode}`;
+      prodConnections.promptResponses.arm("tstv1-a", {
+        ...(mode === "prompt-id" ? { promptMessageID: turn } : {}),
+        continuation: mode === "continuation",
+      });
+      prodConnections.content("tstv1-a", {
+        op: "message.upsert",
+        message: userMessage(turn),
+      });
+      const before = prodConnections.promptResponses.window("tstv1-a")!;
+      const pending = [...before.pendingPromptIDs];
+      const queued = before.queuedTurns;
+      prodConnections.content("tstv1-a", {
+        op: "message.upsert",
+        message: contextDoneMessage(
+          "msg_old_idle",
+          "msg_old",
+          "done",
+          "tstv1-a",
+          at - 180_000,
+        ),
+      });
+      assertEquals(
+        prodConnections.contentDelivery.get("tstv1-a").last?.reason,
+        "settlement-ignored:historical",
+      );
+      assertEquals([...before.pendingPromptIDs], pending);
+      assertEquals(before.queuedTurns, queued);
+      assertEquals(prodConnections.promptResponses.isArmed("tstv1-a"), true);
+      prodConnections.content("tstv1-a", {
+        op: "message.upsert",
+        message: assistantMessage("a_new", { replyTo: turn }),
+      });
+      const receipt = prodConnections.contentDelivery.get("tstv1-a").last;
+      assertEquals(receipt?.tier, "full");
+      assertEquals(receipt?.fullRecipients, 1);
+      assertEquals(receipt?.headRecipients, 0);
+      prodConnections.content("tstv1-a", {
+        op: "message.upsert",
+        message: contextDoneMessage("ctx_new", turn),
+      });
+      assertEquals(prodConnections.promptResponses.isArmed("tstv1-a"), false);
+      prodConnections.content("tstv1-a", textPartUpsert("a_new"));
+      assertEquals(
+        prodConnections.contentDelivery.get("tstv1-a").last?.reason,
+        "unarmed:retired(turn-settlement)",
+      );
+    }
+    prodConnections.promptResponses.arm("tstv1-a", { continuation: true });
+    prodConnections.promptResponses.observeIndex({
+      id: "tstv1-a",
+      status: "idle",
+    }, { status: "busy" });
+    await Promise.resolve();
+    prodConnections.content("tstv1-a", textPartUpsert("a_new"));
+    assertEquals(
+      prodConnections.contentDelivery.get("tstv1-a").last?.reason,
+      "unarmed:retired(index-idle)",
+    );
   } finally {
     prodConnections.close();
     smallConnections.close();

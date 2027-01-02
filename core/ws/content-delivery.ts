@@ -38,10 +38,14 @@ export interface CollapsedPartSink {
 
 export interface PromptResponseWindow {
   readonly sessionID: string;
+  /** Sliding idle-TTL activity timestamp. */
   armedAt: number;
+  /** New-turn fence, never advanced by continuation or dedup re-arms. */
+  turnArmedAt: number;
   armGeneration: number;
   pendingPromptIDs: Set<string>;
   knownPromptIDs: Set<string>;
+  settledTurnIDs: Set<string>;
   seenIntentKeys: Set<string>;
   observedUserMessageIDs: Set<string>;
   observedAssistantTurnIDs: Set<string>;
@@ -77,8 +81,40 @@ export interface PromptResponseRegistryOptions {
   /** Live busy/retry authority so fixed TTL never expires an actively running session. */
   isSessionBusy?: (sessionID: string) => boolean;
   /** Notified whenever an armed window retires/disarms so delivery leases can release. */
-  onRetire?: (sessionID: string, settled: boolean) => void;
+  onRetire?: (
+    sessionID: string,
+    settled: boolean,
+    reason: ArmedWindowRetireReason,
+  ) => void;
 }
+
+export const MAX_SETTLED_TURN_IDS = 64;
+
+export type ArmedWindowRetireReason =
+  | "turn-settlement"
+  | "fallback-terminal-assistant"
+  | "index-idle"
+  | "session-deleted"
+  | "ttl-expired"
+  | "evicted"
+  | "disarmed"
+  | "cleared";
+
+export type SettlementClassification =
+  | "match"
+  | "unattributed"
+  | "prior-active-turn"
+  | "ignore-historical"
+  | "ignore-foreign";
+
+export type ContentObservationOutcome =
+  | { action: "none" }
+  | { action: "retired"; reason: ArmedWindowRetireReason }
+  | { action: "scheduled-retire"; reason: ArmedWindowRetireReason }
+  | { action: "ignored-historical-settlement" }
+  | { action: "ignored-foreign-settlement" }
+  | { action: "ignored-historical-assistant" }
+  | { action: "consumed-prior-turn" };
 
 const DEFAULT_ARMED_TTL_MS = 30 * 60 * 1000;
 export const DEFAULT_SETTLED_WATERMARK_TTL_MS = 30 * 60 * 1000;
@@ -254,6 +290,127 @@ export function isFallbackTerminalAssistantOp(
   if (runState === "running" || runState === "retrying") return false;
   if (message.parts.some((part) => part.kind === "tool")) return false;
   return true;
+}
+
+/** Settlement event time, preferring run status over message creation. */
+export function settlementEventTimestamp(event: ContentOp): number | undefined {
+  if (event.op !== "message.upsert" || event.message.role === "user") {
+    return undefined;
+  }
+  const runAt = event.message.runStatus?.at;
+  if (typeof runAt === "number" && Number.isFinite(runAt) && runAt > 0) {
+    return runAt;
+  }
+  const created = event.message.time.created;
+  if (typeof created === "number" && Number.isFinite(created) && created > 0) {
+    return created;
+  }
+  return undefined;
+}
+
+/** Attribute settlement before changing any pending-turn or activity state. */
+export function classifySettlementAgainstWindow(
+  window: Readonly<
+    Pick<
+      PromptResponseWindow,
+      "turnArmedAt" | "knownPromptIDs" | "settledTurnIDs" | "queuedTurns"
+    >
+  >,
+  event: ContentOp,
+): SettlementClassification {
+  if (event.op === "session.error") return "unattributed";
+  const turnID = event.op === "message.upsert" && event.message.role !== "user"
+    ? event.message.runStatus?.turnID
+    : undefined;
+  if (turnID !== undefined && window.settledTurnIDs.has(turnID)) {
+    return "ignore-historical";
+  }
+  if (turnID !== undefined && window.knownPromptIDs.has(turnID)) {
+    return "match";
+  }
+  if (turnID !== undefined && window.queuedTurns > 0) {
+    return "prior-active-turn";
+  }
+  const at = settlementEventTimestamp(event);
+  if (at !== undefined && at < window.turnArmedAt) {
+    return "ignore-historical";
+  }
+  if (
+    turnID !== undefined &&
+    window.knownPromptIDs.size > 0 &&
+    !window.knownPromptIDs.has(turnID)
+  ) {
+    return "ignore-foreign";
+  }
+  return "unattributed";
+}
+
+/** Fence settled/foreign assistant replays without rejecting in-progress
+ * continuation messages merely because they were created before the arm. */
+export function isHistoricalOrForeignAssistantOp(
+  window: Readonly<
+    Pick<
+      PromptResponseWindow,
+      | "turnArmedAt"
+      | "knownPromptIDs"
+      | "settledTurnIDs"
+      | "queuedTurns"
+      | "continuationOnly"
+    >
+  >,
+  event: ContentOp,
+): boolean {
+  if (event.op !== "message.upsert" || event.message.role !== "assistant") {
+    return false;
+  }
+  const replyTo = event.message.replyTo;
+  if (replyTo !== undefined && window.settledTurnIDs.has(replyTo)) return true;
+  if (replyTo !== undefined && window.knownPromptIDs.has(replyTo)) return false;
+  const completed = event.message.time.completed;
+  if (
+    typeof completed === "number" && Number.isFinite(completed) &&
+    completed > 0 && completed < window.turnArmedAt
+  ) {
+    return true;
+  }
+  return replyTo !== undefined && window.knownPromptIDs.size > 0 &&
+    !window.knownPromptIDs.has(replyTo) && window.queuedTurns === 0 &&
+    !window.continuationOnly;
+}
+
+/** Explain head downgrades or the window's reaction using bounded scalars. */
+export function formatContentDeliveryReason(input: {
+  headRecipients: number;
+  headReasons: readonly ("unarmed" | "gap-unbridgeable" | "outbox-overflow")[];
+  lastRetireReason?: ArmedWindowRetireReason;
+  observation: ContentObservationOutcome;
+}): string | undefined {
+  if (input.headRecipients > 0) {
+    return [...new Set(input.headReasons)].map((reason) => {
+      if (reason === "unarmed") {
+        return input.lastRetireReason
+          ? `unarmed:retired(${input.lastRetireReason})`
+          : "unarmed";
+      }
+      return `armed:${reason}`;
+    }).join(",");
+  }
+  switch (input.observation.action) {
+    case "retired":
+      return `window-retired:${input.observation.reason}`;
+    case "scheduled-retire":
+      return `window-retire-scheduled:${input.observation.reason}`;
+    case "ignored-historical-settlement":
+      return "settlement-ignored:historical";
+    case "ignored-foreign-settlement":
+      return "settlement-ignored:foreign-turn";
+    case "ignored-historical-assistant":
+      return "assistant-ignored:historical";
+    case "consumed-prior-turn":
+      return "prior-turn-consumed";
+    case "none":
+      return undefined;
+  }
 }
 
 /** Whether an armed session requires holding a native replay subscription lease. */
@@ -596,6 +753,8 @@ export function classifyResumeDelivery(input: {
 export class PromptResponseRegistry {
   readonly #windows = new Map<string, PromptResponseWindow>();
   readonly #settledWatermarks = new Map<string, SettledResponseWatermark>();
+  readonly #retireReasons = new Map<string, ArmedWindowRetireReason>();
+  readonly #settledTurnIDs = new Map<string, Set<string>>();
   readonly #ttlMs: number;
   readonly #settledWatermarkTtlMs: number;
   readonly #maxEntries: number;
@@ -603,7 +762,7 @@ export class PromptResponseRegistry {
   readonly #scheduleRetireFn: (run: () => void) => void;
   readonly #hasPendingPrompt?: (sessionID: string) => boolean;
   readonly #isSessionBusy?: (sessionID: string) => boolean;
-  readonly #onRetire?: (sessionID: string, settled: boolean) => void;
+  readonly #onRetire?: PromptResponseRegistryOptions["onRetire"];
 
   constructor(options: PromptResponseRegistryOptions = {}) {
     this.#ttlMs = options.ttlMs ?? DEFAULT_ARMED_TTL_MS;
@@ -627,6 +786,7 @@ export class PromptResponseRegistry {
     this.pruneExpired(now);
     const existing = this.#windows.get(sessionID);
     const { promptMessageID, intentKey, continuation, sessionBusy } = options;
+    this.#retireReasons.delete(sessionID);
 
     if (
       existing &&
@@ -635,9 +795,21 @@ export class PromptResponseRegistry {
           existing.knownPromptIDs.has(promptMessageID)))
     ) {
       existing.armedAt = now;
+      existing.retiring = false;
       if (intentKey !== undefined) existing.seenIntentKeys.add(intentKey);
-      if (promptMessageID !== undefined) {
+      if (
+        promptMessageID !== undefined &&
+        !existing.knownPromptIDs.has(promptMessageID)
+      ) {
         existing.knownPromptIDs.add(promptMessageID);
+        if (
+          !continuation &&
+          !existing.observedAssistantTurnIDs.has(promptMessageID) &&
+          !existing.settledTurnIDs.has(promptMessageID)
+        ) {
+          existing.pendingPromptIDs.add(promptMessageID);
+          existing.continuationOnly = false;
+        }
       }
       this.#touch(sessionID, existing);
       return;
@@ -648,9 +820,11 @@ export class PromptResponseRegistry {
         const created: PromptResponseWindow = {
           sessionID,
           armedAt: now,
+          turnArmedAt: now,
           armGeneration: 1,
           pendingPromptIDs: new Set(),
           knownPromptIDs: new Set(),
+          settledTurnIDs: new Set(this.#settledTurnIDs.get(sessionID)),
           seenIntentKeys: new Set(intentKey ? [intentKey] : []),
           observedUserMessageIDs: new Set(),
           observedAssistantTurnIDs: new Set(),
@@ -680,14 +854,20 @@ export class PromptResponseRegistry {
       return;
     }
 
+    if (promptMessageID !== undefined) {
+      this.#settledTurnIDs.get(sessionID)?.delete(promptMessageID);
+      existing?.settledTurnIDs.delete(promptMessageID);
+    }
     if (!existing) {
       const behindActive = sessionBusy === true;
       const created: PromptResponseWindow = {
         sessionID,
         armedAt: now,
+        turnArmedAt: now,
         armGeneration: 1,
         pendingPromptIDs: new Set(promptMessageID ? [promptMessageID] : []),
         knownPromptIDs: new Set(promptMessageID ? [promptMessageID] : []),
+        settledTurnIDs: new Set(this.#settledTurnIDs.get(sessionID)),
         seenIntentKeys: new Set(intentKey ? [intentKey] : []),
         observedUserMessageIDs: new Set(),
         observedAssistantTurnIDs: new Set(),
@@ -705,6 +885,7 @@ export class PromptResponseRegistry {
         existing.pendingPromptIDs.size > 0 ||
         existing.queuedTurns > 0;
       existing.armedAt = now;
+      existing.turnArmedAt = Math.max(existing.turnArmedAt, now);
       existing.armGeneration++;
       existing.retiring = false;
       existing.continuationOnly = false;
@@ -725,7 +906,7 @@ export class PromptResponseRegistry {
     if (!window) return false;
     const now = this.#now();
     if (this.#isExpired(window, now)) {
-      this.#retireNow(sessionID, false);
+      this.#retireNow(sessionID, false, "ttl-expired");
       return false;
     }
     return true;
@@ -764,22 +945,28 @@ export class PromptResponseRegistry {
     return this.isArmed(sessionID) ? this.#windows.get(sessionID) : undefined;
   }
 
+  lastRetireReason(sessionID: string): ArmedWindowRetireReason | undefined {
+    return this.#retireReasons.get(sessionID);
+  }
+
   disarm(sessionID: string): void {
     this.#settledWatermarks.delete(sessionID);
-    this.#retireNow(sessionID, false);
+    this.#settledTurnIDs.delete(sessionID);
+    this.#retireNow(sessionID, false, "disarmed");
   }
 
   clear(): void {
     const ids = [...this.#windows.keys()];
-    this.#windows.clear();
+    for (const id of ids) this.#retireNow(id, false, "cleared");
     this.#settledWatermarks.clear();
-    for (const id of ids) this.#onRetire?.(id, false);
+    this.#settledTurnIDs.clear();
+    this.#retireReasons.clear();
   }
 
   pruneExpired(now = this.#now()): void {
     for (const [id, window] of [...this.#windows]) {
       if (this.#isExpired(window, now)) {
-        this.#retireNow(id, false);
+        this.#retireNow(id, false, "ttl-expired");
       }
     }
     for (const [id, watermark] of [...this.#settledWatermarks]) {
@@ -794,13 +981,13 @@ export class PromptResponseRegistry {
     event: ContentOp,
     sessionStatus?: SessionRunState,
     clock?: ContentClock,
-  ): void {
+  ): ContentObservationOutcome {
     const window = this.#windows.get(sessionID);
-    if (!window) return;
+    if (!window) return { action: "none" };
     const now = this.#now();
     if (this.#isExpired(window, now)) {
-      this.#retireNow(sessionID, false);
-      return;
+      this.#retireNow(sessionID, false, "ttl-expired");
+      return { action: "retired", reason: "ttl-expired" };
     }
     window.armedAt = now;
     if (clock) window.lastClock = { ...clock };
@@ -810,9 +997,12 @@ export class PromptResponseRegistry {
         if (!event.message.inbox) {
           window.observedUserMessageIDs.add(event.message.id);
         }
-        return;
+        return { action: "none" };
       }
       if (event.message.role === "assistant") {
+        if (isHistoricalOrForeignAssistantOp(window, event)) {
+          return { action: "ignored-historical-assistant" };
+        }
         window.hasResponseActivity = true;
         window.continuationOnly = false;
         const replyTo = event.message.replyTo;
@@ -835,17 +1025,40 @@ export class PromptResponseRegistry {
         }
 
         if (isFallbackTerminalAssistantOp(event, sessionStatus)) {
+          const foreignAssistant = replyTo !== undefined &&
+            window.knownPromptIDs.size > 0 &&
+            !window.knownPromptIDs.has(replyTo);
+          if (foreignAssistant) {
+            if (window.queuedTurns > 0) {
+              this.#recordSettledTurnID(sessionID, window, replyTo);
+              this.#consumeCompletedPriorTurn(window, true);
+              return { action: "consumed-prior-turn" };
+            }
+            return { action: "none" };
+          }
           if (
             !this.#hasPendingPrompt?.(sessionID) &&
             window.pendingPromptIDs.size === 0 &&
             window.queuedTurns === 0
           ) {
-            this.#scheduleRetire(sessionID, window);
+            this.#scheduleRetire(
+              sessionID,
+              window,
+              "fallback-terminal-assistant",
+            );
+            return {
+              action: "scheduled-retire",
+              reason: "fallback-terminal-assistant",
+            };
           } else {
+            if (replyTo !== undefined) {
+              this.#recordSettledTurnID(sessionID, window, replyTo);
+            }
             this.#consumeCompletedPriorTurn(window, false);
+            return { action: "consumed-prior-turn" };
           }
         }
-        return;
+        return { action: "none" };
       }
     }
 
@@ -861,22 +1074,33 @@ export class PromptResponseRegistry {
         window.hasResponseActivity = true;
         window.continuationOnly = false;
       }
-      return;
+      return { action: "none" };
     }
 
     if (isTurnSettlementContentOp(event)) {
+      const classification = classifySettlementAgainstWindow(window, event);
+      if (classification === "ignore-historical") {
+        return { action: "ignored-historical-settlement" };
+      }
+      if (classification === "ignore-foreign") {
+        return { action: "ignored-foreign-settlement" };
+      }
       const turnID = event.op === "message.upsert" &&
           event.message.role !== "user"
         ? event.message.runStatus?.turnID
         : undefined;
-      const foreignTurnID = turnID !== undefined &&
-        window.knownPromptIDs.size > 0 &&
-        !window.knownPromptIDs.has(turnID);
+      if (turnID !== undefined) {
+        this.#recordSettledTurnID(sessionID, window, turnID);
+      }
+      const foreignTurnID = classification === "prior-active-turn";
 
-      if (turnID !== undefined && window.pendingPromptIDs.has(turnID)) {
+      if (
+        classification === "match" && turnID !== undefined &&
+        window.pendingPromptIDs.has(turnID)
+      ) {
         window.pendingPromptIDs.delete(turnID);
       } else if (
-        turnID === undefined &&
+        classification === "unattributed" &&
         (window.hasResponseActivity || event.op === "session.error") &&
         window.pendingPromptIDs.size > window.queuedTurns
       ) {
@@ -884,16 +1108,24 @@ export class PromptResponseRegistry {
       }
 
       if (
+        foreignTurnID ||
         this.#hasPendingPrompt?.(sessionID) ||
         window.pendingPromptIDs.size > 0 ||
         window.queuedTurns > 0
       ) {
         this.#consumeCompletedPriorTurn(window, foreignTurnID);
-        return;
+        return { action: "consumed-prior-turn" };
       }
 
-      this.#retireNow(sessionID, true, clock ?? window.lastClock);
+      this.#retireNow(
+        sessionID,
+        true,
+        "turn-settlement",
+        clock ?? window.lastClock,
+      );
+      return { action: "retired", reason: "turn-settlement" };
     }
+    return { action: "none" };
   }
 
   observeIndex(
@@ -903,7 +1135,8 @@ export class PromptResponseRegistry {
     const window = this.#windows.get(entry.id);
     if (entry.deleted) {
       this.#settledWatermarks.delete(entry.id);
-      if (window) this.#retireNow(entry.id, false);
+      this.#settledTurnIDs.delete(entry.id);
+      if (window) this.#retireNow(entry.id, false, "session-deleted");
       return;
     }
     if (!window) return;
@@ -932,7 +1165,7 @@ export class PromptResponseRegistry {
     }
 
     if (shouldRetireArmedWindowOnIdle(window, entry, ledgerPending)) {
-      this.#scheduleRetire(entry.id, window);
+      this.#scheduleRetire(entry.id, window, "index-idle");
     }
   }
 
@@ -969,6 +1202,46 @@ export class PromptResponseRegistry {
     if (oldest !== undefined) window.pendingPromptIDs.delete(oldest);
   }
 
+  #addBoundedID(set: Set<string>, id: string): void {
+    set.delete(id);
+    set.add(id);
+    while (set.size > MAX_SETTLED_TURN_IDS) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
+  #recordSettledTurnID(
+    sessionID: string,
+    window: PromptResponseWindow,
+    turnID: string,
+  ): void {
+    this.#addBoundedID(window.settledTurnIDs, turnID);
+    const ids = this.#settledTurnIDs.get(sessionID) ?? new Set<string>();
+    this.#addBoundedID(ids, turnID);
+    this.#settledTurnIDs.delete(sessionID);
+    this.#settledTurnIDs.set(sessionID, ids);
+    while (this.#settledTurnIDs.size > this.#maxEntries) {
+      const oldest = this.#settledTurnIDs.keys().next().value;
+      if (oldest === undefined) break;
+      this.#settledTurnIDs.delete(oldest);
+    }
+  }
+
+  #recordRetireReason(
+    sessionID: string,
+    reason: ArmedWindowRetireReason,
+  ): void {
+    this.#retireReasons.delete(sessionID);
+    this.#retireReasons.set(sessionID, reason);
+    while (this.#retireReasons.size > this.#maxEntries) {
+      const oldest = this.#retireReasons.keys().next().value;
+      if (oldest === undefined) break;
+      this.#retireReasons.delete(oldest);
+    }
+  }
+
   #recordSettledWatermark(
     sessionID: string,
     clock?: ContentClock,
@@ -989,18 +1262,24 @@ export class PromptResponseRegistry {
   #retireNow(
     sessionID: string,
     settled: boolean,
+    reason: ArmedWindowRetireReason,
     clock?: ContentClock,
   ): void {
     const window = this.#windows.get(sessionID);
     if (!window) return;
     this.#windows.delete(sessionID);
+    this.#recordRetireReason(sessionID, reason);
     if (settled) {
       this.#recordSettledWatermark(sessionID, clock ?? window.lastClock);
     }
-    this.#onRetire?.(sessionID, settled);
+    this.#onRetire?.(sessionID, settled, reason);
   }
 
-  #scheduleRetire(sessionID: string, window: PromptResponseWindow): void {
+  #scheduleRetire(
+    sessionID: string,
+    window: PromptResponseWindow,
+    reason: ArmedWindowRetireReason,
+  ): void {
     if (window.retiring) return;
     window.retiring = true;
     const generation = window.armGeneration;
@@ -1019,7 +1298,7 @@ export class PromptResponseRegistry {
         current.retiring = false;
         return;
       }
-      this.#retireNow(sessionID, true, current.lastClock);
+      this.#retireNow(sessionID, true, reason, current.lastClock);
     });
   }
 
@@ -1032,7 +1311,7 @@ export class PromptResponseRegistry {
     while (this.#windows.size > this.#maxEntries) {
       const oldest = this.#windows.keys().next().value;
       if (oldest === undefined) break;
-      this.#retireNow(oldest, false);
+      this.#retireNow(oldest, false, "evicted");
     }
   }
 }
