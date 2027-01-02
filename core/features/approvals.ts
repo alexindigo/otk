@@ -27,10 +27,14 @@ import {
   type ServerFrame,
   type ViewLease,
 } from "@otk/protocol";
-import type {
-  PermissionJournalState,
-  PermissionStore,
-  StoreWrite,
+import {
+  DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST,
+  DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH,
+  type PermissionJournalState,
+  type PermissionStore,
+  type StoreWrite,
 } from "@otk/store";
 import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
@@ -351,6 +355,18 @@ export function hasUnpublishedApprovalEntries(
   return false;
 }
 
+export interface PermissionRetentionOptions {
+  readonly maxAgeMs?: number;
+  readonly keepLatest?: number;
+  readonly minAgeForCountPruneMs?: number;
+  readonly batchSize?: number;
+  readonly initialDelayMs?: number;
+  readonly intervalMs?: number;
+  readonly yieldMs?: number;
+  readonly now?: () => number;
+  readonly onError?: (error: unknown) => void;
+}
+
 export class PermissionFeature implements FrameSource {
   // Standalone feature consumers supply an already-usable capability. Application
   // composition supplies the initial connecting state before starting the native.
@@ -524,7 +540,7 @@ export class PermissionFeature implements FrameSource {
     };
   }
   #listeners = new Set<(frame: ServerFrame) => void>();
-  #flights = new Set<string>();
+  #flights = new Map<string, { sessionID: string; requestID: string }>();
   // Request identity, not a mutable payload or index publication, owns dispatch.
   #attempted = new Set<string>();
   #generation = 0;
@@ -534,9 +550,13 @@ export class PermissionFeature implements FrameSource {
   #dirty = new Set<string>();
   #bootActivityWatermark: number;
   #journal = new Map<string, PermissionJournalState>();
-  #pending = new Map<string, Set<string>>();
+  #pending = new Map<
+    string,
+    Map<string, { sessionID: string; requestID: string }>
+  >();
   #manualFallback = new Map<string, Set<string>>();
   #closed = false;
+  #retentionTimer: ReturnType<typeof setTimeout> | undefined;
   #scheduled = false;
   #revision = 0;
   #projectRevision = 0;
@@ -690,6 +710,8 @@ export class PermissionFeature implements FrameSource {
   }
   close(): void {
     this.#closed = true;
+    clearTimeout(this.#retentionTimer);
+    this.#retentionTimer = undefined;
     this.#controller.abort();
     for (const stop of this.#stops) stop();
     this.#listeners.clear();
@@ -700,6 +722,115 @@ export class PermissionFeature implements FrameSource {
     this.#journal.clear();
     this.#pending.clear();
     this.#manualFallback.clear();
+  }
+  #retentionExclusions() {
+    const excludeSessions = new Set<string>();
+    const excludeRequests = new Set<string>();
+    function exclude(sessionID: string, requestID: string) {
+      excludeRequests.add(JSON.stringify([sessionID, requestID]));
+    }
+    for (const session of this.#asking) {
+      const entry = this.index.snapshotEntry(session);
+      const pending = entry?.activity?.permissions;
+      if (!pending?.fresh || entry?.activityAuthority === "stale") {
+        excludeSessions.add(session);
+      } else {
+        for (const requestID of pending.keys) exclude(session, requestID);
+      }
+    }
+    for (const [session, requests] of this.#manualFallback) {
+      for (const requestID of requests) exclude(session, requestID);
+    }
+    for (const { sessionID, requestID } of this.#unavailable.values()) {
+      exclude(sessionID, requestID);
+    }
+    for (const { sessionID, requestID } of this.#flights.values()) {
+      exclude(sessionID, requestID);
+    }
+    for (const requests of this.#pending.values()) {
+      for (const { sessionID, requestID } of requests.values()) {
+        exclude(sessionID, requestID);
+      }
+    }
+    const allOwnersReady = [...this.#owners.values()].every((owner) =>
+      owner.ready
+    );
+    return { excludeSessions, excludeRequests, allOwnersReady };
+  }
+  /** Opt-in maintenance; each timer turn owns at most one bounded store batch. */
+  startRetention(options: PermissionRetentionOptions = {}): void {
+    if (this.#closed || this.#retentionTimer !== undefined) return;
+    const maxAgeMs = options.maxAgeMs ?? DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS;
+    const keepLatest = options.keepLatest ??
+      DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST;
+    const minAgeForCountPruneMs = options.minAgeForCountPruneMs ??
+      DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS;
+    const batchSize = options.batchSize ??
+      DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH;
+    const initialDelayMs = options.initialDelayMs ?? 5_000;
+    const intervalMs = options.intervalMs ?? 6 * 60 * 60 * 1000;
+    const yieldMs = options.yieldMs ?? 15;
+    for (
+      const [name, value] of Object.entries({
+        maxAgeMs,
+        keepLatest,
+        minAgeForCountPruneMs,
+        initialDelayMs,
+        intervalMs,
+        yieldMs,
+      })
+    ) {
+      if (!Number.isSafeInteger(value) || value < 0) {
+        throw new TypeError(`Expected non-negative retention ${name}`);
+      }
+    }
+    if (!Number.isSafeInteger(batchSize) || batchSize < 1) {
+      throw new TypeError("Expected positive retention batchSize");
+    }
+    const now = options.now ?? Date.now;
+    let beforeID = Number.MAX_SAFE_INTEGER;
+    let seen = 0;
+    let sweepTime: number | undefined;
+    const schedule = (delay: number) => {
+      if (!this.#closed) this.#retentionTimer = setTimeout(step, delay);
+    };
+    const reset = () => {
+      beforeID = Number.MAX_SAFE_INTEGER;
+      seen = 0;
+      sweepTime = undefined;
+    };
+    const step = () => {
+      this.#retentionTimer = undefined;
+      if (this.#closed) return;
+      try {
+        sweepTime ??= now();
+        const { excludeSessions, excludeRequests, allOwnersReady } = this
+          .#retentionExclusions();
+        const result = this.store.pruneSettledActivityBatch({
+          beforeID,
+          beforeTimeMs: sweepTime - maxAgeMs,
+          seenBefore: seen,
+          keepLatest,
+          allowCountPrune: allOwnersReady,
+          minCountAgeBeforeTimeMs: sweepTime - minAgeForCountPruneMs,
+          limit: batchSize,
+          excludeSessions,
+          excludeRequests,
+        });
+        beforeID = result.nextBeforeID;
+        seen = result.nextSeen;
+        if (result.done) reset();
+        schedule(result.done ? intervalMs : yieldMs);
+      } catch (error) {
+        reset();
+        try {
+          options.onError?.(error);
+        } finally {
+          schedule(intervalMs);
+        }
+      }
+    };
+    schedule(initialDelayMs);
   }
   #publishPolicy(): void {
     if (this.#policyScheduled || this.#closed) return;
@@ -964,12 +1095,15 @@ export class PermissionFeature implements FrameSource {
             }
           }
           refusedMissing.clear();
-          const keys = new Set(
-            requests.map((request) => this.#key(request.sessionID, request.id)),
+          const keys = new Map(
+            requests.map((request) => [
+              this.#key(request.sessionID, request.id),
+              { sessionID: request.sessionID, requestID: request.id },
+            ]),
           );
           const previous = this.#pending.get(root);
           this.#pending.set(root, keys);
-          for (const key of previous ?? []) {
+          for (const key of previous?.keys() ?? []) {
             if (
               keys.has(key) || this.#flights.has(key) ||
               [...this.#pending.values()].some((set) => set.has(key))
@@ -1173,7 +1307,10 @@ export class PermissionFeature implements FrameSource {
         current.id === rule?.id;
     };
     if (rule && !stillAllowed()) return;
-    this.#flights.add(key);
+    this.#flights.set(key, {
+      sessionID: request.sessionID,
+      requestID: request.id,
+    });
     const recheckDispatch = () => {
       if (this.#closed) throw rejectedReply("Server is stopping", operation);
       this.#checkNative(request.sessionID, epoch, native);

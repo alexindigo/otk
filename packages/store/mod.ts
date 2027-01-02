@@ -128,6 +128,15 @@ export {
   type PersistedDeliveryReceipt,
 } from "./features/finishes.ts";
 export {
+  DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST,
+  DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH,
+  isPrunableSettledActivity,
+  type PermissionActivityPruneCandidate,
+  type PermissionActivityPruneOptions,
+  type PermissionActivityPruneResult,
+  type PermissionActivityRetentionPolicy,
   type PermissionChange,
   type PermissionJournalState,
   permissionMigrations,
