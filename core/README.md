@@ -747,19 +747,28 @@ its mutable details, an index snapshot or a location's temporary absence.
 Proven-not-dispatched unavailable replies alone may retry, after 250 ms then
 1000 ms backoff, at most three attempts total and only while connected.
 Readiness and snapshot changes cannot bypass the delay or reset the bound.
-Actual refusals stay suppressed across all publications. In-process uncertain
-automatic replies and unconfirmed manual starts are never automatically resent.
-They return to manual attention, as do asks without an unambiguous Allow once
-option and exhausted unavailable retries. Explicit manual replies may supersede
-non-in-flight unconfirmed automatic starts (`permission.superseded-manual`), but
-never another manual start. Manual restart custody remains separately owned.
-When manual reply recovery proves via a fresh exact native read that the ask is
-still offered after its one-shot automatic replay budget is exhausted (or after
-an in-process unknown outcome), custody retires only that exact owner's
-unconfirmed manual start (`permission.still-pending`, keeping the ask in manual
-fallback so automatic approval cannot steal it) and fails the receipt with
-`retry: "new-intent"` so a fresh human decision can take over. Policy revisions
-and affected-family activity invalidations are separate feature-owned frames.
+Actual refusals stay suppressed across all publications. Uncertain automatic
+replies reconcile in-process only through authoritative `currentPermissions`.
+Live absence confirms the exact automatic start; index removal only accelerates
+that probe. Still-pending asks atomically retire that start and admit a fresh
+Allow once reply, with 250/1000/4000 ms backoff and at most two resends.
+Disconnects preserve the probe budget; three connected probe failures return to
+manual attention while preserving the started fence. Policy-off retirement
+clears attempt suppression, allowing a later explicit enable to answer the ask.
+Resend 404 verification fails closed to manual attention on inventory failure,
+owner/epoch drift or a still-offered ask. Exhaustion, missing Allow once, or an
+adapter without authoritative inventory also returns to manual attention.
+Unconfirmed manual starts are never automatically resent by this owner. Explicit
+manual replies may supersede non-in-flight unconfirmed automatic starts
+(`permission.superseded-manual`), but never another manual start. Manual restart
+custody remains separately owned. When manual reply recovery proves via a fresh
+exact native read that the ask is still offered after its one-shot automatic
+replay budget is exhausted (or after an in-process unknown outcome), custody
+retires only that exact owner's unconfirmed manual start
+(`permission.still-pending`, keeping the ask in manual fallback so automatic
+approval cannot steal it) and fails the receipt with `retry: "new-intent"` so a
+fresh human decision can take over. Policy revisions and affected-family
+activity invalidations are separate feature-owned frames.
 
 Permission activity stores application-selected `PublicFailure` facts separately
 from legacy diagnostic error text. The existing activity row shows its safe

@@ -49,7 +49,7 @@ const capabilityMembers: {
   "sessions.create": ["create", "idempotency", "find"],
   "sessions.live": ["retainedInventory", "hold", "release", "outcomes"],
   prompt: ["send", "abort", "findSubmission", "checkSubmission", "withdraw"],
-  permissions: ["list", "reply"],
+  permissions: ["list", "current", "reply"],
   "catalogs.session": ["models", "agents", "resources"],
   "catalogs.directory": ["watch", "demand", "refresh"],
   commands: ["run", "list"],

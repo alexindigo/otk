@@ -173,6 +173,18 @@ export function pendingReconcileLane(): "activity" {
   return "activity";
 }
 
+/** True when two location directory sets have identical membership. */
+export function sameDirectorySet(
+  previous: ReadonlySet<string> | undefined,
+  next: ReadonlySet<string>,
+): boolean {
+  if (!previous || previous.size !== next.size) return false;
+  for (const directory of next) {
+    if (!previous.has(directory)) return false;
+  }
+  return true;
+}
+
 export class V2Pending {
   #locations?: ReadonlySet<string>;
   #stalePermissions = new Set<string>();
@@ -206,6 +218,12 @@ export class V2Pending {
       list: ({ id }, call) =>
         callRead(call, async (signal) => ({
           items: (await this.permissions.listPermissions(id, signal)).map(
+            permissionFact,
+          ),
+        })),
+      current: ({ id }, call) =>
+        callRead(call, async (signal) => ({
+          items: (await this.permissions.currentPermissions!(id, signal)).map(
             permissionFact,
           ),
         })),
@@ -952,7 +970,9 @@ export class V2Pending {
   /** Loaded-directory absence retires routing ownership, not native settlement.
    * A reloaded directory may report the same still-unresolved request later. */
   retainLocations(directories: ReadonlySet<string>): void {
-    this.#locations = new Set(directories);
+    if (!sameDirectorySet(this.#locations, directories)) {
+      this.#locations = new Set(directories);
+    }
     for (const [id, pending] of this.#permissions) {
       if (!directories.has(pending.location.directory)) {
         this.#remove("permission", id);
@@ -1089,6 +1109,8 @@ export class V2Pending {
     signal?: AbortSignal,
   ): Promise<PermissionRequest[]> {
     ids.decode(id);
+    signal?.throwIfAborted();
+    if (this.isReady) assertPendingInventoryReady(this.isReady());
     const locations = new Map<string, Location>();
     const before = new Map(this.#permissions);
     const directory = this.entry(id)?.directory;
@@ -1103,6 +1125,14 @@ export class V2Pending {
           location,
         );
       }
+    }
+    if (!locations.size) {
+      throw new OperationFailure(
+        "unavailable",
+        "native.unavailable",
+        undefined,
+        { reason: "The native permission location is unavailable." },
+      );
     }
     const client = this.client();
     const inventories = await Promise.all(

@@ -4,9 +4,146 @@ import { assertEquals, assertRejects } from "@std/assert";
 import type { SessionID } from "@otk/contract";
 import type { PendingObservation } from "../pending-facts.ts";
 import type { V2Client } from "../client.ts";
-import { pendingReport, V2Pending } from "../pending.ts";
+import { pendingReport, sameDirectorySet, V2Pending } from "../pending.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 import { observeRequestProjection } from "../../../tests/support/request-observation.ts";
+
+Deno.test("sameDirectorySet compares membership rather than order or identity", () => {
+  assertEquals(sameDirectorySet(undefined, new Set()), false);
+  assertEquals(sameDirectorySet(new Set(), new Set()), true);
+  assertEquals(
+    sameDirectorySet(new Set(["a", "b"]), new Set(["b", "a"])),
+    true,
+  );
+  assertEquals(sameDirectorySet(new Set(["a"]), new Set(["b"])), false);
+  assertEquals(sameDirectorySet(new Set(["a"]), new Set()), false);
+});
+
+for (const mode of ["reply", "current"] as const) {
+  Deno.test(`unchanged locations do not invalidate an overlapping ${mode} inventory`, async () => {
+    const entered = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const client = {
+      effect: () => Promise.resolve(),
+      read: async () => {
+        entered.resolve();
+        await release.promise;
+        return { data: [] };
+      },
+    } as unknown as V2Client;
+    const owner = new V2Pending(
+      () => client,
+      () => ({ directory: "/repo" }),
+      () => {},
+    );
+    owner.retainLocations(new Set(["/repo"]));
+    owner.acceptPermission({ directory: "/repo" }, {
+      id: "req",
+      sessionID: "ses_one",
+      action: "read",
+      resources: [],
+    });
+    const result = mode === "reply"
+      ? owner.permissions.replyPermission(
+        {
+          sessionID: "opcv2-ses_one",
+          requestID: "req",
+          optionId: "once",
+        },
+        undefined,
+        true,
+      )
+      : owner.permissions.currentPermissions!("opcv2-ses_one");
+    await entered.promise;
+    owner.retainLocations(new Set(["/repo"]));
+    release.resolve();
+    await result;
+    assertEquals(owner.settled("permission", "req"), true);
+  });
+}
+
+Deno.test("contract current reads native inventory even without a retained permission", async () => {
+  const reads: unknown[] = [];
+  const client = {
+    read: (run: (api: unknown) => Promise<unknown>) =>
+      run({
+        permission: {
+          request: {
+            list: (input: unknown) => {
+              reads.push(input);
+              return Promise.resolve({
+                data: [{
+                  id: "live",
+                  sessionID: "ses_one",
+                  action: "read",
+                  resources: [],
+                }, {
+                  id: "foreign",
+                  sessionID: "ses_other",
+                  action: "read",
+                  resources: [],
+                }],
+              });
+            },
+          },
+        },
+      }),
+  } as unknown as V2Client;
+  const owner = new V2Pending(
+    () => client,
+    () => ({ directory: "/repo" }),
+    () => {},
+  );
+  const { items } = await owner.contract.permissions.current({
+    id: "opcv2-ses_one" as SessionID,
+  }, { signal: new AbortController().signal });
+  assertEquals(reads, [{ location: { directory: "/repo" } }]);
+  assertEquals(items.map((row) => [row.id, row.ownerSessionID]), [
+    ["live", "opcv2-ses_one"],
+  ]);
+});
+
+for (const mode of ["unlocated", "unloaded", "disconnected"] as const) {
+  Deno.test(`current permission inventory fails closed when ${mode}`, async () => {
+    let reads = 0;
+    const client = {
+      read: () => {
+        reads++;
+        return Promise.resolve({ data: [] });
+      },
+    } as unknown as V2Client;
+    const owner = new V2Pending(
+      () => client,
+      () => mode === "unlocated" ? undefined : { directory: "/repo" },
+      () => {},
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => mode !== "disconnected",
+    );
+    if (mode === "unloaded") {
+      owner.acceptPermission({ directory: "/repo" }, {
+        id: "req",
+        sessionID: "ses_one",
+        action: "read",
+        resources: [],
+      });
+      owner.retainLocations(new Set());
+    }
+    const error = await assertRejects(
+      () => owner.permissions.currentPermissions!("opcv2-ses_one"),
+      OperationFailure,
+    );
+    assertEquals([error.outcome, error.code, reads], [
+      "unavailable",
+      "native.unavailable",
+      0,
+    ]);
+    assertEquals(owner.settled("permission", "req"), false);
+  });
+}
 
 for (const outcome of ["pending", "unknown", "event"] as const) {
   Deno.test(`V2 automatic permission verification: ${outcome}`, async () => {

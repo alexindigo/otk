@@ -171,6 +171,42 @@ test("permission retention protects fresh asking keys and fails closed for stale
   }
 });
 
+test("permission retention excludes reconciling unknown replies after other pending worksets clear", async () => {
+  let pending = [request("unknown")], lists = 0;
+  const f = await setup({
+    listPermissions: () => {
+      lists++;
+      return Promise.resolve(pending);
+    },
+    currentPermissions: () => Promise.resolve(pending),
+    replyPermission: () =>
+      Promise.reject(
+        new OperationFailure("unknown", "native.unknown", undefined),
+      ),
+  });
+  try {
+    f.index.upsert(entry(session, 0));
+    f.store.setAuto(session, true);
+    await waitFor(() => f.store.unconfirmed(session, "unknown"), Boolean);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    pending = [];
+    f.index.upsert(entry(session, 0));
+    await waitFor(() => lists, (n) => n === 2);
+    f.feature.connection("connecting");
+    assertEquals([...f.feature.pendingSessions()], []);
+    assertEquals(f.feature.hasPendingForInstance("host"), true);
+    settled(f.store, "unrelated");
+    const calls = await sweep(f.feature, f.store);
+    assert(calls[0].excludeRequests?.has(JSON.stringify([session, "unknown"])));
+    assertEquals(
+      f.store.list([session], undefined, 10).map((r) => r.requestID),
+      ["unknown"],
+    );
+  } finally {
+    await f.close();
+  }
+});
+
 test("permission retention uses pending request identities after asking attention disappears", async () => {
   const f = await setup({
     listPermissions: () => Promise.resolve([request("pending")]),

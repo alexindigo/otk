@@ -31,6 +31,84 @@ function start(
   }, ancestors);
 }
 
+for (const action of ["retire", "confirm"] as const) {
+  test(`exact auto ${action} scopes ID/session/request/source/outcome, rolls back and notifies family`, async () => {
+    const db = new OtkDb(await fixture(), [permissionMigrations], {
+      busyms: 5000,
+    });
+    const store = new PermissionStore(db);
+    try {
+      const target = start(store, "ask", "auto", ["root"]);
+      const sibling = start(store, "ask");
+      const manual = start(store, "ask", "manual");
+      const confirmed = start(store, "done");
+      store.finish(confirmed, { outcome: "confirmed" });
+      const failed = start(store, "failed");
+      store.finish(failed, { outcome: "failed", error: "old" });
+      const changes: PermissionChange[] = [];
+      store.listen((change) => changes.push(change));
+      const apply = function apply(
+        id: number,
+        session = "child",
+        request = "ask",
+        tx?: Parameters<PermissionStore["confirmAutoStartByID"]>[3],
+      ) {
+        return action === "confirm"
+          ? store.confirmAutoStartByID(id, session, request, tx)
+          : store.retireAutoStartByID(id, session, request, {
+            error: "retry",
+            failure: '{"code":"retry"}',
+          }, tx);
+      };
+      for (
+        const [id, session, request] of [
+          [target, "foreign", "ask"],
+          [target, "child", "other"],
+          [manual, "child", "ask"],
+          [confirmed, "child", "done"],
+          [failed, "child", "failed"],
+          [99999, "child", "ask"],
+        ] as const
+      ) assertEquals(apply(id, session, request), false);
+      assertEquals(changes, []);
+      assertThrows(() =>
+        db.write((tx) => {
+          assertEquals(apply(target, "child", "ask", tx), true);
+          assertEquals(changes, []);
+          throw new Error("rollback");
+        })
+      );
+      assertEquals(changes, []);
+      assertEquals(store.list(["root"], undefined, 10)[0].outcome, "started");
+      assertEquals(apply(target), true);
+      assertEquals(changes, [{
+        kind: "activity",
+        sessions: ["child", "root"],
+        requests: [{
+          session: "child",
+          requestID: "ask",
+          outcome: action === "confirm" ? "confirmed" : "failed",
+        }],
+      }]);
+      const rows = new Map(
+        store.list(["child"], undefined, 100).map((r) => [r.id, r]),
+      );
+      assertEquals([rows.get(sibling)!.outcome, rows.get(manual)!.outcome], [
+        "started",
+        "started",
+      ]);
+      assertEquals(
+        rows.get(target)!.error,
+        action === "confirm" ? undefined : "retry",
+      );
+      assertEquals(apply(target), false);
+      assertEquals(changes.length, 1);
+    } finally {
+      await db.close();
+    }
+  });
+}
+
 test("settled activity policy preserves unsettled/manual failures and exact live exclusions", () => {
   assertEquals(
     DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS,

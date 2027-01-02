@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
-import type { ReportPort, SessionID } from "@otk/contract";
+import { assertEquals, assertRejects } from "@std/assert";
+import type {
+  PermissionsCapability,
+  ReportPort,
+  RequestFact,
+  SessionID,
+} from "@otk/contract";
+import { OperationFailure } from "@otk/protocol";
 import { OtkDb, permissionMigrations, PermissionStore } from "@otk/store";
 import { PermissionFeature } from "../../../../core/features/approvals.ts";
 import { register as forms } from "../../../../core/features/forms.ts";
@@ -8,10 +14,206 @@ import { register as permissions } from "../../../../core/features/permissions.t
 import { register as questions } from "../../../../core/features/questions.ts";
 import { InstanceRegistry } from "../../../../core/instances.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
-import { hostContractAdapter } from "../../../../core/reports/host.ts";
+import {
+  hostContractAdapter,
+  permissionFactsToRequests,
+} from "../../../../core/reports/host.ts";
 import { reportedPermissions } from "../../../../core/reports/reads.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
 import { RpcRegistry } from "../../../../core/ws/registry.ts";
+
+Deno.test("permissionFactsToRequests preserves explicit owners and ignores other request kinds", () => {
+  const rows = permissionFactsToRequests("tstv1-root" as SessionID, [
+    { id: "p", kind: "permission" },
+    {
+      id: "child",
+      kind: "permission",
+      ownerSessionID: "tstv1-child" as SessionID,
+      time: 5,
+    },
+    { id: "q", kind: "question" },
+  ], 10);
+  assertEquals(rows.map((row) => [row.id, row.sessionID, row.time]), [
+    ["p", "tstv1-root", 10],
+    ["child", "tstv1-child", 5],
+  ]);
+  assertEquals(Object.hasOwn(rows[0], "toolCall"), false);
+});
+
+function currentInventoryHost(port: PermissionsCapability, declared: boolean) {
+  let report!: ReportPort;
+  let stream!: string;
+  const index = new IndexStore();
+  const harness = hostContractAdapter({
+    adapter(reports) {
+      report = reports;
+      return {
+        start() {
+          report.status({
+            capabilities: [
+              "permissions.list",
+              "permissions.reply",
+              ...(declared ? ["permissions.current"] : []),
+            ],
+          });
+          stream = report.open({}).stream;
+          return Promise.resolve({});
+        },
+        stop: () => Promise.resolve({}),
+        retire: () => Promise.resolve({}),
+        sessions: {
+          get: () => Promise.reject(new Error("unexpected get")),
+          identities: () => Promise.reject(new Error("unexpected identities")),
+          list: () => Promise.reject(new Error("unexpected list")),
+          children: () => Promise.reject(new Error("unexpected children")),
+        },
+        messages: {
+          list: () => Promise.reject(new Error("unexpected messages")),
+        },
+        capabilities: { permissions: port },
+      };
+    },
+    registration: {
+      kind: "test",
+      sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+    },
+    environment: { id: "place", epoch: 1, facets: {} },
+    settings: {},
+    publication: new TranscriptPublication({
+      replayops: 30,
+      replaybytes: 30000,
+    }),
+    bridgeDeps: { now: () => 10, diagnostic() {} },
+  });
+  async function start() {
+    await harness.core.start({
+      index,
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+      invalidate() {},
+      indexUpsert(row) {
+        index.upsertMetadata(row);
+      },
+    });
+    report.sessions({
+      stream,
+      upsert: [{
+        id: "tstv1-root" as SessionID,
+        workspace: { kind: "directory", path: "/work" },
+      }],
+    });
+  }
+  return { harness, start, reports: () => ({ report, stream }) };
+}
+
+for (const implemented of [false, true]) {
+  for (const declared of [false, true]) {
+    Deno.test(`host exposes current only when implemented and declared: ${implemented}/${declared}`, async () => {
+      const fixture = currentInventoryHost({
+        list: () => Promise.resolve({ items: [] }),
+        reply: () => Promise.resolve({}),
+        ...(implemented
+          ? { current: () => Promise.resolve({ items: [] }) }
+          : {}),
+      }, declared);
+      try {
+        await fixture.start();
+        assertEquals(
+          typeof fixture.harness.capabilities.permissions?.currentPermissions,
+          implemented && declared ? "function" : "undefined",
+        );
+      } finally {
+        await fixture.harness.core.stop();
+      }
+    });
+  }
+}
+
+Deno.test("host current inventory is unshared, reconciles the bridge, and returns live facts independently of views", async () => {
+  const reads: ReturnType<
+    typeof Promise.withResolvers<{ items: RequestFact[] }>
+  >[] = [];
+  const fixture = currentInventoryHost({
+    list: () => Promise.resolve({ items: [] }),
+    reply: () => Promise.resolve({}),
+    current() {
+      const read = Promise.withResolvers<{ items: RequestFact[] }>();
+      reads.push(read);
+      return read.promise;
+    },
+  }, true);
+  try {
+    await fixture.start();
+    const capability = fixture.harness.capabilities.permissions!;
+    const a = capability.currentPermissions!("tstv1-root");
+    const b = capability.currentPermissions!("tstv1-root");
+    assertEquals(reads.length, 2);
+    // A newer publication may exclude a stale pull from the bridge view. The
+    // caller still receives exactly the live read's native proof, not that view.
+    const { report, stream } = fixture.reports();
+    report.requests({
+      stream,
+      session: "tstv1-root" as SessionID,
+      upsert: [{
+        id: "newer",
+        kind: "permission",
+      }],
+    });
+    reads[0].resolve({ items: [{ id: "live-a", kind: "permission" }] });
+    reads[1].resolve({ items: [{ id: "live-b", kind: "permission" }] });
+    assertEquals((await a).map((row) => row.id), ["live-a"]);
+    assertEquals((await b).map((row) => row.id), ["live-b"]);
+    const c = capability.currentPermissions!("tstv1-root");
+    reads[2].resolve({ items: [{ id: "reconciled", kind: "permission" }] });
+    await c;
+    assertEquals(
+      reportedPermissions(fixture.harness.core, "tstv1-root")?.map((row) =>
+        row.id
+      ),
+      ["reconciled"],
+    );
+  } finally {
+    await fixture.harness.core.stop();
+  }
+});
+
+for (const change of ["stopped", "restarted"] as const) {
+  Deno.test(`host current fails closed across ${change} bridge lifetime`, async () => {
+    const read = Promise.withResolvers<{ items: RequestFact[] }>();
+    const fixture = currentInventoryHost({
+      list: () => Promise.resolve({ items: [] }),
+      reply: () => Promise.resolve({}),
+      current: () => read.promise,
+    }, true);
+    try {
+      await fixture.start();
+      const current = fixture.harness.capabilities.permissions!
+        .currentPermissions!;
+      const pending = current("tstv1-root");
+      const rejected = assertRejects(() => pending, OperationFailure);
+      await fixture.harness.core.stop();
+      if (change === "restarted") await fixture.start();
+      read.resolve({ items: [] });
+      const error = await rejected;
+      assertEquals([error.outcome, error.code], [
+        "unavailable",
+        "native.unavailable",
+      ]);
+      if (change === "stopped") {
+        const absent = await assertRejects(
+          () => current("tstv1-root"),
+          OperationFailure,
+        );
+        assertEquals(absent.outcome, "unavailable");
+      }
+    } finally {
+      await fixture.harness.core.stop();
+    }
+  });
+}
 
 Deno.test("the browser RPC registry serves descendant report views without native pending-list or write ports", async function testRequestRpc() {
   const root = "tstv1-root" as SessionID;
