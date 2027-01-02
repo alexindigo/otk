@@ -4,6 +4,7 @@ import { type Element, Match, Switch } from "solid-js";
 import { ControlIcon } from "./ControlValue.tsx";
 import { SearchIcon } from "./ChromeIcons.tsx";
 import { tooltip } from "./tooltip.ts";
+import "./SearchField.css" with { type: "text" };
 
 type SearchFieldProps = {
   label: string;
@@ -17,6 +18,8 @@ type SearchFieldProps = {
   autofocus?: boolean;
   maxLength?: number;
   frame?: "picker" | "panel";
+  surface?: "ghost" | "bordered";
+  class?: string;
   combobox?: { controls: string; active?: string; expanded: boolean };
   inputRef?(input: HTMLInputElement): void;
   onQuery(value: string): void;
@@ -27,6 +30,7 @@ type SearchFieldProps = {
 export default function SearchField(props: SearchFieldProps): Element {
   const input = (
     <input
+      class="otk-search-field-input"
       ref={(element) => props.inputRef?.(element)}
       type={props.textInput ? undefined : "search"}
       name={props.name}
@@ -51,17 +55,26 @@ export default function SearchField(props: SearchFieldProps): Element {
   return (
     <Switch fallback={input}>
       <Match when={props.frame === "panel"}>
-        <label class="otk-session-search">
+        <label
+          class={[
+            "otk-search-field otk-search-field-panel",
+            props.surface === "bordered" ? "is-bordered" : undefined,
+            props.class,
+          ].filter(Boolean).join(" ")}
+        >
           <ControlIcon>
-            <SearchIcon class="otk-session-search-icon" />
+            <SearchIcon class="otk-search-field-icon" />
           </ControlIcon>
           {input}
         </label>
       </Match>
       <Match when={props.frame === "picker"}>
-        <div class="otk-picker-search">
-          <span class="otk-picker-search-icon">
-            <SearchIcon />
+        <div
+          class={["otk-search-field otk-search-field-picker", props.class]
+            .filter(Boolean).join(" ")}
+        >
+          <span class="otk-search-field-icon-cell">
+            <SearchIcon class="otk-search-field-icon" />
           </span>
           {input}
         </div>

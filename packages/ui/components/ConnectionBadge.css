@@ -10,14 +10,6 @@
 .otk-connection-heading {
   grid-area: 1 / 2 / 2 / 4;
   align-self: start;
-  display: grid;
-  grid-template-columns: subgrid;
-  align-items: center;
-  min-block-size: var(--control-size);
-  min-inline-size: 0;
-  padding: 0;
-  color: inherit;
-  text-align: start;
 }
 .otk-connection-reload {
   grid-area: 1 / 1;
@@ -36,9 +28,6 @@
 .otk-connection.is-lamp-only > .otk-connection-reload {
   color: var(--connection-color, var(--connection-light-disconnected));
 }
-.otk-server-label {
+.otk-connection-label {
   padding-inline-start: var(--space-1);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }

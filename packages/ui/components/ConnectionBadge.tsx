@@ -50,7 +50,12 @@ export default function ConnectionBadge(props: {
   });
   const heading = () => (
     <ServerIdentity
-      variant="connection"
+      layout="subgrid"
+      heading="span"
+      class={props.onSettings
+        ? "otk-connection-heading otk-server-status"
+        : "otk-connection-heading"}
+      labelClass="otk-connection-label"
       id={props.sidecar.id}
       description={connectionLabel(props.sidecar)}
       help={props.onSettings

@@ -694,6 +694,8 @@ export default function ProjectSessions(
           </Show>
           <SearchField
             frame="panel"
+            class="otk-session-search"
+            surface={props.map ? "bordered" : "ghost"}
             inputRef={(element) => search = element}
             label="Search sessions by title"
             placeholder="Find a session"

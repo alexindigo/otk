@@ -300,6 +300,7 @@ export default function ListPicker<T = string>(props: {
                 {(label) => (
                   <SearchField
                     frame={props.compact ? "picker" : undefined}
+                    class="otk-picker-search"
                     inputRef={(element) => search = element}
                     label={label()}
                     title={props.compact ? label() : undefined}

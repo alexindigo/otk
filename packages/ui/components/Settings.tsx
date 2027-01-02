@@ -167,7 +167,9 @@ export default function Settings(props: {
                 data-settings-sidecar={sidecar().id}
               >
                 <ServerIdentity
-                  variant="settings"
+                  element="header"
+                  heading="h2"
+                  layout="row"
                   label={sidecar().label}
                   actions={
                     <Show when={sidecar().id !== LOCAL_SIDECAR}>

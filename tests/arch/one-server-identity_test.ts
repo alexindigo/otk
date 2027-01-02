@@ -4,9 +4,8 @@ import { uiSources } from "./analysis.ts";
 import { components, secondShape } from "./one-status-shape.ts";
 
 const serverIdentity = {
-  "otk-connection-heading": `${components}ServerIdentity.tsx`,
+  "otk-server-identity": `${components}ServerIdentity.tsx`,
   "otk-server-label": `${components}ServerIdentity.tsx`,
-  "otk-server-check-head": `${components}ServerIdentity.tsx`,
 };
 
 Deno.test("D85: connection and server-check headers share one server identity face", async () => {
@@ -17,15 +16,15 @@ Deno.test("D85: connection and server-check headers share one server identity fa
   assertEquals(
     secondShape(
       "Fixture.tsx",
-      '<div class={["otk-server-check-head", extra]}>{label}</div>',
+      '<div class={["otk-server-identity", extra]}>{label}</div>',
       serverIdentity,
     ),
-    ["Fixture.tsx:1: otk-server-check-head"],
+    ["Fixture.tsx:1: otk-server-identity"],
   );
   assertEquals(
     secondShape(
       "Fixture.tsx",
-      '<ServerIdentity variant="check" label={label} />',
+      '<ServerIdentity layout="subgrid" heading="h3" label={label} />',
       serverIdentity,
     ),
     [],
