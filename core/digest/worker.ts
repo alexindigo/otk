@@ -24,6 +24,7 @@ import {
   resolveDirtyUpdated,
   selectScopedPendingRows,
   shouldAdmitScopedSession,
+  shouldContinueScopedDrain,
 } from "./scope-admission.ts";
 import {
   persistedProjectIdentities,
@@ -233,6 +234,7 @@ function drainScopedPending(): void {
     !scheduler || !store || !sink || lifetime.signal.aborted
   ) return;
   scopedAdmissionRunning = true;
+  let failed = false;
   void scheduler.execute(
     (signal, turn) =>
       execution.run({ signal, turn }, () =>
@@ -280,6 +282,7 @@ function drainScopedPending(): void {
     lifetime.signal,
     "attention",
   ).catch((error) => {
+    failed = true;
     if (!lifetime.signal.aborted && !isCancellation(error)) {
       post({
         t: "error",
@@ -292,9 +295,12 @@ function drainScopedPending(): void {
   }).finally(() => {
     scopedAdmissionRunning = false;
     if (
-      pendingScopedSessions.size &&
-      canAdmitScopedWork(managedReader, readerReady) &&
-      !lifetime.signal.aborted
+      shouldContinueScopedDrain(
+        failed,
+        pendingScopedSessions.size,
+        canAdmitScopedWork(managedReader, readerReady),
+        lifetime.signal.aborted,
+      )
     ) {
       drainScopedPending();
     }

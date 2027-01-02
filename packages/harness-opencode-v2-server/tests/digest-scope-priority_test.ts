@@ -469,14 +469,15 @@ test("2.479 Case A: managed reader defers pre-ready scoped admission, drops navi
       releaseBridge.release("viewer");
       releaseBridge.readerConnecting();
       releaseBridge.readerStatus(true);
-      await waitFor(
-        () =>
-          new Promise<boolean>((resolve) => {
-            releaseBridge.observeReaderInitialComplete(() => resolve(true));
-          }),
-        Boolean,
-        15000,
-      );
+      let initialComplete = false;
+      const stopInitial = releaseBridge.observeReaderInitialComplete(() => {
+        initialComplete = true;
+      });
+      try {
+        await waitFor(() => Promise.resolve(initialComplete), Boolean, 15000);
+      } finally {
+        stopInitial();
+      }
       // Sync with worker to ensure no deferred scoped admission ran for abandonedID.
       await releaseBridge.hydrate(
         ["opcv2-ses_sync_noop"],

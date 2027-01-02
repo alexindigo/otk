@@ -14,6 +14,7 @@ import {
   resolveDirtyUpdated,
   selectScopedPendingRows,
   shouldAdmitScopedSession,
+  shouldContinueScopedDrain,
 } from "../../../core/digest/scope-admission.ts";
 
 Deno.test("canAdmitScopedWork defers managed readers until ready and allows unmanaged readers immediately", () => {
@@ -21,6 +22,14 @@ Deno.test("canAdmitScopedWork defers managed readers until ready and allows unma
   assertEquals(canAdmitScopedWork(true, true), true);
   assertEquals(canAdmitScopedWork(false, false), true);
   assertEquals(canAdmitScopedWork(false, true), true);
+});
+
+Deno.test("shouldContinueScopedDrain halts immediate re-scheduling after failure, abort, empty queue, or unreadiness", () => {
+  assertEquals(shouldContinueScopedDrain(false, 2, true, false), true);
+  assertEquals(shouldContinueScopedDrain(true, 2, true, false), false);
+  assertEquals(shouldContinueScopedDrain(false, 0, true, false), false);
+  assertEquals(shouldContinueScopedDrain(false, 2, false, false), false);
+  assertEquals(shouldContinueScopedDrain(false, 2, true, true), false);
 });
 
 Deno.test("collectActiveScopedSessions and filterStillScopedSessions track multi-owner scope replacement and release", () => {

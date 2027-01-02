@@ -19,6 +19,18 @@ export function canAdmitScopedWork(
   return !managedReader || readerReady;
 }
 
+/** Continue draining newly queued scoped sessions only after a non-failed pass;
+ * a failed pass retains pending IDs for the next explicit scope or reader.ready
+ * signal instead of spinning immediately. */
+export function shouldContinueScopedDrain(
+  failed: boolean,
+  pendingCount: number,
+  admitted: boolean,
+  aborted: boolean,
+): boolean {
+  return !failed && pendingCount > 0 && admitted && !aborted;
+}
+
 /** Union of all session IDs currently scoped by any active viewer lease. */
 export function collectActiveScopedSessions(
   scopes: ReadonlyMap<string, readonly string[]>,
