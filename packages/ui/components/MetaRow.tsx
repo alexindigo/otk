@@ -16,10 +16,13 @@ import { hasLayoutBox } from "../keyboard/focus.ts";
 import {
   createMetaRowRegistry,
   fitMetaFrames,
+  metaItemCanCompact,
+  metaRowElements,
   type MetaRowRegistry,
   type MetaRowSettledSnapshot,
   metaRowSettledUnchanged,
   orderedMetaFrames,
+  unownedMetaWidths,
 } from "./meta-row-fit.ts";
 import "./ChromeMeta.css" with { type: "text" };
 
@@ -75,7 +78,7 @@ export function MetaItem(props: {
           rank: () => props.rank,
           required: () => !!props.required,
           canCompact: () =>
-            !!props.compactInPlace || props.compact !== undefined,
+            metaItemCanCompact(props.compactInPlace, props.compact),
         });
       }}
       class={["otk-meta-item", props.class]}
@@ -145,6 +148,7 @@ export function MetaRow(
         }
         const gap = parseFloat(getComputedStyle(root).columnGap) || 0;
         const registered = orderedMetaFrames(root, registry.frames);
+        const fixedWidths = unownedMetaWidths(root, registered);
         const children = registered.map((frame) => frame.element);
         const currentAvailable = root.getBoundingClientRect().width;
         if (
@@ -155,6 +159,7 @@ export function MetaRow(
           const current: MetaRowSettledSnapshot = {
             available: currentAvailable,
             gap,
+            fixedWidths,
             children: children.map((item) => ({
               width: item.hidden ? 0 : item.getBoundingClientRect().width,
               hidden: Boolean(item.hidden),
@@ -167,6 +172,7 @@ export function MetaRow(
         settled = fitMetaFrames(registered, {
           available: () => root.getBoundingClientRect().width,
           gap,
+          fixedWidths,
           reflowLead: props.reflowLead,
           intrinsic: props.intrinsic
             ? (width) => {
@@ -184,11 +190,8 @@ export function MetaRow(
       const onResize = () => fitItems(true);
       const resize = new ResizeObserver(onResize);
       const update = () => {
-        const attached = new Set(
-          orderedMetaFrames(root, registry.frames).map((frame) =>
-            frame.element
-          ),
-        );
+        // Unowned siblings are observed read-only so width changes refit the row.
+        const attached = new Set(metaRowElements(root));
         for (const item of items) {
           if (!attached.has(item)) {
             resize.unobserve(item);

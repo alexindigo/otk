@@ -11,6 +11,7 @@ export interface MetaRowSettledSnapshot {
   available: number;
   gap: number;
   children: readonly MetaRowChildSnapshot[];
+  fixedWidths?: readonly number[];
 }
 
 export interface RegisteredMetaFrame {
@@ -24,6 +25,34 @@ export interface RegisteredMetaFrame {
 export interface MetaRowRegistry {
   register(frame: RegisteredMetaFrame): () => void;
   notify(): void;
+}
+
+/** Match the compact face's Show eligibility, including falsy render values. */
+export function metaItemCanCompact(
+  compactInPlace: boolean | undefined,
+  compact: unknown,
+): boolean {
+  return !!compactInPlace || Boolean(compact);
+}
+
+/** Direct HTML layout participants, without taking ownership of their state. */
+export function metaRowElements(root: HTMLElement): HTMLElement[] {
+  const elementType = root.ownerDocument.defaultView?.HTMLElement;
+  return Array.from(root.children).filter((element): element is HTMLElement =>
+    !!elementType && element instanceof elementType
+  );
+}
+
+/** Unregistered siblings reserve read-only width but can never yield for us. */
+export function unownedMetaWidths(
+  root: HTMLElement,
+  frames: readonly RegisteredMetaFrame[],
+): readonly number[] {
+  const owned = new Set(frames.map((frame) => frame.element));
+  return metaRowElements(root).filter((element) =>
+    !owned.has(element) && !element.hidden &&
+    element.getClientRects().length > 0
+  ).map((element) => element.getBoundingClientRect().width);
 }
 
 /** Registration owns membership; consumers never discover arbitrary DOM roots. */
@@ -66,10 +95,12 @@ export function fitMetaFrames(
   options: {
     available(): number;
     gap: number;
+    fixedWidths?: readonly number[];
     reflowLead?: boolean;
     intrinsic?(width: number): void;
   },
 ): MetaRowSettledSnapshot {
+  const fixedWidths = options.fixedWidths ?? [];
   const children = frames.map((frame) => frame.element);
   const byYield = frames.map((frame, index) => ({
     frame,
@@ -86,7 +117,7 @@ export function fitMetaFrames(
     item.getBoundingClientRect().width,
   ]));
   const total = () => {
-    const visible = [...widths.values()];
+    const visible = [...widths.values(), ...fixedWidths];
     return visible.reduce((sum, width) => sum + width, 0) +
       Math.max(0, visible.length - 1) * options.gap;
   };
@@ -96,7 +127,7 @@ export function fitMetaFrames(
   const lead = children[0];
   if (
     options.reflowLead && lead &&
-    reflowMetaLead(total(), available, children.length)
+    reflowMetaLead(total(), available, children.length + fixedWidths.length)
   ) {
     lead.classList.add("is-own-line");
     widths.delete(lead);
@@ -123,6 +154,7 @@ export function fitMetaFrames(
   return {
     available: options.available(),
     gap: options.gap,
+    fixedWidths,
     children: children.map((item) => ({
       width: item.hidden
         ? 0
@@ -149,10 +181,16 @@ export function metaRowSettledUnchanged(
   current: MetaRowSettledSnapshot,
   epsilon = 0.5,
 ): boolean {
+  const previousFixed = previous.fixedWidths ?? [];
+  const currentFixed = current.fixedWidths ?? [];
   if (
     Math.abs(previous.available - current.available) > epsilon ||
     Math.abs(previous.gap - current.gap) > epsilon ||
-    previous.children.length !== current.children.length
+    previous.children.length !== current.children.length ||
+    previousFixed.length !== currentFixed.length ||
+    previousFixed.some((width, index) =>
+      Math.abs(width - currentFixed[index]) > epsilon
+    )
   ) return false;
   return previous.children.every((child, index) => {
     const next = current.children[index];

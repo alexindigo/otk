@@ -3,8 +3,12 @@ import { assert, assertEquals, assertMatch, assertNotMatch } from "@std/assert";
 import {
   createMetaRowRegistry,
   fitMetaFrames,
+  metaItemCanCompact,
+  metaRowElements,
+  metaRowSettledUnchanged,
   orderedMetaFrames,
   type RegisteredMetaFrame,
+  unownedMetaWidths,
 } from "../components/meta-row-fit.ts";
 
 function frameFixture(
@@ -32,6 +36,7 @@ function frameFixture(
         ? input.compact ?? input.width ?? 80
         : input.width ?? 80,
     }),
+    getClientRects: () => [{}],
     compareDocumentPosition: (other: HTMLElement) =>
       index < positions.get(other)! ? 4 : index > positions.get(other)! ? 2 : 0,
   } as unknown as HTMLElement;
@@ -57,7 +62,7 @@ Deno.test("W2B: MetaRow fits registered owned frames and exposes declarative key
   assert(source.includes("onCleanup(() => unregister?.())"));
   assertMatch(
     source,
-    /canCompact:\s*\(\) =>\s*!!props.compactInPlace \|\| props.compact !== undefined/,
+    /canCompact:\s*\(\) =>\s*metaItemCanCompact\(/,
   );
   assert(
     source.includes(
@@ -72,6 +77,8 @@ Deno.test("W2B: MetaRow fits registered owned frames and exposes declarative key
   );
   assert(source.includes("<MetaRowRegistryContext value={registry}>"));
   assert(source.includes("orderedMetaFrames(root, registry.frames)"));
+  assert(source.includes("unownedMetaWidths(root, registered)"));
+  assert(source.includes("new Set(metaRowElements(root))"));
   assert(source.includes("resize.observe(item)"));
   assert(source.includes("resize.unobserve(item)"));
   assert(source.includes("mutation.observe(root"));
@@ -207,4 +214,86 @@ Deno.test("MetaRow reflows the visual lead and measures intrinsic width before y
   fitMetaFrames([lead.frame, fact.frame], { available: () => 0, gap: 8 });
   assertEquals(outsider.element.hidden, true);
   assertEquals(outsider.element.classList.contains("is-compact"), true);
+});
+
+Deno.test("MetaRow budgets read-only unowned widths and their gaps before yielding owned frames", () => {
+  const root = {
+    ownerDocument: { defaultView: { HTMLElement: Object } },
+    children: [],
+  } as unknown as HTMLElement;
+  const required = frameFixture(root, 0, { rank: 1, required: true });
+  const optional = frameFixture(root, 1, { rank: 2 });
+  const outsider = frameFixture(root, 2);
+  const hidden = frameFixture(root, 3);
+  hidden.element.hidden = true;
+  const noBox = frameFixture(root, 4);
+  Object.assign(noBox.element, { getClientRects: () => [] });
+  const nonHtml = Object.create(null);
+  Object.assign(root, {
+    children: Object.freeze([
+      required.element,
+      optional.element,
+      outsider.element,
+      hidden.element,
+      noBox.element,
+      nonHtml,
+    ]),
+  });
+  const frames = [required.frame, optional.frame];
+  assertEquals(metaRowElements(root).length, 5);
+  const fixedWidths = Object.freeze(unownedMetaWidths(root, frames));
+  Object.freeze(outsider.element);
+  let intrinsic = 0;
+  const options = {
+    available: () => 200,
+    gap: 8,
+    fixedWidths,
+    intrinsic: (width: number) => intrinsic = width,
+  };
+  const fitted = fitMetaFrames(frames, options);
+  assertEquals(fitted.children.map((item) => item.hidden), [false, true]);
+  assertEquals(intrinsic, 256);
+  assertEquals(outsider.element.hidden, false);
+  assertEquals(outsider.element.classList.contains("is-compact"), false);
+  assertEquals(outsider.element.classList.contains("is-own-line"), false);
+  assertEquals(fixedWidths, [80]);
+  const fixedOnly = { ...options, fixedWidths: [30, 40] };
+  fitMetaFrames([], fixedOnly);
+  assertEquals(intrinsic, 78);
+});
+
+Deno.test("MetaItem falsy compact faces do not compact required full labels into empty frames", () => {
+  const root = {} as HTMLElement;
+  for (const compact of [false, null, "", 0, undefined]) {
+    const item = frameFixture(root, 0, { required: true, compact: 0 });
+    item.frame.canCompact = () => metaItemCanCompact(undefined, compact);
+    const result = fitMetaFrames([item.frame], {
+      available: () => 10,
+      gap: 8,
+    });
+    assertEquals(result.children[0].compact, false);
+    assertEquals(result.children[0].hidden, false);
+    assertEquals(metaItemCanCompact(true, compact), true);
+  }
+  assertEquals(metaItemCanCompact(false, "compact label"), true);
+  assertEquals(metaItemCanCompact(false, { face: true }), true);
+});
+
+Deno.test("MetaRow settled geometry refits when an unowned sibling changes width", () => {
+  const previous = {
+    available: 200,
+    gap: 8,
+    children: [],
+    fixedWidths: [40],
+  };
+  const current = { ...previous, fixedWidths: [80] };
+  assertEquals(metaRowSettledUnchanged(previous, current), false);
+  assertEquals(
+    metaRowSettledUnchanged(previous, { ...current, fixedWidths: [40.3] }),
+    true,
+  );
+  assertEquals(
+    metaRowSettledUnchanged(previous, { ...current, fixedWidths: [] }),
+    false,
+  );
 });
