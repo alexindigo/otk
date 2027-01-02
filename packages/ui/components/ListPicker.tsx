@@ -21,6 +21,7 @@ import { selection } from "./selection.ts";
 import SelectionContent from "./SelectionContent.tsx";
 import PickerTrigger from "./PickerTrigger.tsx";
 import SearchField from "./SearchField.tsx";
+import type { UnsettledPaint } from "./Unsettled.tsx";
 
 const pickerClass = (extra?: string) => `otk-list-picker ${extra ?? ""}`;
 const triggerClass = (extra?: string) => `otk-control-trigger ${extra ?? ""}`;
@@ -90,6 +91,7 @@ export default function ListPicker<T = string>(props: {
     ComponentProps<"button">,
     "name" | "aria-describedby" | "aria-invalid"
   >;
+  triggerUnsettled?: UnsettledPaint;
   groups: readonly PickerGroup<T>[];
   selected?: string;
   search?: string;
@@ -235,6 +237,7 @@ export default function ListPicker<T = string>(props: {
         : <PickerTrigger kind="list">{props.trigger}</PickerTrigger>}
       triggerClass={triggerClass(props.triggerClass)}
       triggerAttributes={props.triggerAttributes}
+      triggerUnsettled={props.triggerUnsettled}
       class={pickerClass(props.class)}
       size={props.compact ? "picker" : undefined}
       scroll={props.replaceList ? "surface" : "content"}

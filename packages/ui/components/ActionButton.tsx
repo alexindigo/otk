@@ -4,6 +4,7 @@ import {
   createSignal,
   createUniqueId,
   type Element,
+  onSettled,
   Show,
 } from "solid-js";
 import { dynamic } from "@solidjs/web";
@@ -15,10 +16,12 @@ import type { location, selection } from "./selection.ts";
 import { commandHints, useCommandPorts } from "../keyboard/context.tsx";
 import { tooltip } from "./tooltip.ts";
 import ButtonFace from "./ButtonFace.tsx";
+import ActionSlot from "./ActionSlot.tsx";
+import { focusControl } from "../keyboard/focus.ts";
 import type { ButtonAppearance } from "./button-appearance.ts";
 import { unsettled, type UnsettledPaint } from "./Unsettled.tsx";
 import {
-  showActionButtonDescription,
+  actionButtonDescriptionMode,
   showActionButtonPendingStatus,
 } from "./action-button-status.ts";
 
@@ -30,8 +33,8 @@ type ActionPresentation =
     inline?: { popup?: "dialog" | "menu"; description?: string };
     href?: string;
     busy?: boolean;
-    /** Keep unavailable controls focusable and show owner-managed status in help. */
-    status?: "owner-tooltip";
+    /** Owner help keeps unavailable controls focusable; a slot owns visible pending feedback. */
+    status?: "owner-tooltip" | "slot";
   }
   | {
     /** Menu rows leave dismissal to the surface and status to their owner. */
@@ -63,6 +66,7 @@ export default function ActionButton(
     selection?: ReturnType<typeof selection>;
     location?: ReturnType<typeof location>;
     unsettled?: UnsettledPaint;
+    badge?: Element;
     "data-action"?: string;
     attributes?: {
       [attribute: `data-${string}`]: string | number | undefined;
@@ -102,14 +106,16 @@ export default function ActionButton(
     return value.available ? undefined : value;
   };
   const ownerStatus = () => props.status === "owner-tooltip";
+  const slotStatus = () => props.status === "slot" && !!props.pendingLabel;
   const actionHelp = () =>
     props.menu
       ? props.tooltip ?? help()
-      : ownerStatus()
+      : ownerStatus() || props.status === "slot"
       ? [help(), unavailable()?.reason].filter(Boolean).join(" ")
       : help();
   const nativeButton = () => !props.inline && props.href === undefined;
-  const unsettledPaint = () => unsettled(props.unsettled);
+  const unsettledPaint = () =>
+    nativeButton() ? undefined : unsettled(props.unsettled);
   const busy = () =>
     props.menu?.kind === "command"
       ? props.menu.busy
@@ -128,9 +134,19 @@ export default function ActionButton(
     onFeedback: !!props.onFeedback,
     busy: busy(),
     pendingLabel: props.pendingLabel,
+    slot: props.status === "slot",
   });
-  const described = () =>
-    showActionButtonDescription({ ...status(), unavailable: !!unavailable() });
+  const descriptionMode = () =>
+    actionButtonDescriptionMode({ ...status(), unavailable: !!unavailable() });
+  const slotPending = () =>
+    slotStatus() && showActionButtonPendingStatus(status());
+  let control: HTMLElement | undefined;
+  let slot: { focus(): void } | undefined;
+  createEffect(slotPending, (active) => {
+    if (active && document.activeElement === control) {
+      onSettled(() => slot?.focus());
+    }
+  });
   const activate = (event: MouseEvent | KeyboardEvent) => {
     if (disabled()) {
       event.preventDefault();
@@ -187,16 +203,15 @@ export default function ActionButton(
   const Control = dynamic(() =>
     props.inline ? "span" : props.href === undefined ? ButtonFace : "a"
   );
-  return (
-    <Show
-      when={!unavailable()?.hidden || busy()}
-      fallback={props.unoffered}
-    >
+  const face = () => (
+    <>
       <Control
         id={props.id}
         type={nativeButton() ? "button" : undefined}
         appearance={nativeButton() ? props.appearance : undefined}
         help={nativeButton() ? actionHelp() : undefined}
+        unsettled={nativeButton() ? props.unsettled : undefined}
+        badge={nativeButton() ? props.badge : undefined}
         href={props.href}
         role={props.menu?.kind === "command"
           ? "menuitem"
@@ -208,6 +223,7 @@ export default function ActionButton(
         aria-haspopup={props.inline?.popup}
         {...tooltip(nativeButton() ? undefined : actionHelp())}
         ref={(element: HTMLElement) => {
+          control = element;
           native.ref(element);
           props.ref?.(element);
         }}
@@ -220,21 +236,41 @@ export default function ActionButton(
         aria-busy={busy() ? "true" : props.menu ? undefined : "false"}
         aria-describedby={[
           props.descriptionID,
-          described() ? description : undefined,
+          descriptionMode() !== "none" ? description : undefined,
         ].filter(Boolean).join(" ") || undefined}
       >
         {props.children}
       </Control>
-      <Show when={described()}>
-        <span id={description}>
+      <Show when={descriptionMode() !== "none"}>
+        <span
+          id={description}
+          class={descriptionMode() === "sr-only" ? "otk-sr-only" : undefined}
+        >
           <span hidden>{help()}</span>
           <Show when={!availability().available}>
             <ChromeMeta>{unavailable()?.reason}</ChromeMeta>
           </Show>
-          <Show when={showActionButtonPendingStatus(status())}>
+          <Show when={!slotStatus() && showActionButtonPendingStatus(status())}>
             <span role="status">{props.pendingLabel}</span>
           </Show>
         </span>
+      </Show>
+    </>
+  );
+  return (
+    <Show
+      when={!unavailable()?.hidden || busy()}
+      fallback={props.unoffered}
+    >
+      <Show when={slotStatus()} fallback={face()}>
+        <ActionSlot
+          pending={slotPending()}
+          pendingLabel={props.pendingLabel!}
+          control={(port) => slot = port}
+          focusAction={() => focusControl(control)}
+        >
+          {face()}
+        </ActionSlot>
       </Show>
     </Show>
   );

@@ -2,6 +2,7 @@
 import type { Element } from "solid-js";
 import { ChevronDownIcon } from "./ChromeIcons.tsx";
 import ControlValue from "./ControlValue.tsx";
+import { unsettled, type UnsettledPaint } from "./Unsettled.tsx";
 
 type PickerTriggerProps =
   | { kind: "list"; children: Element }
@@ -11,15 +12,19 @@ type PickerTriggerProps =
     label: string;
     value: string;
     describedBy?: string;
+    unsettled?: UnsettledPaint;
   };
 
 /** Trigger content only; the surface owns disclosure and the form owns its value. */
 export default function PickerTrigger(props: PickerTriggerProps): Element {
   if (props.kind === "static") {
     // Keep the read-only value keyboard-readable and selectable as native text.
+    const paint = () => unsettled(props.unsettled, "otk-select-value");
     return (
       <input
-        class="otk-select-value"
+        class={paint()?.class}
+        style={paint()?.style}
+        aria-busy={paint()?.["aria-busy"]}
         readonly
         value={props.value}
         aria-label={props.label}

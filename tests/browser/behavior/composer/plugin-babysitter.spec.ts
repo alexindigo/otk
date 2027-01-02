@@ -125,16 +125,20 @@ async function geometryRoster(page: Page, owner: boolean, controls: number) {
         );
       }
       if (controls !== 1 && frame.t === "plugins.snapshot") {
-        frame.plugins = frame.plugins.map((plugin) => ({
-          ...plugin,
-          controls: Array.from({ length: controls }, (_, index) => ({
-            ...plugin.controls[0],
-            id: index ? `geometry-${index}` : plugin.controls[0].id,
-            label: index
-              ? `Geometry control ${index}`
-              : plugin.controls[0].label,
-          })),
-        }));
+        frame.plugins = frame.plugins.map((plugin) =>
+          plugin.controls.length
+            ? {
+              ...plugin,
+              controls: Array.from({ length: controls }, (_, index) => ({
+                ...plugin.controls[0],
+                id: index ? `geometry-${index}` : plugin.controls[0].id,
+                label: index
+                  ? `Geometry control ${index}`
+                  : plugin.controls[0].label,
+              })),
+            }
+            : plugin
+        );
       }
       if (
         controls !== 1 && frame.t === "plugins.controls" && frame.controls[0]
@@ -394,8 +398,13 @@ test(
     });
     await expect(baby(page)).toHaveAttribute("data-plugin-status", "degraded");
     await expect(baby(page)).toHaveAttribute("aria-pressed", "true");
-    await expect(baby(page).locator(".otk-plugin-control-status"))
+    await expect(baby(page).locator(".otk-button-badge"))
       .toBeVisible();
+    await expect(baby(page)).toHaveClass(/\botk-button-has-badge\b/);
+    await expect(baby(page).locator(":scope > svg.otk-chrome-icon"))
+      .toHaveCount(1);
+    await expect(baby(page).locator(".otk-button-badge"))
+      .toHaveAttribute("aria-hidden", "true");
     await baby(page).hover();
     await expect(page.getByRole("tooltip")).toContainText(
       "Plugin degraded; saved setting is on. Automation is unavailable until it is ready.",

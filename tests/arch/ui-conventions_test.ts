@@ -27,6 +27,47 @@ import {
   styleBoundaryErrors,
 } from "./style-boundaries.ts";
 
+Deno.test("W1/W2: settings review and shared icon sizes stay at their owning boundaries", async () => {
+  for (const extension of ["tsx", "css"]) {
+    const source = await Deno.readTextFile(
+      `packages/ui/features/project-settings.${extension}`,
+    );
+    assert(!source.includes("otk-project-availability"));
+    assert(source.includes("otk-project-settings-review"));
+  }
+  const theme = await Deno.readTextFile("packages/ui/theme.css");
+  assertMatch(
+    theme,
+    /\.otk-compact-icon \{\s*width: var\(--icon-compact\);\s*height: var\(--icon-compact\);\s*flex: none;/,
+  );
+  const terminal = await Deno.readTextFile(
+    "packages/ui/features/terminal/terminal.css",
+  );
+  assert(!terminal.includes("otk-terminal-run-icon"));
+});
+
+Deno.test("W3/W4: button badges and screen-reader descriptions use shared face paint", async () => {
+  const theme = await Deno.readTextFile("packages/ui/theme.css");
+  assertMatch(theme, /\.otk-button-has-badge \{\s*position: relative;\s*\}/);
+  assertMatch(
+    theme,
+    /\.otk-button-badge \{[^}]*position: absolute;[^}]*inset-block-start: 0;[^}]*inset-inline-end: 0;/,
+  );
+  assertMatch(
+    theme,
+    /\.otk-sr-only \{[^}]*position: absolute;[^}]*clip-path: inset\(50%\);[^}]*overflow: hidden;/,
+  );
+  const plugin = await Deno.readTextFile(
+    "packages/ui/components/PluginControlButton.tsx",
+  );
+  assert(!plugin.includes("<span"));
+  assert(!plugin.includes("PluginControlButton.css"));
+  const action = await Deno.readTextFile(
+    "packages/ui/components/ActionButton.tsx",
+  );
+  assertMatch(action, /<ActionSlot\s+pending=\{slotPending\(\)\}/);
+});
+
 Deno.test("UI convention: transcript boundaries and dot rails have one owner", async () => {
   const client = "packages/client/boundaries.ts";
   const other = "packages/ui/components/Other.tsx";

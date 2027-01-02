@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { createUniqueId, onSettled, Show } from "solid-js";
 import { AttachIcon } from "../../ChromeIcons.tsx";
-import ChromeMeta from "../../ChromeMeta.tsx";
 import { tooltip } from "../../tooltip.ts";
 
 export default function AttachControl(props: {
@@ -27,17 +26,20 @@ export default function AttachControl(props: {
         class="otk-icon-button"
         aria-label="Attach files"
         aria-describedby={props.disabledReason ? description : undefined}
-        disabled={!!props.disabledReason}
-        {...tooltip(props.hint)}
+        aria-disabled={props.disabledReason ? "true" : undefined}
+        {...tooltip(
+          [props.hint, props.disabledReason].filter(Boolean).join(" ") ||
+            undefined,
+        )}
         onClick={open}
       >
         <AttachIcon />
       </button>
       <Show when={props.disabledReason}>
         {(reason) => (
-          <span id={description}>
+          <span id={description} class="otk-sr-only">
             <span hidden>{props.hint}</span>
-            <ChromeMeta>{reason()}</ChromeMeta>
+            {reason()}
           </span>
         )}
       </Show>

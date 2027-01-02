@@ -202,7 +202,10 @@ test("composer.subagents-clear-removes-only-finished", {
   if (theme) await page.screenshot({ path: info.outputPath("clear-pill.png") });
   await pill.click();
   const dropdown = page.getByRole("menu", { name: "Subagents" });
-  const button = page.getByRole("button", { name: "Clear finished" });
+  const button = page.getByRole("button", {
+    name: "Clear finished",
+    includeHidden: true,
+  });
   await expect(dropdown.getByRole("group", { name: "Finished 4" }))
     .toBeVisible();
   await expect(
@@ -264,11 +267,28 @@ test("composer.subagents-clear-removes-only-finished", {
     frame.t === "inbox.patch" || frame.t === "inbox.entities" ||
     (request?.method === "sessions.acknowledge" && frame.t === "request.result")
   );
+  const cell = button.locator("..").locator("..");
+  const before = await cell.evaluate((node) => ({
+    box: node.getBoundingClientRect().toJSON(),
+    heading: node.closest(".otk-surface-title")!.querySelector("h2")!
+      .getBoundingClientRect().toJSON(),
+    siblings: node.parentElement!.children.length,
+  }));
+  await expect(cell).toHaveClass(/\botk-action-slot\b/);
   try {
     await button.click();
     await expect(button).toHaveAttribute("aria-busy", "true");
     await expect(page.getByRole("status").filter({ hasText: "Clearing..." }))
       .toBeVisible();
+    await expect(cell.getByRole("status")).toHaveText("Clearing...");
+    await expect(cell.getByRole("status")).toBeFocused();
+    const during = await cell.evaluate((node) => ({
+      box: node.getBoundingClientRect().toJSON(),
+      heading: node.closest(".otk-surface-title")!.querySelector("h2")!
+        .getBoundingClientRect().toJSON(),
+      siblings: node.parentElement!.children.length,
+    }));
+    expect(during).toEqual(before);
     await expect.poll(() =>
       transport.held.some(({ request }) =>
         request?.method === "sessions.acknowledge"

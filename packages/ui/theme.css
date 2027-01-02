@@ -174,11 +174,11 @@ button:hover {
   background: var(--otk-hover);
   color: var(--otk-fg);
 }
-button:where(:not(.otk-cta-label, .otk-confirm-danger)):active:not(:disabled, [data-primary-action][aria-disabled=true]) {
+button:where(:not(.otk-cta-label, .otk-confirm-danger)):active:not(:disabled, [aria-disabled=true]) {
   transform: var(--button-active-transform, scale(.98));
 }
 button:disabled,
-button[data-primary-action][aria-disabled=true] {
+button[aria-disabled=true] {
   opacity: .5;
   cursor: default;
 }
@@ -359,6 +359,17 @@ small {
   border-radius: var(--radius-control);
   color: var(--otk-fg-3);
 }
+.otk-button-has-badge {
+  position: relative;
+}
+.otk-button-badge {
+  position: absolute;
+  inset-block-start: 0;
+  inset-inline-end: 0;
+  font-size: var(--text-meta);
+  color: var(--otk-fg-2);
+  line-height: 1;
+}
 /* On is a binary state, never a pointer or underline selection. */
 :root .otk-toggle.is-on {
   color: var(--otk-action-text);
@@ -367,6 +378,19 @@ small {
   width: calc(16 * var(--otk-unit));
   height: calc(16 * var(--otk-unit));
   flex: none;
+}
+.otk-compact-icon {
+  width: var(--icon-compact);
+  height: var(--icon-compact);
+  flex: none;
+}
+.otk-sr-only {
+  position: absolute;
+  clip-path: inset(50%);
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  white-space: nowrap;
 }
 .otk-send-button {
   width: var(--send-button-size);

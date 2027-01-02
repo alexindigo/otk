@@ -3,7 +3,7 @@ import { type Element, Show } from "solid-js";
 import ListPicker from "./ListPicker.tsx";
 import PickerTrigger from "./PickerTrigger.tsx";
 import "./Select.css" with { type: "text" };
-import { choicePaint, unsettled } from "./Unsettled.tsx";
+import { choicePaint } from "./Unsettled.tsx";
 
 export interface SelectProps {
   label: string;
@@ -34,13 +34,8 @@ export default function Select(props: SelectProps): Element {
   const label = () => props.triggerText ?? selected()?.label ?? value();
   const detail = () => props.triggerDetail ?? selected()?.detail;
   const fullLabel = () => [label(), detail()].filter(Boolean).join(": ");
-  const paint = () => unsettled(choicePaint(!!props.unsettled));
   return (
-    <span
-      class={["otk-select", props.containerClass, paint()?.class]}
-      aria-busy={paint()?.["aria-busy"]}
-      style={paint()?.style}
-    >
+    <span class={["otk-select", props.containerClass]}>
       <input type="hidden" name={props.name} value={value()} />
       <Show
         when={!props.readonly}
@@ -50,6 +45,7 @@ export default function Select(props: SelectProps): Element {
             value={fullLabel()}
             label={props.label}
             describedBy={props["aria-describedby"]}
+            unsettled={choicePaint(!!props.unsettled)}
           />
         }
       >
@@ -68,6 +64,7 @@ export default function Select(props: SelectProps): Element {
             </>
           }
           triggerClass="otk-select-trigger"
+          triggerUnsettled={choicePaint(!!props.unsettled)}
           triggerAttributes={{
             "aria-describedby": props["aria-describedby"],
             "aria-invalid": props["aria-invalid"],

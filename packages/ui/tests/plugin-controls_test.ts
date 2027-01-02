@@ -93,7 +93,7 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
     new URL("../components/prompt/footer/SettingsGroup.tsx", import.meta.url),
   );
   const styles = await Deno.readTextFile(
-    new URL("../components/PluginControlButton.css", import.meta.url),
+    new URL("../theme.css", import.meta.url),
   );
   const segment = binding.slice(
     binding.indexOf("pluginControls:"),
@@ -111,9 +111,11 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assertMatch(control, /return \(\s*<ActionButton/);
   assertMatch(
     control,
-    /<Show when=\{pluginIcons\[props\.control\.declaration\.icon\]\}>[\s\S]+?<\/Show>\s*<Show when=\{face\(\)\.degraded\}>/,
+    /<Show when=\{pluginIcons\[props\.control\.declaration\.icon\]\}>[\s\S]+?<\/Show>\s*<\/ActionButton>/,
   );
-  assertEquals((control.match(/<span\b/g) ?? []).length, 1);
+  assertEquals((control.match(/<span\b/g) ?? []).length, 0);
+  assert(control.includes('badge={face().degraded ? "!" : undefined}'));
+  assert(!control.includes("PluginControlButton.css"));
   assert(!control.includes("<span class={paint()"));
   assert(
     control.includes("when={pluginIcons[props.control.declaration.icon]}"),
@@ -121,10 +123,8 @@ Deno.test("composer binding uses the exact session and shared action, toggle and
   assert(control.includes("icon()()"));
   assert(!control.includes('=== "baby"'));
   assert(!control.includes("<pluginIcons.baby"));
-  assert(!styles.includes("is-selected"));
-  assertMatch(styles, /\.otk-plugin-control \{\s*position: relative;\s*\}/);
-  assert(styles.includes("position: absolute"));
-  assert(!styles.includes("pointer-events"));
+  assertMatch(styles, /\.otk-button-has-badge \{\s*position: relative;\s*\}/);
+  assertMatch(styles, /\.otk-button-badge \{[^}]*position: absolute/);
   const ownerIndex = footer.indexOf("<OwnerIndicator");
   const controlIndex = footer.indexOf("<PluginControlButton");
   assert(ownerIndex >= 0);
@@ -228,7 +228,7 @@ Deno.test("baby artwork uses the attributed Tabler baby-carriage paths", async (
     ),
   );
   const baby = icons.slice(
-    icons.indexOf("export function BabyIcon()"),
+    icons.indexOf("export function BabyIcon("),
     icons.indexOf("export const pluginIcons"),
   );
   assertEquals(

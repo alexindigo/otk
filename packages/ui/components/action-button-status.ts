@@ -5,6 +5,7 @@ type ActionButtonStatus = {
   onFeedback: boolean;
   busy: boolean;
   pendingLabel?: string;
+  slot?: boolean;
 };
 
 export function showActionButtonPendingStatus(
@@ -19,4 +20,13 @@ export function showActionButtonDescription(
 ): boolean {
   return !input.menu && !input.ownerStatus && !input.onFeedback &&
     (input.unavailable || showActionButtonPendingStatus(input));
+}
+
+/** Slot-owned pending feedback stays visible; only its unavailable reason is hidden. */
+export function actionButtonDescriptionMode(
+  input: ActionButtonStatus & { unavailable: boolean },
+): "none" | "inline" | "sr-only" {
+  if (input.menu || input.ownerStatus || input.onFeedback) return "none";
+  if (input.slot) return input.unavailable ? "sr-only" : "none";
+  return showActionButtonDescription(input) ? "inline" : "none";
 }

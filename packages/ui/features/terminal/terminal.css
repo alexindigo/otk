@@ -109,10 +109,6 @@
 .otk-terminal-run {
   background: var(--otk-accent);
 }
-.otk-terminal-run-icon {
-  inline-size: var(--icon-compact);
-  block-size: var(--icon-compact);
-}
 .otk-terminal-run:hover:not(:disabled) {
   background: color-mix(in srgb, var(--otk-accent) 88%, var(--otk-fg));
 }

@@ -10,7 +10,6 @@ import {
 } from "./plugin-control.ts";
 import { toggle } from "./selection.ts";
 import { approvalPaint } from "./Unsettled.tsx";
-import "./PluginControlButton.css" with { type: "text" };
 
 export default function PluginControlButton(
   props: { control: SessionPluginControl },
@@ -33,15 +32,13 @@ export default function PluginControlButton(
         class: "otk-icon-button otk-plugin-control",
       })}
       unsettled={paint()}
+      badge={face().degraded ? "!" : undefined}
       busy={props.control.requested !== undefined}
       status="owner-tooltip"
       attributes={{ "data-plugin-status": props.control.status }}
     >
       <Show when={pluginIcons[props.control.declaration.icon]}>
         {(icon) => icon()()}
-      </Show>
-      <Show when={face().degraded}>
-        <span class="otk-plugin-control-status" aria-hidden="true">!</span>
       </Show>
     </ActionButton>
   );
