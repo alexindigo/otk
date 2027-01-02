@@ -4,18 +4,19 @@ import type {
   HarnessToolCallResult,
   HarnessToolDefinition,
   HarnessToolHandle,
-  HarnessToolHost,
 } from "@otk/harness";
+import {
+  assertToolSessionInScope,
+  HarnessToolDemand,
+  type ManagedToolScope,
+  type ToolHostLocation,
+} from "../tools/demand.ts";
 import { activePlugin, pluginAssetPath } from "./assets.ts";
 import type { PluginEntry, PluginInstallation } from "./catalog.ts";
 import type { PluginClock, PluginHost } from "./host.ts";
 import type { PluginToolContext } from "./rpc.ts";
 
-export interface PluginToolLocation {
-  instanceID: string;
-  directory: string;
-  toolHost?: HarnessToolHost;
-}
+export type PluginToolLocation = ToolHostLocation;
 export interface PluginToolBridgeOptions {
   entries(): readonly PluginEntry[];
   prepare(entry: PluginEntry): Promise<PluginInstallation>;
@@ -32,16 +33,10 @@ interface Attachment {
   handle: HarnessToolHandle;
   abort: AbortController;
 }
-interface Scope {
-  location: PluginToolLocation;
+interface ScopeState {
   attachments: Map<string, Attachment>;
-  timer?: number;
 }
-const clock: PluginClock = {
-  now: () => Date.now(),
-  setTimeout: (fn, ms) => Number(setTimeout(fn, ms)),
-  clearTimeout: (id) => clearTimeout(id),
-};
+type Scope = ManagedToolScope<ScopeState>;
 const readSkillTool: HarnessToolDefinition = {
   name: "read_skill",
   description:
@@ -120,82 +115,45 @@ function toolError(error: unknown): HarnessToolCallResult {
   } catch { /* unprintable plugin error */ }
   return { content: [{ type: "text", text }], isError: true };
 }
-function scopeKey(location: PluginToolLocation): string {
-  return JSON.stringify([location.instanceID, location.directory]);
-}
 /** Owns directory demand and plugin attachments, not the native transport or Worker lifetime. */
 export class PluginToolBridge {
-  readonly #clock: PluginClock;
-  readonly #demand = new Map<string, { count: number; active: boolean }>();
-  readonly #scopes = new Map<string, Scope>();
-  #work: Promise<void> = Promise.resolve();
+  readonly #demand: HarnessToolDemand<ScopeState>;
   #closed = false;
   constructor(readonly options: PluginToolBridgeOptions) {
-    this.#clock = options.clock ?? clock;
+    this.#demand = new HarnessToolDemand({
+      location: (id) => options.location(id),
+      create: () => ({ attachments: new Map() }),
+      reconcile: (scope, isCurrent) => this.#reconcile(scope, isCurrent),
+      retire: (scope) => this.#retire(scope),
+      idleMs: options.idleMs,
+      clock: options.clock,
+      diagnostic: (error) => options.diagnostic?.(error),
+    });
   }
   subscriptions(id: string, count: number): void {
-    const demand = this.#demand.get(id) ?? { count: 0, active: false };
-    demand.count = count;
-    this.#demand.set(id, demand);
-    if (count > 0) this.activity(id);
-    this.#prune(id);
+    this.#demand.subscriptions(id, count);
   }
   observe(id: string, active: boolean): void {
-    const demand = this.#demand.get(id) ?? { count: 0, active: false };
-    demand.active = active;
-    this.#demand.set(id, demand);
-    if (active) this.activity(id);
-    this.#prune(id);
-  }
-  #prune(id: string): void {
-    const demand = this.#demand.get(id);
-    if (!demand?.count && !demand?.active) this.#demand.delete(id);
-    void this.refresh();
+    this.#demand.observe(id, active);
   }
   activity(id: string): void {
-    if (this.#closed) return;
-    const location = this.options.location(id);
-    if (!location?.toolHost) return;
-    const key = scopeKey(location);
-    const previous = this.#scopes.get(key);
-    if (previous?.timer !== undefined) this.#clock.clearTimeout(previous.timer);
-    if (previous && previous.location.toolHost !== location.toolHost) {
-      this.#retire(previous);
-    }
-    const scope: Scope = this.#scopes.get(key) ??
-      { location, attachments: new Map() };
-    scope.location = location;
-    scope.timer = undefined;
-    this.#scopes.set(key, scope);
-    void this.refresh();
+    this.#demand.activity(id);
   }
   connection(
     instanceID: string,
     state: "connected" | "unavailable",
   ): void {
-    if (state === "unavailable") {
-      for (const [key, scope] of this.#scopes) {
-        if (scope.location.instanceID !== instanceID) continue;
-        this.#retire(scope);
-        this.#scopes.delete(key);
-      }
-      return;
-    }
-    for (const id of this.#demand.keys()) this.activity(id);
+    this.#demand.connection(instanceID, state);
   }
   refresh(): Promise<void> {
-    this.#work = this.#work.then(() => this.#reconcile()).catch((error) =>
-      this.options.diagnostic?.(error)
-    );
-    return this.#work;
+    return this.#demand.refresh();
   }
   #retire(scope: Scope): void {
-    if (scope.timer !== undefined) this.#clock.clearTimeout(scope.timer);
-    for (const attachment of scope.attachments.values()) {
+    for (const attachment of scope.state.attachments.values()) {
       attachment.abort.abort();
       attachment.handle.close();
     }
-    scope.attachments.clear();
+    scope.state.attachments.clear();
   }
   #current(entry: PluginEntry): boolean {
     return !this.#closed &&
@@ -204,61 +162,39 @@ export class PluginToolBridge {
         next.source === entry.source && next.digest === entry.digest
       );
   }
-  async #reconcile(): Promise<void> {
-    if (this.#closed) return;
-    const demanded = new Set<string>();
-    for (const id of this.#demand.keys()) {
-      const location = this.options.location(id);
-      if (!location?.toolHost) continue;
-      const key = scopeKey(location);
-      demanded.add(key);
-      if (!this.#scopes.has(key)) {
-        this.#scopes.set(key, { location, attachments: new Map() });
-      }
-    }
+  async #reconcile(scope: Scope, isCurrent: () => boolean): Promise<void> {
     const entries = this.options.entries().filter((entry) =>
       activePlugin(entry) &&
       (!!entry.manifest?.tools?.length || !!entry.manifest?.skills?.length)
     );
-    for (const [key, scope] of this.#scopes) {
-      if (demanded.has(key)) {
-        if (scope.timer !== undefined) this.#clock.clearTimeout(scope.timer);
-        scope.timer = undefined;
-      } else if (scope.timer === undefined) {
-        scope.timer = this.#clock.setTimeout(() => {
-          if (this.#scopes.get(key) !== scope) return;
-          this.#retire(scope);
-          this.#scopes.delete(key);
-        }, this.options.idleMs ?? 300_000);
+    for (const [id, attachment] of scope.state.attachments) {
+      if (!entries.some((entry) => entry.id === id)) {
+        attachment.abort.abort();
+        attachment.handle.close();
+        scope.state.attachments.delete(id);
       }
-      for (const [id, attachment] of scope.attachments) {
-        if (!entries.some((entry) => entry.id === id)) {
-          attachment.abort.abort();
-          attachment.handle.close();
-          scope.attachments.delete(id);
-        }
-      }
-      for (const entry of entries) {
-        try {
-          await this.#reconcileAttachment(key, scope, entry);
-        } catch (error) {
-          this.options.diagnostic?.(error);
-        }
+    }
+    for (const entry of entries) {
+      if (!isCurrent()) return;
+      try {
+        await this.#reconcileAttachment(scope, entry, isCurrent);
+      } catch (error) {
+        this.options.diagnostic?.(error);
       }
     }
   }
   async #reconcileAttachment(
-    key: string,
     scope: Scope,
     entry: PluginEntry,
+    isCurrent: () => boolean,
   ): Promise<void> {
-    const previous = scope.attachments.get(entry.id);
+    const previous = scope.state.attachments.get(entry.id);
     if (
       previous?.entry.source === entry.source &&
       previous.entry.digest === entry.digest
     ) return;
     const installation = await this.options.prepare(entry);
-    if (!this.#current(entry) || this.#scopes.get(key) !== scope) return;
+    if (!this.#current(entry) || !isCurrent()) return;
     if (installation.digest !== entry.digest) {
       throw new Error("Plugin installation changed");
     }
@@ -279,7 +215,7 @@ export class PluginToolBridge {
     if (previous) {
       previous.abort.abort();
       previous.handle.close();
-      scope.attachments.delete(entry.id);
+      scope.state.attachments.delete(entry.id);
     }
     const attachment: Attachment = {
       entry,
@@ -295,7 +231,7 @@ export class PluginToolBridge {
       call: (name, args, context, signal) =>
         this.#call(scope, attachment, name, args, context.sessionID, signal),
     });
-    scope.attachments.set(entry.id, attachment);
+    scope.state.attachments.set(entry.id, attachment);
   }
   async #call(
     scope: Scope,
@@ -311,10 +247,11 @@ export class PluginToolBridge {
       active.throwIfAborted();
       if (!this.#current(entry)) throw new Error("Plugin is disabled");
       if (sessionID) {
-        const location = this.options.location(sessionID);
-        if (!location || scopeKey(location) !== scopeKey(scope.location)) {
-          throw new Error("Tool session does not belong to this directory");
-        }
+        assertToolSessionInScope(
+          (id) => this.options.location(id),
+          scope.location,
+          sessionID,
+        );
       }
       if (
         name === "read_skill" &&
@@ -349,9 +286,6 @@ export class PluginToolBridge {
   }
   async close(): Promise<void> {
     this.#closed = true;
-    for (const scope of this.#scopes.values()) this.#retire(scope);
-    this.#scopes.clear();
-    this.#demand.clear();
-    await this.#work;
+    await this.#demand.close();
   }
 }

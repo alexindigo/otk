@@ -421,21 +421,38 @@ export interface ExternalPart {
 }
 export type Part = PartKinds[keyof PartKinds] | ExternalPart;
 /** Host attribution, independent of the harness's synthetic context kinds. */
-export interface PromptOrigin {
+export interface PluginPromptOrigin {
   kind: "plugin";
   source: "builtin" | "user";
   pluginId: string;
   label: string;
 }
+export interface PeerPromptOrigin {
+  kind: "peer";
+  senderSessionID: string;
+  label: string;
+  messageKind: "message" | "handoff";
+  idempotencyKey?: string;
+}
+export type PromptOrigin = PluginPromptOrigin | PeerPromptOrigin;
 /** Attribution survives serialization without changing prompt identity. */
 export function samePromptOrigin(
   a: UserMessage["origin"],
   b: UserMessage["origin"],
 ): boolean {
-  return a === b ||
-    (typeof a === "object" && typeof b === "object" &&
-      a.kind === b.kind && a.source === b.source &&
-      a.pluginId === b.pluginId && a.label === b.label);
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a.kind !== b.kind) {
+    return false;
+  }
+  switch (a.kind) {
+    case "plugin":
+      return b.kind === "plugin" && a.source === b.source &&
+        a.pluginId === b.pluginId && a.label === b.label;
+    case "peer":
+      return b.kind === "peer" && a.senderSessionID === b.senderSessionID &&
+        a.label === b.label && a.messageKind === b.messageKind &&
+        a.idempotencyKey === b.idempotencyKey;
+  }
 }
 export interface UserMessage {
   id: string;

@@ -49,6 +49,7 @@ import { opencodeV1SessionID as ids } from "./ids.ts";
 import { nativeDiff } from "./native-diff.ts";
 import {
   errorMessage,
+  isCorePromptPreflightCode,
   NativeError as HarnessError,
   NativeOperationFailure as OperationFailure,
 } from "./native-failures.ts";
@@ -738,15 +739,18 @@ export class OpencodeV1Adapter implements Adapter {
             }
             return receipt;
           } catch (error) {
+            const preflightFence = error instanceof OperationFailure &&
+              isCorePromptPreflightCode(error.code);
             if (
-              error instanceof OperationFailure &&
-              error.outcome === "rejected"
+              preflightFence ||
+              (error instanceof OperationFailure &&
+                error.outcome === "rejected")
             ) {
               this.#consumePrompt(input.sessionID, messageID, false);
               this.#completionChanged(input.sessionID);
               this.#confirmCompletion(input.sessionID);
             }
-            if (!operation?.signal.aborted) {
+            if (!preflightFence && !operation?.signal.aborted) {
               await this.#requestFailure(
                 input.sessionID,
                 "prompt",

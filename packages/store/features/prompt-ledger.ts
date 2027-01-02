@@ -8,7 +8,7 @@ import type { BranchScope } from "./saved-branches.ts";
 /** The feature key predates the ledger; installed databases record it. */
 export const promptLedgerMigrations: FeatureMigrations = {
   feature: "prompt-outbox",
-  migrations: [1, 2, 3, 4, 5].map((version) => ({
+  migrations: [1, 2, 3, 4, 5, 6].map((version) => ({
     version,
     sql: new URL(
       `./migrations/prompt-outbox/00${version}.sql`,
@@ -29,6 +29,14 @@ export interface PluginPromptOrigin {
   pluginId: string;
   label: string;
 }
+export interface PeerPromptOrigin {
+  kind: "peer";
+  senderSessionID: string;
+  label: string;
+  messageKind: "message" | "handoff";
+  idempotencyKey?: string;
+}
+export type StoredPromptOrigin = PluginPromptOrigin | PeerPromptOrigin;
 export interface PluginPromptAutomation {
   expires: "if-not-deliverable";
   source: "builtin" | "user";
@@ -53,7 +61,7 @@ export interface LedgerInput {
   afterRecall?: string;
   linkedTo?: string;
   /** Attribution and expiry are not part of the native payload/fingerprint. */
-  origin?: PluginPromptOrigin;
+  origin?: StoredPromptOrigin;
   automation?: PluginPromptAutomation;
 }
 export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
@@ -71,7 +79,7 @@ export interface LedgerRow<S extends StoredLedgerState = StoredLedgerState> {
   blockedBoundary: string | null;
   consentBoundary: string | null;
   linkedTo: string | null;
-  origin?: PluginPromptOrigin;
+  origin?: StoredPromptOrigin;
   automation?: PluginPromptAutomation;
 }
 
@@ -82,7 +90,7 @@ const columns = `
   consent_boundary AS consentBoundary, linked_to AS linkedTo,
   origin_json AS originJson, automation_json AS automationJson`;
 const live =
-  "(payload IS NOT NULL OR (automation_json IS NOT NULL AND phase = 'accepted'))";
+  "(payload IS NOT NULL OR ((automation_json IS NOT NULL OR origin_json IS NOT NULL) AND phase = 'accepted'))";
 
 function decode<S extends StoredLedgerState>(
   row: Record<string, unknown> | undefined,
@@ -127,7 +135,7 @@ export class PromptLedgerStore<
   }
 
   /** Lightweight attribution survives native promotion and payload release. */
-  originsByMessageIDs(ids: readonly string[]): Map<string, PluginPromptOrigin> {
+  originsByMessageIDs(ids: readonly string[]): Map<string, StoredPromptOrigin> {
     if (!ids.length) return new Map();
     return new Map(
       this.db.connection.prepare(`
@@ -135,7 +143,7 @@ export class PromptLedgerStore<
       WHERE message_id IN (SELECT value FROM json_each(?)) AND origin_json IS NOT NULL
     `).all(JSON.stringify(ids)).map((row) => [
         String(row.message_id),
-        parseJson(String(row.origin_json)) as PluginPromptOrigin,
+        parseJson(String(row.origin_json)) as StoredPromptOrigin,
       ]),
     );
   }
@@ -144,6 +152,29 @@ export class PromptLedgerStore<
     return this.db.connection.prepare(`
       SELECT ${columns} FROM prompt_ledger WHERE automation_json IS NOT NULL ORDER BY position
     `).all().map((row) => decode<S>(row)!);
+  }
+
+  nonHumanRows(): LedgerRow<S>[] {
+    return this.db.connection.prepare(`
+      SELECT ${columns} FROM prompt_ledger
+      WHERE automation_json IS NOT NULL OR origin_json IS NOT NULL ORDER BY position
+    `).all().map((row) => decode<S>(row)!);
+  }
+
+  findPeerByIdempotency(
+    sessionID: string,
+    senderSessionID: string,
+    idempotencyKey: string,
+  ): LedgerRow<S> | undefined {
+    return decode<S>(
+      this.db.connection.prepare(`
+      SELECT ${columns} FROM prompt_ledger
+      WHERE session_id=? AND json_extract(origin_json,'$.kind')='peer'
+        AND json_extract(origin_json,'$.senderSessionID')=?
+        AND json_extract(origin_json,'$.idempotencyKey')=?
+      ORDER BY position LIMIT 1
+    `).get(sessionID, senderSessionID, idempotencyKey),
+    );
   }
 
   /** Restart never replays a now-or-never intent. Native custody is untouched. */
@@ -298,7 +329,7 @@ export class PromptLedgerStore<
           state=json_object('phase','unknown','evidence','handoff-interrupted')
         WHERE phase='handed' AND json_extract(state,'$.evidence')='in-flight'
       `).run();
-      const uncertain = this.automationRows().filter(({ state, payloadRef }) =>
+      const uncertain = this.nonHumanRows().filter(({ state, payloadRef }) =>
         state.phase === "unknown" && payloadRef
       );
       for (const row of uncertain) {

@@ -50,6 +50,7 @@ import { SupervisionBridge } from "./supervision-bridge.ts";
 import { PluginWorkerActions } from "./worker-actions.ts";
 import { activePlugin, PluginAssetsHttp } from "./assets.ts";
 import { PluginToolBridge, type PluginToolLocation } from "./tool-bridge.ts";
+import { resolveSessionToolLocation } from "../tools/demand.ts";
 import type { PluginToolContext } from "./rpc.ts";
 
 export interface PluginFeatureOptions {
@@ -272,24 +273,7 @@ export class PluginFeature implements FrameSource {
       entries: () => this.#entries,
       prepare: (entry) => this.catalog.prepare(entry),
       host: this.host,
-      location: (id) => {
-        const entry = index.getMetadata(id);
-        if (!entry || entry.deleted || entry.archived || !entry.directory) {
-          return;
-        }
-        const instanceID = index.projectInstance(id);
-        try {
-          const target = rpc.context.sessionTarget(id);
-          if (target.available === false) return;
-          return {
-            instanceID,
-            directory: entry.directory,
-            toolHost: target.harness.core.toolHost,
-          };
-        } catch {
-          return;
-        }
-      },
+      location: (id) => resolveSessionToolLocation(index, rpc, id),
       context: (location, id) => this.toolContext(location, id),
       diagnostic: (error) => options.diagnostic?.(error),
     });

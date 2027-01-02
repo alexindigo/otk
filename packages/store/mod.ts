@@ -27,11 +27,13 @@ export {
 export {
   type LedgerInput,
   type LedgerRow,
+  type PeerPromptOrigin,
   type PluginPromptAutomation,
   type PluginPromptOrigin,
   promptLedgerMigrations,
   PromptLedgerStore,
   type StoredLedgerState,
+  type StoredPromptOrigin,
 } from "./features/prompt-ledger.ts";
 export { PromptLedgerFiles } from "./features/prompt-ledger-files.ts";
 export {

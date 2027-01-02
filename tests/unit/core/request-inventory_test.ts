@@ -73,6 +73,7 @@ import { registerTaskImages } from "../../../core/features/task-images.ts";
 import { registerRag } from "../../../core/features/rag.ts";
 import { TargetsFeature } from "../../../core/features/targets.ts";
 import { PluginFeature } from "../../../core/plugins/feature.ts";
+import { PeerMessagingFeature } from "../../../core/features/peer-messaging.ts";
 import { registerStorageUsage } from "../../../core/features/storage-usage.ts";
 import { InstanceRegistry } from "../../../core/instances.ts";
 import { SigningPeers } from "../../../core/peers/pool.ts";
@@ -505,8 +506,15 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     inbox: f.inbox,
     ledger: outbox,
   });
+  const peerMessaging = new PeerMessagingFeature({
+    rpc,
+    index,
+    ledger: outbox,
+  });
   const rows = [
     "storage.reconcile",
+    "session.peer.send",
+    "session.peer.status",
     "storage.usage",
     "tasks.create",
     "tasks.createSession",
@@ -663,6 +671,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "plugins.list",
     "plugins.setEnabled",
     "plugins.control.set",
+    "plugins.panel.call",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -729,13 +738,14 @@ test("the shipped registry inventory matches all feature conformance rows and ev
       }
     }
     assertEquals(counts, {
-      read: 67,
-      native: 35,
-      local: 51,
+      read: 68,
+      native: 36,
+      local: 52,
       "prepared-local": 14,
       lease: 3,
     });
   } finally {
+    await peerMessaging.close();
     await plugins.close();
     localFilesSource.close?.();
     targets.close();

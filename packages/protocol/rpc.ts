@@ -38,6 +38,27 @@ import type {
 export interface ShellStopResult {
   state: "stopped" | "already-ended";
 }
+export type PeerMessageKind = "message" | "handoff";
+export type PeerMessageDelivery = "queue" | "steer";
+export interface PeerMessageSendParams {
+  toSessionID: string;
+  senderSessionID: string;
+  text: string;
+  kind?: PeerMessageKind;
+  delivery?: PeerMessageDelivery;
+  idempotencyKey?: string;
+}
+export interface PeerMessageSendResult {
+  targetSessionID: string;
+  messageID: string;
+  state: import("./prompt-ledger.ts").LedgerState;
+  deduplicated?: true;
+}
+export interface PeerMessageStatusParams {
+  targetSessionID: string;
+  messageID: string;
+}
+export type PeerMessageStatusResult = PeerMessageSendResult | null;
 export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   "storage.reconcile": {
     kind: "read",
@@ -66,6 +87,17 @@ export const coreRequestMetadata: Readonly<Record<string, RequestMetadata>> = {
   },
   "session.create": { kind: "mutation", pending: "Creating session" },
   "session.prompt": { kind: "mutation", pending: "Sending prompt" },
+  "session.peer.send": {
+    kind: "mutation",
+    pending: "Sending peer message",
+    presentation: "feature-owned",
+    privatePayload: true,
+  },
+  "session.peer.status": {
+    kind: "read",
+    pending: "Checking peer message",
+    presentation: "feature-owned",
+  },
   "session.outbox.enqueue": {
     kind: "mutation",
     pending: "Sending prompt",
@@ -470,6 +502,14 @@ export interface RpcMethods
     result: ContentSession;
   };
   "session.prompt": { params: PromptInput; result: PromptReceipt | null };
+  "session.peer.send": {
+    params: PeerMessageSendParams;
+    result: PeerMessageSendResult;
+  };
+  "session.peer.status": {
+    params: PeerMessageStatusParams;
+    result: PeerMessageStatusResult;
+  };
   "session.outbox.enqueue": {
     params: import("./prompt-outbox.ts").OutboxInput;
     result: import("./prompt-outbox.ts").OutboxWriteReceipt;
@@ -607,6 +647,7 @@ export interface CreatedSessionReceipt {
   parentID?: string;
 }
 export interface CoreRequestReceipts {
+  "peer-message-sent": PeerMessageSendResult;
   "pending-reply-custody": import("./pending-reply.ts").PendingReplyCustody;
   "pending-reply-absent": import("./pending-reply.ts").ReplyResolvedAbsent;
   "form-replied": { completed: true };
