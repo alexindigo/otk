@@ -32,6 +32,7 @@ import {
 import {
   applyStartupChunks,
   HarnessError,
+  type ProjectEvidence,
   runServingTurn,
   type SessionIdentity,
 } from "@otk/harness";
@@ -59,6 +60,7 @@ import {
 import { EntityStates } from "../index/entity-states.ts";
 import { parseStoredProjectStates } from "../index/project-state-since.ts";
 import {
+  type IdentityChange,
   ProjectIdentity,
   seedPreparationBudgetMs,
 } from "../index/project-identity.ts";
@@ -1315,39 +1317,53 @@ export class InboxFeature implements FrameSource {
       this.taskCreation.pending,
     );
     if (evidence) {
-      this.#evidence = new ProjectEvidenceReconciler(
-        {
-          evidenceRequest: (directory, roster) =>
-            identityOwner.evidenceRequest(directory, roster),
-          reconcileEvidence: async (facts, current = () => true) => {
-            while (current()) {
-              const plan = await identityOwner.prepareEvidence(facts, {
-                current,
-              });
-              if (!plan) {
-                if (!current()) {
-                  return { repos: new Set(), directories: new Set() };
-                }
-                continue;
-              }
-              const change = await runServingTurn(() => {
-                if (!current() || !identityOwner.isPreparedLearnCurrent(plan)) {
-                  return undefined;
-                }
-                const applied = identityOwner.finishPreparedLearn(plan);
+      let applyingEvidence = 0;
+      const applyEvidenceBatch = async (
+        batch: readonly ProjectEvidence[],
+        current = () => true,
+      ): Promise<IdentityChange | undefined> => {
+        while (current()) {
+          const plan = await identityOwner.prepareEvidenceBatch(batch, {
+            current,
+          });
+          if (!plan) {
+            if (!current()) return undefined;
+            continue;
+          }
+          const change = await runServingTurn(() => {
+            if (!current() || !identityOwner.isPreparedLearnCurrent(plan)) {
+              return undefined;
+            }
+            let applied!: IdentityChange;
+            applyingEvidence++;
+            try {
+              this.states.publicationPacket(() => {
+                applied = identityOwner.finishPreparedLearn(plan);
                 for (const entry of this.summaries.evidence(applied)) {
                   this.index.hierarchy.entry(entry);
                   this.#observe(entry);
                 }
-                if (applied.directories.size) {
+                if (applied.directories.size && !applied.availabilityOnly) {
                   this.index.hierarchy.invalidate();
                 }
-                return applied;
               });
-              if (change) return change;
+            } finally {
+              applyingEvidence--;
             }
-            return { repos: new Set(), directories: new Set() };
-          },
+            return applied;
+          });
+          if (change) return change;
+        }
+        return undefined;
+      };
+      this.#evidence = new ProjectEvidenceReconciler(
+        {
+          evidenceRequest: (directory, roster) =>
+            identityOwner.evidenceRequest(directory, roster),
+          reconcileEvidence: async (facts, current = () => true) =>
+            (await applyEvidenceBatch([facts], current)) ??
+              { repos: new Set(), directories: new Set() },
+          reconcileEvidenceBatch: applyEvidenceBatch,
         },
         evidence.read,
         evidence.diagnostic,
@@ -1362,7 +1378,7 @@ export class InboxFeature implements FrameSource {
         );
       };
       this.#stops.push(this.projectOrder.listen((user) => {
-        if (user === this.user) roster(true);
+        if (user === this.user) roster(applyingEvidence === 0);
       }));
       // Native affiliation can supply fresh recovery hints without changing
       // rank or aliases. Reconcile the changed inputs, not the route they took.

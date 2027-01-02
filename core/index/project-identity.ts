@@ -49,14 +49,100 @@ export function dotPrefixRosterCandidates(
 export interface IdentityChange {
   repos: ReadonlySet<string>;
   directories: ReadonlySet<string>;
+  /** True when only checkout availability/inventory changed (no leaf,
+   * canonicalRoot, kind, repository, remote, group, anchor or successor change). */
+  availabilityOnly?: boolean;
+  /** Directories that transitioned to "present" while carrying a remote entry,
+   * so ProjectOrder separation checks may newly apply. */
+  orderRelevant?: ReadonlySet<string>;
 }
 const unchanged = (): IdentityChange => ({
   repos: new Set(),
   directories: new Set(),
 });
-interface IdentityRecord extends CheckoutRecord {
+export interface IdentityRecord extends CheckoutRecord {
   /** Live coverage cannot survive restart as authority for absence. */
   inventory: "current" | "unknown";
+}
+
+/** Direct field comparison for identity records without JSON serialization. */
+export function sameIdentityRecord(
+  a: IdentityRecord | undefined,
+  b: IdentityRecord,
+): boolean {
+  if (a === b) return true;
+  if (!a) return false;
+  return a.source === b.source &&
+    a.repoID === b.repoID &&
+    a.scope === b.scope &&
+    a.canonicalRoot === b.canonicalRoot &&
+    a.leafDirectory === b.leafDirectory &&
+    a.kind === b.kind &&
+    a.availability === b.availability &&
+    a.proven === b.proven &&
+    a.repository === b.repository &&
+    a.inventory === b.inventory;
+}
+
+/** True iff `before` exists and only `availability` and/or `inventory` may differ. */
+export function isAvailabilityOnlyRecordChange(
+  before: IdentityRecord | undefined,
+  next: IdentityRecord,
+): boolean {
+  if (!before) return false;
+  return before.source === next.source &&
+    before.repoID === next.repoID &&
+    before.scope === next.scope &&
+    before.canonicalRoot === next.canonicalRoot &&
+    before.leafDirectory === next.leafDirectory &&
+    before.proven === next.proven &&
+    before.kind === next.kind &&
+    before.repository === next.repository;
+}
+
+/** True when a root leaf's availability/inventory change could alter remote group anchor selection. */
+export function affectsRemoteGroupAnchor(
+  before: IdentityRecord | undefined,
+  next: IdentityRecord,
+  remotes: ReadonlyMap<string, CheckoutRemote>,
+): boolean {
+  return next.repository !== undefined &&
+    next.leafDirectory === next.repository &&
+    !!remotes.get(next.repository)?.remote &&
+    (before?.availability !== next.availability ||
+      before?.inventory !== next.inventory);
+}
+
+/** Preserve persisted present/removed availability when saving an unknown-inventory record. */
+export function durableRecordForSave(
+  row: CheckoutRecord,
+  persistedAvailability: CheckoutRecord["availability"] | undefined,
+  liveInventory: "current" | "unknown",
+): CheckoutRecord {
+  if (
+    liveInventory === "unknown" &&
+    row.availability === "unknown" &&
+    persistedAvailability !== undefined &&
+    persistedAvailability !== "unknown"
+  ) {
+    return { ...row, availability: persistedAvailability };
+  }
+  return row;
+}
+
+/** True when committing `next` requires writing a durable checkout_history row. */
+export function needsDurableRecordSave(
+  before: IdentityRecord | undefined,
+  next: IdentityRecord,
+  persistedAvailability: CheckoutRecord["availability"] | undefined,
+): boolean {
+  if (!isAvailabilityOnlyRecordChange(before, next)) return true;
+  const durable = durableRecordForSave(
+    next,
+    persistedAvailability,
+    next.inventory,
+  );
+  return persistedAvailability !== durable.availability;
 }
 export const nativeProjectKey = (instance: string, id: string): string =>
   JSON.stringify([instance, id]);
@@ -136,6 +222,10 @@ type Acceptance = {
   departures: Map<string, string>;
   successors: Map<string, string>;
   index: { scopes: IdentityIndex; leaves: IdentityIndex };
+  witnesses: Map<string, string | null>;
+  patchRecords?: ReadonlyMap<string, IdentityRecord>;
+  preserveRepoInventories?: boolean;
+  durableSave: boolean;
   change: IdentityChange;
   save: Parameters<NonNullable<ProjectIdentity["history"]>["save"]>;
   repoInventories?: Map<
@@ -219,13 +309,8 @@ function hasAcceptanceEffect(
 ): boolean {
   const { repos, directories } = candidate.change;
   if (repos.size > 0 || directories.size > 0) return true;
-  const [changed, authority, remotes, anchors, departures] = candidate.save;
-  if (
-    changed.length > 0 || (remotes?.length ?? 0) > 0 ||
-    (anchors?.length ?? 0) > 0 || departures !== undefined
-  ) return true;
+  if (candidate.durableSave) return true;
   if (candidate.authoritative !== current.authoritative) return true;
-  if (authority && authority.scopes.length > 0) return true;
   if (candidate.sources.size !== current.sources.size) return true;
   for (const source of candidate.sources) {
     if (!current.sources.has(source)) return true;
@@ -275,6 +360,8 @@ export class ProjectIdentity {
   #records = new Map<string, IdentityRecord>();
   #scopes = new Map<string, IdentityRecord[]>();
   #leaves = new Map<string, IdentityRecord[]>();
+  #witnesses = new Map<string, string | null>();
+  #persistedAvailability = new Map<string, CheckoutRecord["availability"]>();
   #sources = new Set<string>();
   #current = new Map<string, ReadonlySet<string>>();
   #authoritative = false;
@@ -310,7 +397,9 @@ export class ProjectIdentity {
     readonly legacyInstance = "",
   ) {
     for (const r of history?.list() ?? []) {
-      this.#records.set(key(r), {
+      const k = key(r);
+      this.#persistedAvailability.set(k, r.availability);
+      this.#records.set(k, {
         ...r,
         availability: "unknown",
         inventory: "unknown",
@@ -345,13 +434,14 @@ export class ProjectIdentity {
     this.#successors = finishPreparation(
       this.#resolveSuccessors(this.#departures, anchors),
     );
-    const { scopes, leaves } = finishPreparation(this.#prepareIndex(
+    const { scopes, leaves, witnesses } = finishPreparation(this.#prepareIndex(
       this.#records,
       this.#sources,
       this.#current,
     ));
     this.#scopes = scopes;
     this.#leaves = leaves;
+    this.#witnesses = witnesses;
   }
   #source(instance: string, source: string): string {
     return instance === this.legacyInstance &&
@@ -494,7 +584,23 @@ export class ProjectIdentity {
       yieldToIO?: (phase: PreparationPhase) => Promise<void>;
     } = {},
   ): Promise<PreparedProjectIdentityLearn | undefined> {
-    return this.#runPreparation(this.#prepareReconcileEvidence(facts), options);
+    return this.prepareEvidenceBatch([facts], options);
+  }
+
+  /** Slice a batch of Git evidence facts through the shared 4 ms serving turn. */
+  prepareEvidenceBatch(
+    batch: readonly ProjectEvidence[],
+    options: {
+      signal?: AbortSignal;
+      current?: () => boolean;
+      startSlice?: () => (rows?: number) => void;
+      yieldToIO?: (phase: PreparationPhase) => Promise<void>;
+    } = {},
+  ): Promise<PreparedProjectIdentityLearn | undefined> {
+    return this.#runPreparation(
+      this.#prepareReconcileEvidenceBatch(batch),
+      options,
+    );
   }
 
   async #runPreparation(
@@ -568,7 +674,28 @@ export class ProjectIdentity {
     const identity = candidate
       ? new ProjectIdentity(undefined, this.legacyInstance)
       : this;
-    if (candidate) identity.#installAcceptance(candidate);
+    if (candidate) {
+      if (candidate.patchRecords) {
+        identity.#records = new Map(this.#records);
+        identity.#sources = this.#sources;
+        identity.#current = this.#current;
+        identity.#authoritative = this.#authoritative;
+        identity.#remotes = this.#remotes;
+        identity.#groups = this.#groups;
+        identity.#anchors = this.#anchors;
+        identity.#activeAnchors = this.#activeAnchors;
+        identity.#departures = this.#departures;
+        identity.#successors = this.#successors;
+        identity.#scopes = new Map(
+          [...this.#scopes].map(([k, rows]) => [k, [...rows]]),
+        );
+        identity.#leaves = new Map(
+          [...this.#leaves].map(([k, rows]) => [k, [...rows]]),
+        );
+        identity.#witnesses = this.#witnesses;
+      }
+      identity.#installAcceptance(candidate);
+    }
     return {
       topology: {
         leaf: (directory, repo, instance) =>
@@ -800,7 +927,7 @@ export class ProjectIdentity {
           inventory: before.inventory,
         };
       }
-      if (JSON.stringify(before) === JSON.stringify(r)) return;
+      if (sameIdentityRecord(before, r)) return;
       records.set(k, r);
       if (!before) index(k, r);
     };
@@ -1123,68 +1250,130 @@ export class ProjectIdentity {
   reconcileEvidence(
     facts: ProjectEvidence,
   ): IdentityChange {
-    return this.finishPreparedLearn(this.prepareReconcileEvidence(facts));
+    return this.reconcileEvidenceBatch([facts]);
+  }
+  reconcileEvidenceBatch(
+    batch: readonly ProjectEvidence[],
+  ): IdentityChange {
+    return this.finishPreparedLearn(this.prepareReconcileEvidenceBatch(batch));
   }
   prepareReconcileEvidence(
     facts: ProjectEvidence,
   ): PreparedProjectIdentityLearn {
+    return this.prepareReconcileEvidenceBatch([facts]);
+  }
+  prepareReconcileEvidenceBatch(
+    batch: readonly ProjectEvidence[],
+  ): PreparedProjectIdentityLearn {
     return this.#prepared(
-      finishPreparation(this.#prepareReconcileEvidence(facts)),
+      finishPreparation(this.#prepareReconcileEvidenceBatch(batch)),
     );
   }
-  *#prepareReconcileEvidence(
-    { directory, repository }: ProjectEvidence,
+  *#prepareReconcileEvidenceBatch(
+    batch: readonly ProjectEvidence[],
   ): Preparation<Acceptance | undefined> {
-    if (repository === undefined) return undefined;
-    if (repository === null) {
-      const previous = this.#remotes.get(directory);
-      if (!previous || previous.remote === null) return undefined;
-      const records = new Map<string, IdentityRecord>();
-      for (const [k, row] of this.#records) {
-        records.set(k, row);
-        yield "snapshot";
-      }
-      const sources = new Set(this.#sources);
-      const remotes = new Map<string, CheckoutRemote>();
-      for (const [k, row] of this.#remotes) {
-        remotes.set(k, row);
-        yield "git-evidence";
-      }
-      remotes.set(directory, {
-        repository: directory,
-        remote: null,
-        firstSeen: previous.firstSeen,
-        readAt: Date.now(),
-      });
-      return yield* this.#prepareAcceptance(
-        records,
-        sources,
-        this.#current,
-        this.#authoritative,
-        remotes,
-      );
-    }
-    const records = new Map<string, IdentityRecord>();
-    for (const [k, row] of this.#records) {
-      records.set(k, row);
-      yield "snapshot";
-    }
-    const sources = new Set(this.#sources);
-    const current = (r: IdentityRecord) => {
+    if (!batch.length) return undefined;
+    const recordOverlay = new Map<string, IdentityRecord>();
+    const remoteOverlay = new Map<string, CheckoutRemote>();
+    const addedLeaves = new Map<string, IdentityRecord[]>();
+    const overlayTouchedRoots = new Set<string>();
+    let addedGitSource = false;
+    let nativeLeafOrSourceChanged = false;
+
+    const isCurrent = (r: IdentityRecord): boolean => {
       const owners = this.#current.get(nativeProjectKey(r.source, r.scope));
-      return sources.has(r.source) && (!owners || owners.has(r.repoID));
+      return (this.#sources.has(r.source) ||
+        (addedGitSource && r.source === gitSource)) &&
+        (!owners || owners.has(r.repoID));
     };
-    const { checkout } = repository;
-    if (repository.present) {
-      let hasCheckout = false;
-      for (const r of records.values()) {
-        yield "git-evidence";
-        if (current(r) && r.leafDirectory === checkout) {
-          hasCheckout = true;
-          break;
+
+    const currentRowsForLeaf = (checkout: string): IdentityRecord[] => {
+      const result: IdentityRecord[] = [];
+      const seen = new Set<string>();
+      for (const base of this.#leaves.get(checkout) ?? []) {
+        const k = key(base);
+        const row = recordOverlay.get(k) ?? base;
+        if (row.leafDirectory !== checkout) continue;
+        seen.add(k);
+        result.push(row);
+      }
+      for (const added of addedLeaves.get(checkout) ?? []) {
+        const k = key(added);
+        if (seen.has(k)) continue;
+        const row = recordOverlay.get(k) ?? added;
+        if (row.leafDirectory !== checkout) continue;
+        seen.add(k);
+        result.push(row);
+      }
+      return result;
+    };
+
+    const putOverlay = (k: string, next: IdentityRecord): void => {
+      const before = recordOverlay.get(k) ?? this.#records.get(k);
+      recordOverlay.set(k, next);
+      if (
+        before?.canonicalRoot !== next.canonicalRoot ||
+        before?.repository !== next.repository ||
+        before?.leafDirectory !== next.leafDirectory
+      ) {
+        for (
+          const root of [
+            before?.canonicalRoot,
+            before?.repository,
+            next.canonicalRoot,
+            next.repository,
+          ]
+        ) {
+          if (root !== undefined) overlayTouchedRoots.add(root);
         }
       }
-      if (!hasCheckout) {
+    };
+
+    const hasOtherLeaf = (checkout: string): boolean => {
+      if (!overlayTouchedRoots.has(checkout)) {
+        const w = this.#witnesses.get(checkout);
+        return w !== undefined && w !== checkout;
+      }
+      for (const r of recordOverlay.values()) {
+        if (
+          isCurrent(r) &&
+          (r.canonicalRoot === checkout || r.repository === checkout) &&
+          r.leafDirectory !== checkout
+        ) {
+          return true;
+        }
+      }
+      for (const [k, base] of this.#records) {
+        if (recordOverlay.has(k)) continue;
+        if (
+          isCurrent(base) &&
+          (base.canonicalRoot === checkout ||
+            base.repository === checkout) &&
+          base.leafDirectory !== checkout
+        ) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    for (const { directory, repository } of batch) {
+      yield "git-evidence";
+      if (repository === undefined) continue;
+      if (repository === null) {
+        const previous = remoteOverlay.get(directory) ??
+          this.#remotes.get(directory);
+        if (!previous || previous.remote === null) continue;
+        remoteOverlay.set(directory, {
+          repository: directory,
+          remote: null,
+          firstSeen: previous.firstSeen,
+          readAt: Date.now(),
+        });
+        continue;
+      }
+      const { checkout } = repository;
+      if (repository.present && currentRowsForLeaf(checkout).length === 0) {
         const record: IdentityRecord = {
           source: gitSource,
           repoID: gitID(checkout),
@@ -1196,32 +1385,184 @@ export class ProjectIdentity {
           proven: true,
           inventory: "current",
         };
-        sources.add(gitSource);
-        records.set(key(record), record);
+        const k = key(record);
+        putOverlay(k, record);
+        append(addedLeaves, checkout, record);
+        if (!this.#sources.has(gitSource)) addedGitSource = true;
       }
-    }
-    if (
-      checkout !== directory && (repository.evidence === "worktree-metadata" ||
-        repository.evidence === "name")
-    ) {
-      for (const [k, r] of records) {
+      if (
+        checkout !== directory &&
+        (repository.evidence === "worktree-metadata" ||
+          repository.evidence === "name")
+      ) {
+        for (const baseRow of this.#scopes.get(directory) ?? []) {
+          yield "git-evidence";
+          const k = key(baseRow);
+          const r = recordOverlay.get(k) ?? baseRow;
+          if (!r.proven && r.scope === directory) {
+            const moved: IdentityRecord = {
+              ...r,
+              leafDirectory: checkout,
+              proven: true,
+            };
+            putOverlay(k, moved);
+            append(addedLeaves, checkout, moved);
+            if (r.source !== gitSource) nativeLeafOrSourceChanged = true;
+          }
+        }
+      }
+      const own = currentRowsForLeaf(checkout);
+      const recordedRepo = yield* recordedRepository(
+        own,
+        () => hasOtherLeaf(checkout),
+        repository,
+      );
+      for (const r of own) {
+        const next: IdentityRecord = {
+          ...r,
+          repository: recordedRepo,
+          kind: recordedRepo === UNKNOWN_REPOSITORY
+            ? r.kind
+            : recordedRepo === checkout
+            ? "checkout"
+            : "worktree",
+          availability: repository.present ? "present" : "removed",
+          inventory: "current",
+        };
+        if (!sameIdentityRecord(r, next)) {
+          putOverlay(key(r), next);
+        }
         yield "git-evidence";
-        if (current(r) && !r.proven && r.scope === directory) {
-          records.set(k, { ...r, leafDirectory: checkout, proven: true });
+      }
+      if (
+        repository.present && repository.root && repository.remote !== undefined
+      ) {
+        const previous = remoteOverlay.get(repository.root) ??
+          this.#remotes.get(repository.root);
+        if (
+          !previous ||
+          previous.remote !== (repository.remote?.key ?? null) ||
+          previous.owner !== repository.remote?.owner
+        ) {
+          const now = Date.now();
+          remoteOverlay.set(repository.root, {
+            repository: repository.root,
+            remote: repository.remote?.key ?? null,
+            ...(repository.remote?.owner
+              ? { owner: repository.remote.owner }
+              : {}),
+            firstSeen: previous?.firstSeen ?? now,
+            readAt: now,
+          });
         }
       }
     }
-    const remotes = yield* this.#prepareEvidence(
-      records,
-      new Map([[checkout, repository]]),
-      current,
-    );
+
+    const changedEntries: Array<
+      [string, IdentityRecord, IdentityRecord | undefined]
+    > = [];
+    for (const [k, row] of recordOverlay) {
+      const before = this.#records.get(k);
+      if (!sameIdentityRecord(before, row)) {
+        changedEntries.push([k, row, before]);
+      }
+    }
+    const remoteUpdates: CheckoutRemote[] = [];
+    for (const [root, remote] of remoteOverlay) {
+      const before = this.#remotes.get(root);
+      if (
+        !before || before.remote !== remote.remote ||
+        before.owner !== remote.owner || before.readAt !== remote.readAt
+      ) {
+        remoteUpdates.push(remote);
+      }
+    }
+    if (!changedEntries.length && !addedGitSource && !remoteUpdates.length) {
+      return undefined;
+    }
+
+    const availabilityOnly = !addedGitSource && !remoteUpdates.length &&
+      changedEntries.every(([, row, before]) =>
+        isAvailabilityOnlyRecordChange(before, row) &&
+        !affectsRemoteGroupAnchor(before, row, this.#remotes)
+      );
+    if (availabilityOnly) {
+      const patchRecords = new Map<string, IdentityRecord>();
+      const saveRows: CheckoutRecord[] = [];
+      const repos = new Set<string>();
+      const directories = new Set<string>();
+      const orderRelevant = new Set<string>();
+      for (const [k, row, before] of changedEntries) {
+        patchRecords.set(k, row);
+        repos.add(
+          nativeProjectKey(this.#contributor(row.source)[0], row.repoID),
+        );
+        for (const dir of [row.scope, row.leafDirectory, row.canonicalRoot]) {
+          if (dir) directories.add(dir);
+        }
+        if (
+          row.availability === "present" &&
+          before?.availability !== "present" &&
+          this.#remotes.has(row.leafDirectory)
+        ) {
+          orderRelevant.add(row.leafDirectory);
+        }
+        const persisted = this.#persistedAvailability.get(k);
+        if (needsDurableRecordSave(before, row, persisted)) {
+          saveRows.push(durableRecordForSave(row, persisted, row.inventory));
+        }
+      }
+      return {
+        generation: this.#generation,
+        records: this.#records,
+        sources: this.#sources,
+        current: this.#current,
+        authoritative: this.#authoritative,
+        remotes: this.#remotes,
+        groups: this.#groups,
+        anchors: this.#anchors,
+        activeAnchors: this.#activeAnchors,
+        departures: this.#departures,
+        successors: this.#successors,
+        index: { scopes: this.#scopes, leaves: this.#leaves },
+        witnesses: this.#witnesses,
+        patchRecords,
+        preserveRepoInventories: true,
+        durableSave: saveRows.length > 0,
+        change: { repos, directories, availabilityOnly: true, orderRelevant },
+        save: [saveRows, undefined, [], [], undefined],
+      };
+    }
+
+    const records = new Map<string, IdentityRecord>();
+    for (const [k, row] of this.#records) {
+      records.set(k, row);
+      yield "snapshot";
+    }
+    for (const [k, row] of recordOverlay) {
+      records.set(k, row);
+    }
+    const sources = new Set(this.#sources);
+    if (addedGitSource) sources.add(gitSource);
+    let remotes = this.#remotes;
+    if (remoteOverlay.size) {
+      remotes = new Map<string, CheckoutRemote>();
+      for (const [k, row] of this.#remotes) {
+        remotes.set(k, row);
+        yield "git-evidence";
+      }
+      for (const [k, row] of remoteOverlay) {
+        remotes.set(k, row);
+      }
+    }
     return yield* this.#prepareAcceptance(
       records,
       sources,
       this.#current,
       this.#authoritative,
       remotes,
+      undefined,
+      !nativeLeafOrSourceChanged,
     );
   }
   *#prepareEvidence(
@@ -1254,7 +1595,7 @@ export class ProjectIdentity {
       const witness = witnesses.get(checkout);
       const repository = yield* recordedRepository(
         own,
-        witness !== undefined && witness !== checkout,
+        () => witness !== undefined && witness !== checkout,
         fact,
       );
       for (const r of own) {
@@ -1269,7 +1610,7 @@ export class ProjectIdentity {
           availability: fact.present ? "present" : "removed",
           inventory: "current",
         };
-        if (JSON.stringify(r) !== JSON.stringify(next)) {
+        if (!sameIdentityRecord(r, next)) {
           records.set(key(r), next);
         }
         yield "git-evidence";
@@ -1326,16 +1667,22 @@ export class ProjectIdentity {
       string,
       { canonicalRoot: string; inventory: InventoryRows | undefined }
     >,
+    preserveRepoInventories = false,
   ): Preparation<Acceptance | undefined> {
     const generation = this.#generation;
     const repos = new Set<string>(), directories = new Set<string>();
     const changed: IdentityRecord[] = [];
+    const saveRows: CheckoutRecord[] = [];
     const affectedRecords = new Set<string>();
     for (const [k, row] of records) {
       const before = this.#records.get(k);
-      if (before !== row && JSON.stringify(before) !== JSON.stringify(row)) {
+      if (before !== row && !sameIdentityRecord(before, row)) {
         changed.push(row);
         affectedRecords.add(k);
+        const persisted = this.#persistedAvailability.get(k);
+        if (needsDurableRecordSave(before, row, persisted)) {
+          saveRows.push(durableRecordForSave(row, persisted, row.inventory));
+        }
       }
       yield "changed-records";
     }
@@ -1485,9 +1832,20 @@ export class ProjectIdentity {
         yield "projection";
       }
     }
-    const index = repos.size || directories.size
+    const indexResult = repos.size || directories.size
       ? yield* this.#prepareIndex(records, sources, current)
-      : { scopes: this.#scopes, leaves: this.#leaves };
+      : {
+        scopes: this.#scopes,
+        leaves: this.#leaves,
+        witnesses: this.#witnesses,
+      };
+    const durableSave = saveRows.length > 0 ||
+      remoteUpdates.length > 0 ||
+      anchorUpdates.length > 0 ||
+      departuresChanged ||
+      (authoritative &&
+        (scopeChanges.length > 0 || sourceChanged ||
+          authoritative !== this.#authoritative));
     return {
       generation,
       records,
@@ -1500,10 +1858,13 @@ export class ProjectIdentity {
       activeAnchors,
       departures,
       successors,
-      index,
+      index: { scopes: indexResult.scopes, leaves: indexResult.leaves },
+      witnesses: indexResult.witnesses,
+      ...(preserveRepoInventories ? { preserveRepoInventories: true } : {}),
+      durableSave,
       change: { repos, directories },
       save: [
-        changed,
+        saveRows,
         authoritative
           ? { sources: authoritySources, scopes: scopeChanges }
           : undefined,
@@ -1527,7 +1888,7 @@ export class ProjectIdentity {
     ) {
       return unchanged();
     }
-    this.history?.save(...candidate.save);
+    if (candidate.durableSave) this.history?.save(...candidate.save);
     return this.#publishAcceptance(candidate);
   }
 
@@ -1548,23 +1909,46 @@ export class ProjectIdentity {
 
   #installAcceptance(candidate: Acceptance): void {
     this.#generation++;
-    this.#records = candidate.records;
-    this.#sources = candidate.sources;
-    this.#current = candidate.current;
-    this.#authoritative = candidate.authoritative;
-    this.#remotes = candidate.remotes;
-    this.#groups = candidate.groups;
-    this.#anchors = candidate.anchors;
-    this.#activeAnchors = candidate.activeAnchors;
-    this.#departures = candidate.departures;
-    this.#successors = candidate.successors;
-    this.#scopes = candidate.index.scopes;
-    this.#leaves = candidate.index.leaves;
+    if (candidate.patchRecords) {
+      for (const [k, row] of candidate.patchRecords) {
+        const before = this.#records.get(k);
+        this.#records.set(k, row);
+        if (before) {
+          const scopeRows = this.#scopes.get(row.scope);
+          if (scopeRows) {
+            const idx = scopeRows.indexOf(before);
+            if (idx >= 0) scopeRows[idx] = row;
+          }
+          const leafRows = this.#leaves.get(row.leafDirectory);
+          if (leafRows) {
+            const idx = leafRows.indexOf(before);
+            if (idx >= 0) leafRows[idx] = row;
+          }
+        }
+      }
+    } else {
+      this.#records = candidate.records;
+      this.#sources = candidate.sources;
+      this.#current = candidate.current;
+      this.#authoritative = candidate.authoritative;
+      this.#remotes = candidate.remotes;
+      this.#groups = candidate.groups;
+      this.#anchors = candidate.anchors;
+      this.#activeAnchors = candidate.activeAnchors;
+      this.#departures = candidate.departures;
+      this.#successors = candidate.successors;
+      this.#scopes = candidate.index.scopes;
+      this.#leaves = candidate.index.leaves;
+      this.#witnesses = candidate.witnesses;
+    }
+    for (const row of candidate.save[0]) {
+      this.#persistedAvailability.set(key(row), row.availability);
+    }
     if (candidate.repoInventories) {
       for (const [repoKey, value] of candidate.repoInventories) {
         this.#repoInventories.set(repoKey, value);
       }
-    } else {
+    } else if (!candidate.preserveRepoInventories) {
       this.#repoInventories.clear();
     }
   }
@@ -1572,8 +1956,13 @@ export class ProjectIdentity {
     records: ReadonlyMap<string, IdentityRecord>,
     sources: ReadonlySet<string>,
     current: ReadonlyMap<string, ReadonlySet<string>>,
-  ): Preparation<{ scopes: IdentityIndex; leaves: IdentityIndex }> {
+  ): Preparation<{
+    scopes: IdentityIndex;
+    leaves: IdentityIndex;
+    witnesses: Map<string, string | null>;
+  }> {
     const scopes: IdentityIndex = new Map(), leaves: IdentityIndex = new Map();
+    const witnesses = new Map<string, string | null>();
     for (const r of records.values()) {
       yield "projection";
       if (!sources.has(r.source)) continue;
@@ -1581,8 +1970,14 @@ export class ProjectIdentity {
       if (owners && !owners.has(r.repoID)) continue;
       append(scopes, r.scope, r);
       append(leaves, r.leafDirectory, r);
+      for (const root of [r.canonicalRoot, r.repository]) {
+        if (root === undefined) continue;
+        const before = witnesses.get(root);
+        if (before === undefined) witnesses.set(root, r.leafDirectory);
+        else if (before !== r.leafDirectory) witnesses.set(root, null);
+      }
     }
-    return { scopes, leaves };
+    return { scopes, leaves, witnesses };
   }
   /** Remote equivalence comes only from recorded Git evidence, never native IDs. */
   *#prepareRemoteGroups(
@@ -1887,7 +2282,7 @@ export class ProjectIdentity {
  */
 function* recordedRepository(
   own: readonly CheckoutRecord[],
-  hasOtherLeaf: boolean,
+  hasOtherLeaf: () => boolean,
   fact: NonNullable<ProjectIdentityFact["repository"]>,
 ): Preparation<string> {
   if (fact.present && fact.root) return fact.root;
@@ -1908,7 +2303,7 @@ function* recordedRepository(
   if (recorded) return recorded;
   if (fact.evidence === "worktree-metadata" && fact.root) return fact.root;
   if (claimed) return claimed;
-  if (hasOtherLeaf) return fact.checkout;
+  if (hasOtherLeaf()) return fact.checkout;
   if (fact.evidence === "name" && fact.root) return fact.root;
   return UNKNOWN_REPOSITORY;
 }

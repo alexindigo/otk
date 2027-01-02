@@ -82,6 +82,20 @@ export async function publishProjectSlices<T>(
   }
 }
 
+/** True when a checkout leaf's topology identity and parent placement did not change. */
+export function sameSessionTopology(
+  before: ProjectTopology | undefined,
+  after: ProjectTopology | undefined,
+): boolean {
+  if (before === after) return true;
+  if (!before || !after) return false;
+  return before.canonicalRoot === after.canonicalRoot &&
+    before.parentDirectory === after.parentDirectory &&
+    before.group === after.group &&
+    before.repoID === after.repoID &&
+    before.nativeGroup === after.nativeGroup;
+}
+
 /** Scalar, keyed project owner. It never reads native APIs, digests or usage. */
 export function sameSeedContributor(
   a: SeedContributor | undefined,
@@ -556,11 +570,50 @@ export class ProjectSummaries {
     change: IdentityChange,
     dirty: Set<string>,
   ): Generator<void, IndexMetadata[], void> {
+    const previousTopology = new Map(this.#topology);
+    const previousLeaves = new Map<string, Set<string>>();
+    for (const [root, leaves] of this.#leaves) {
+      previousLeaves.set(root, new Set(leaves));
+    }
     for (const directory of change.directories) {
       dirty.add(directory);
       yield;
     }
     yield* this.#installTopologyProjection(dirty);
+    for (const [dir, before] of previousTopology) {
+      const after = this.#topology.get(dir);
+      if (!sameSessionTopology(before, after)) {
+        dirty.add(dir);
+        if (before.parentDirectory) dirty.add(before.parentDirectory);
+        if (after?.parentDirectory) dirty.add(after.parentDirectory);
+      }
+      yield;
+    }
+    for (const [dir, after] of this.#topology) {
+      if (!previousTopology.has(dir)) {
+        dirty.add(dir);
+        if (after.parentDirectory) dirty.add(after.parentDirectory);
+      }
+      yield;
+    }
+    for (const [root, beforeSet] of previousLeaves) {
+      if (root !== UNKNOWN_REPOSITORY) {
+        const afterSet = this.#leaves.get(root);
+        if (
+          !afterSet || afterSet.size !== beforeSet.size ||
+          [...beforeSet].some((d) => !afterSet.has(d))
+        ) {
+          dirty.add(root);
+        }
+      }
+      yield;
+    }
+    for (const root of this.#leaves.keys()) {
+      if (root !== UNKNOWN_REPOSITORY && !previousLeaves.has(root)) {
+        dirty.add(root);
+      }
+      yield;
+    }
     const affected = new Set<string>();
     for (const repo of change.repos) {
       for (const id of this.#repoSessions.get(repo) ?? []) {
@@ -572,9 +625,14 @@ export class ProjectSummaries {
     for (const id of affected) {
       const row = this.#sessions.get(id);
       if (row) {
-        entries.push(row.entry);
+        const previousLeaf = row.leaf;
         const leaf = this.sessionLeaf(row.entry);
-        if (leaf !== row.leaf) {
+        const leafChanged = leaf !== previousLeaf;
+        const topologyChanged = !sameSessionTopology(
+          previousTopology.get(previousLeaf),
+          this.#topology.get(leaf),
+        );
+        if (leafChanged) {
           this.#contribute(row.entry, -1, row.leaf, row.instance);
           this.#resident(row.leaf, row.instance, row.entry, -1);
           dirty.add(row.leaf);
@@ -583,6 +641,9 @@ export class ProjectSummaries {
           this.#resident(leaf, row.instance, row.entry, 1);
           this.#contribute(row.entry, 1, leaf, row.instance);
           dirty.add(leaf);
+        }
+        if (leafChanged || topologyChanged) {
+          entries.push(row.entry);
         }
       }
       yield;
@@ -656,7 +717,9 @@ export class ProjectSummaries {
   }
   *#flushSteps(dirty: Set<string>): Generator<void, void, void> {
     for (const directory of dirty) {
-      const parent = this.#topology.get(directory)?.parentDirectory;
+      const parent =
+        (this.#topology.get(directory) ?? this.identity.topology(directory))
+          ?.parentDirectory;
       if (parent) dirty.add(parent);
       yield;
     }
@@ -711,15 +774,88 @@ export class ProjectSummaries {
     }
     if (!this.values.has(directory)) this.#update(directory);
   }
+  #shouldRetainProject(
+    directory: string,
+    entries: ReadonlyMap<string, IndexMetadata>,
+  ): boolean {
+    return !!(
+      entries.size ||
+      this.#retained.has(directory) ||
+      this.#leafSeeds.has(directory) ||
+      this.#leaves.has(directory) ||
+      this.#locationForms[directory] ||
+      this.#terminalCounts.get(directory)
+    );
+  }
+
+  #retireProject(directory: string): void {
+    this.#projects.delete(directory);
+    this.#totals.delete(directory);
+    this.#leafAuthority.delete(directory);
+    this.#direct.delete(directory);
+    this.values.delete(directory);
+    this.states.drop(directory);
+    this.retire(directory);
+  }
+
+  #pruneProjects(directories: Iterable<string>): void {
+    for (const directory of directories) {
+      const entries = this.#projects.get(directory);
+      if (entries && !this.#shouldRetainProject(directory, entries)) {
+        this.#retireProject(directory);
+      }
+    }
+  }
+
+  #pruneUnretainedProjects(): void {
+    for (const [directory, entries] of this.#projects) {
+      if (!this.#shouldRetainProject(directory, entries)) {
+        this.#retireProject(directory);
+      }
+    }
+  }
+
   evidence(change: IdentityChange): readonly IndexMetadata[] {
     if (!change.directories.size) return [];
     this.#mutationEpoch++;
+    if (change.availabilityOnly) {
+      const dirty = new Set<string>();
+      for (const directory of change.directories) {
+        if (
+          this.#projects.has(directory) ||
+          this.#topology.has(directory) ||
+          this.#leaves.has(directory) ||
+          this.#leafSeeds.has(directory) ||
+          this.#retained.has(directory) ||
+          this.identity.topology(directory) !== undefined
+        ) {
+          dirty.add(directory);
+        }
+      }
+      if (change.orderRelevant?.size) {
+        this.admit?.([], change.orderRelevant);
+      }
+      if (dirty.size) {
+        this.#flush(dirty);
+        this.#pruneProjects(dirty);
+      }
+      return [];
+    }
     this.#topologyEpoch++;
+    const previousRetained = this.#retained;
     const dirty = new Set(change.directories);
     const affected = this.#reconcile(change, dirty);
     this.admit?.([], change.directories);
+    for (const directory of previousRetained) {
+      if (!this.#retained.has(directory)) dirty.add(directory);
+    }
+    for (const directory of this.#retained) {
+      if (!previousRetained.has(directory) || !this.#projects.has(directory)) {
+        dirty.add(directory);
+      }
+    }
     this.#flush(dirty);
-    this.retain(this.#known);
+    this.#pruneUnretainedProjects();
     return affected;
   }
   retain(directories: Iterable<string>): void {
@@ -742,21 +878,11 @@ export class ProjectSummaries {
     }
     for (const [directory, entries] of this.#projects) {
       yield;
-      if (
-        entries.size || this.#retained.has(directory) ||
-        this.#leafSeeds.has(directory) || this.#leaves.has(directory) ||
-        this.#locationForms[directory] || this.#terminalCounts.get(directory)
-      ) {
+      if (this.#shouldRetainProject(directory, entries)) {
         this.#publish(directory);
         continue;
       }
-      this.#projects.delete(directory);
-      this.#totals.delete(directory);
-      this.#leafAuthority.delete(directory);
-      this.#direct.delete(directory);
-      this.values.delete(directory);
-      this.states.drop(directory);
-      this.retire(directory);
+      this.#retireProject(directory);
     }
   }
   authority(

@@ -1363,17 +1363,22 @@ export class EntityStates {
     tasks.add(task);
   }
 
-  #packet?: { tasks: Set<string>; projects: Set<string> };
+  #packet?: {
+    tasks: Set<string>;
+    projects: Set<string>;
+    archives: Set<string>;
+  };
 
-  /** Derive task rosters and foreign helper rollups once per publication packet. */
+  /** Derive task rosters, foreign helper rollups and archives once per publication packet. */
   publicationPacket(apply: () => void): void {
     if (this.#packet) {
       apply();
       return;
     }
-    const { tasks, projects } = this.#packet = {
+    const { tasks, projects, archives } = this.#packet = {
       tasks: new Set<string>(),
       projects: new Set<string>(),
+      archives: new Set<string>(),
     };
     try {
       apply();
@@ -1382,6 +1387,7 @@ export class EntityStates {
       const upserts: EntityState[] = [], removals: string[] = [];
       this.#refreshTasks(tasks, upserts, removals);
       this.#refreshHelperProjects(projects, upserts);
+      this.#refreshArchives(archives, upserts);
       if (upserts.length || removals.length) this.publish(upserts, removals);
     }
   }
@@ -1874,7 +1880,18 @@ export class EntityStates {
       this.#archiveLeaves.set(next, leaves);
       this.#archiveOf.set(directory, next);
     }
-    for (const id of new Set([before, next])) {
+    if (this.#packet) {
+      if (before) this.#packet.archives.add(before);
+      if (next) this.#packet.archives.add(next);
+      return;
+    }
+    const affected = new Set<string>();
+    if (before) affected.add(before);
+    if (next) affected.add(next);
+    this.#refreshArchives(affected, upserts);
+  }
+  #refreshArchives(archives: Iterable<string>, upserts: EntityState[]): void {
+    for (const id of archives) {
       if (!id) continue;
       const { members, forms, dependencies } = this.#locations(
         this.#archiveLeaves.get(id) ?? [],
