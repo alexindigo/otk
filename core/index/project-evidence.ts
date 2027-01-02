@@ -236,30 +236,55 @@ export class ProjectEvidenceReconciler {
       item.entry.epoch === item.epoch &&
       !this.#closed;
 
+    const markUnavailable = (items: readonly BufferedItem[]) => {
+      for (const item of items) {
+        if (
+          !item.entry.demand.signal.aborted &&
+          !this.#pending.has(item.entry) &&
+          item.entry.epoch === item.epoch
+        ) {
+          settled.set(item.entry, {
+            state: "unavailable",
+            epoch: item.epoch,
+          });
+        }
+      }
+    };
+
     const flushBatch = async (): Promise<void> => {
       if (!batch.length) return;
       const items = batch.splice(0);
       batchedEntries.clear();
       batchStartedAt = 0;
       if (this.identity.reconcileEvidenceBatch) {
-        while (!this.#closed) {
-          const fresh = items.filter(isFresh);
-          if (!fresh.length) break;
-          const snap = fresh.map((item) => item.facts);
-          const snapCurrent = () => !this.#closed && fresh.every(isFresh);
-          const applied = await this.identity.reconcileEvidenceBatch(
-            snap,
-            snapCurrent,
-          );
-          if (applied !== undefined) break;
+        try {
+          while (!this.#closed) {
+            const fresh = items.filter(isFresh);
+            if (!fresh.length) break;
+            const snap = fresh.map((item) => item.facts);
+            const snapCurrent = () => !this.#closed && fresh.every(isFresh);
+            const applied = await this.identity.reconcileEvidenceBatch(
+              snap,
+              snapCurrent,
+            );
+            if (applied !== undefined) break;
+          }
+        } catch (cause) {
+          if (!this.#closed) this.diagnostic(cause);
+          markUnavailable(items);
         }
       } else {
         for (const item of items) {
           if (!isFresh(item)) continue;
-          await this.identity.reconcileEvidence(
-            item.facts,
-            () => isFresh(item),
-          );
+          try {
+            await this.identity.reconcileEvidence(
+              item.facts,
+              () => isFresh(item),
+            );
+          } catch (cause) {
+            if (!this.#closed) this.diagnostic(cause);
+            markUnavailable([item]);
+          }
         }
       }
     };

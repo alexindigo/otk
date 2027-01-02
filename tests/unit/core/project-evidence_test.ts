@@ -471,3 +471,84 @@ Deno.test("external recheck during tail flushBatch keeps entry pending and preve
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("flushBatch failure on size-triggered and tail flushes reports diagnostics and settles every fresh batch entry as unavailable", async () => {
+  const root = await Deno.makeTempDir();
+  // Create EVIDENCE_BATCH_SIZE * 2 + 3 missing directories (degraded single-pass):
+  // batch 1 fails on mid-drain flush, middle batch(es) succeed, and the final
+  // tail flush fails. Track per-directory outcome dynamically so timing-based
+  // window flushes remain deterministic.
+  const total = EVIDENCE_BATCH_SIZE * 2 + 3;
+  const dirs = Array.from({ length: total }, (_, i) => `${root}/missing/d${i}`);
+  const diagnostics: string[] = [];
+  const failedDirs = new Set<string>();
+  const succeededDirs = new Set<string>();
+  let flushedCount = 0;
+  let batchCalls = 0;
+  let expectedFailures = 0;
+  let settledCalls = 0;
+  const settled = Promise.withResolvers<void>();
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({ directory }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+      reconcileEvidenceBatch: (batch) => {
+        batchCalls++;
+        flushedCount += batch.length;
+        const isFirst = batchCalls === 1;
+        const isTail = flushedCount === total;
+        if (isFirst || isTail) {
+          expectedFailures++;
+          for (const item of batch) failedDirs.add(item.directory);
+          throw new Error(`batch save failed (#${batchCalls})`);
+        }
+        for (const item of batch) succeededDirs.add(item.directory);
+        return { repos: new Set(), directories: new Set() };
+      },
+    },
+    (input) =>
+      Promise.resolve({
+        directory: input.directory,
+        directoryPresent: false,
+        repository: null,
+      }),
+    (error) => {
+      diagnostics.push(error instanceof Error ? error.message : String(error));
+    },
+    () => {
+      settledCalls++;
+      settled.resolve();
+    },
+  );
+  try {
+    owner.roster(dirs);
+    await settled.promise;
+    assertEquals(settledCalls, 1);
+    assert(
+      batchCalls >= 3,
+      `expected mid-drain, succeeding, and tail batches, got ${batchCalls}`,
+    );
+    assert(failedDirs.size > 0 && succeededDirs.size > 0);
+    const saveFailures = diagnostics.filter((m) =>
+      m.startsWith("batch save failed (#")
+    );
+    assertEquals(saveFailures.length, expectedFailures);
+    for (const dir of failedDirs) {
+      assertEquals(
+        owner.state(dir),
+        "unavailable",
+        `${dir} must settle as unavailable after failed batch commit`,
+      );
+    }
+    for (const dir of succeededDirs) {
+      assertEquals(
+        owner.state(dir),
+        "known",
+        `${dir} must settle as known after succeeded batch commit`,
+      );
+    }
+  } finally {
+    await owner.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
