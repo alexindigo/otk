@@ -5,8 +5,14 @@ import type { ProjectSeed } from "@otk/harness";
 import { projectTopologyGroup } from "@otk/protocol";
 import { Checkouts, checkoutsMigrations, OtkDb } from "@otk/store";
 import {
+  affectsRemoteGroupAnchor,
   dotPrefixRosterCandidates,
+  durableRecordForSave,
+  type IdentityRecord,
+  isAvailabilityOnlyRecordChange,
+  needsDurableRecordSave,
   ProjectIdentity,
+  sameIdentityRecord,
 } from "../../../core/index/project-identity.ts";
 import { tempDir, test } from "../../support/resources.ts";
 
@@ -1097,5 +1103,641 @@ Deno.test("dotPrefixRosterCandidates matches dot-separated prefixes in O(dots) a
       owner.evidenceRequest(dir, rosterSet),
       owner.evidenceRequest(dir, roster),
     );
+  }
+});
+
+Deno.test("identity record helpers classify availability-only, anchor-affecting, and durable-save transitions accurately", () => {
+  const base: IdentityRecord = {
+    source: "native",
+    repoID: "r1",
+    scope: "/repo.wt",
+    canonicalRoot: "/repo",
+    leafDirectory: "/repo.wt",
+    kind: "worktree",
+    availability: "unknown",
+    proven: true,
+    repository: "/repo",
+    inventory: "unknown",
+  };
+  assertEquals(sameIdentityRecord(undefined, base), false);
+  assertEquals(sameIdentityRecord(base, { ...base }), true);
+  assertEquals(
+    sameIdentityRecord(base, { ...base, availability: "removed" }),
+    false,
+  );
+  assertEquals(
+    sameIdentityRecord(base, { ...base, inventory: "current" }),
+    false,
+  );
+
+  assertEquals(isAvailabilityOnlyRecordChange(undefined, base), false);
+  assertEquals(
+    isAvailabilityOnlyRecordChange(base, {
+      ...base,
+      availability: "removed",
+      inventory: "current",
+    }),
+    true,
+  );
+  assertEquals(
+    isAvailabilityOnlyRecordChange(base, { ...base, kind: "checkout" }),
+    false,
+  );
+  assertEquals(
+    isAvailabilityOnlyRecordChange(base, { ...base, repository: "/other" }),
+    false,
+  );
+
+  const remotes = new Map([
+    [
+      "/repo",
+      {
+        repository: "/repo",
+        remote: "github.com/org/repo",
+        firstSeen: 1,
+        readAt: 1,
+      },
+    ],
+    [
+      "/local",
+      { repository: "/local", remote: null, firstSeen: 1, readAt: 1 },
+    ],
+  ]);
+  const rootBefore: IdentityRecord = {
+    ...base,
+    scope: "/repo",
+    leafDirectory: "/repo",
+    kind: "checkout",
+    availability: "present",
+    inventory: "current",
+  };
+  // Worktree leaf does not affect remote group anchor.
+  assertEquals(
+    affectsRemoteGroupAnchor(
+      base,
+      { ...base, availability: "removed" },
+      remotes,
+    ),
+    false,
+  );
+  // Root leaf with non-null remote DOES affect anchor selection.
+  assertEquals(
+    affectsRemoteGroupAnchor(
+      rootBefore,
+      { ...rootBefore, availability: "removed" },
+      remotes,
+    ),
+    true,
+  );
+  // Root leaf with null remote does not affect remote group anchor.
+  const localRoot: IdentityRecord = {
+    ...rootBefore,
+    scope: "/local",
+    canonicalRoot: "/local",
+    leafDirectory: "/local",
+    repository: "/local",
+  };
+  assertEquals(
+    affectsRemoteGroupAnchor(
+      localRoot,
+      { ...localRoot, availability: "removed" },
+      remotes,
+    ),
+    false,
+  );
+
+  // durableRecordForSave preserves persisted present/removed when inventory is unknown.
+  assertEquals(
+    durableRecordForSave(base, "removed", "unknown").availability,
+    "removed",
+  );
+  assertEquals(
+    durableRecordForSave(base, "present", "unknown").availability,
+    "present",
+  );
+  assertEquals(
+    durableRecordForSave(
+      { ...base, availability: "present" },
+      "removed",
+      "current",
+    ).availability,
+    "present",
+  );
+
+  // needsDurableRecordSave delegates to durableRecordForSave:
+  // steady-state restart confirming persisted "removed" needs 0 SQLite writes.
+  assertEquals(
+    needsDurableRecordSave(
+      base,
+      { ...base, availability: "removed", inventory: "current" },
+      "removed",
+    ),
+    false,
+  );
+  // Availability flip from persisted "removed" to live "present" DOES need a write.
+  assertEquals(
+    needsDurableRecordSave(
+      base,
+      { ...base, availability: "present", inventory: "current" },
+      "removed",
+    ),
+    true,
+  );
+  // seed.topology === null transitioning ("present","current") -> ("unknown","unknown")
+  // when persisted availability is "present" triggers 0 redundant SQLite writes.
+  const livePresent: IdentityRecord = {
+    ...base,
+    availability: "present",
+    inventory: "current",
+  };
+  const unknownAfterLoss: IdentityRecord = {
+    ...base,
+    availability: "unknown",
+    inventory: "unknown",
+  };
+  assertEquals(
+    needsDurableRecordSave(livePresent, unknownAfterLoss, "present"),
+    false,
+  );
+});
+
+Deno.test("reconcileEvidenceBatch and prepareEvidenceBatch match sequential reconcileEvidence across mixed facts", async () => {
+  const seeds = [
+    remoteFact("/main", "r1", shared, "/main"),
+    selfClaim("/main.w1", "r1"),
+    selfClaim("/main.w2", "r1"),
+    remoteFact("/clone", "r2", shared, "/clone"),
+    remoteFact("/solo", "r3", { key: "github.com/org/solo" }, "/solo"),
+  ];
+  const batchFacts = [
+    {
+      directory: "/main.w1",
+      repository: {
+        checkout: "/main.w1",
+        root: "/main",
+        present: true,
+        evidence: "git" as const,
+        remote: shared,
+      },
+    },
+    {
+      directory: "/main.w2",
+      repository: {
+        checkout: "/main.w2",
+        root: "/main",
+        present: false,
+        evidence: "worktree-metadata" as const,
+      },
+    },
+    {
+      directory: "/solo",
+      repository: null,
+    },
+    {
+      directory: "/fresh-git",
+      repository: {
+        checkout: "/fresh-git",
+        root: "/fresh-git",
+        present: true,
+        evidence: "git" as const,
+        remote: null,
+      },
+    },
+  ];
+  const sequential = new ProjectIdentity();
+  const batched = new ProjectIdentity();
+  const prepared = new ProjectIdentity();
+  sequential.learn(seeds);
+  batched.learn(seeds);
+  prepared.learn(seeds);
+
+  for (const fact of batchFacts) sequential.reconcileEvidence(fact);
+  batched.reconcileEvidenceBatch(batchFacts);
+  const plan = await prepared.prepareEvidenceBatch(batchFacts);
+  assert(plan);
+  prepared.finishPreparedLearn(plan);
+
+  assertEquals(batched.records(), sequential.records());
+  assertEquals(batched.topologies(), sequential.topologies());
+  assertEquals(prepared.records(), sequential.records());
+  assertEquals(prepared.topologies(), sequential.topologies());
+});
+
+Deno.test("availability-only batch fast path sets flags, preserves #repoInventories, and keeps previewPreparedLearn non-mutating", async () => {
+  const seeds: ProjectSeed[] = [
+    {
+      directory: "/repo",
+      sessionCount: 1,
+      lastActivity: 10,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.w1", kind: "worktree" },
+        ],
+      }],
+    },
+    {
+      directory: "/repo.w1",
+      sessionCount: 1,
+      lastActivity: 10,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo.w1",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.w1", kind: "worktree" },
+        ],
+      }],
+    },
+    {
+      directory: "/local",
+      sessionCount: 1,
+      lastActivity: 10,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r2",
+        canonicalRoot: "/local",
+        recordedRoot: "/local",
+        inventory: [{ directory: "/local", kind: "checkout" }],
+      }],
+    },
+  ];
+  const identity = new ProjectIdentity();
+  identity.learn(seeds);
+  // Seed initial Git repository metadata on /repo.w1 and null remote on /local.
+  identity.reconcileEvidenceBatch([
+    {
+      directory: "/repo.w1",
+      repository: {
+        checkout: "/repo.w1",
+        root: "/repo",
+        present: true,
+        evidence: "git",
+      },
+    },
+    {
+      directory: "/local",
+      repository: {
+        checkout: "/local",
+        root: "/local",
+        present: true,
+        evidence: "git",
+        remote: null,
+      },
+    },
+  ]);
+  // Transition /local to removed first so next present transition is orderRelevant.
+  const toRemoved = identity.reconcileEvidenceBatch([
+    {
+      directory: "/local",
+      repository: {
+        checkout: "/local",
+        root: "/local",
+        present: false,
+        evidence: "none",
+      },
+    },
+    {
+      directory: "/repo.w1",
+      repository: {
+        checkout: "/repo.w1",
+        root: "/repo",
+        present: false,
+        evidence: "worktree-metadata",
+      },
+    },
+  ]);
+  assertEquals(toRemoved.availabilityOnly, true);
+  assertEquals(toRemoved.orderRelevant?.size ?? 0, 0);
+  assertEquals(identity.availability("/repo.w1"), "removed");
+  assertEquals(identity.archived("/repo.w1"), true);
+
+  // Preview an availability-only transition to present: must not mutate live state.
+  const plan = identity.prepareReconcileEvidenceBatch([
+    {
+      directory: "/local",
+      repository: {
+        checkout: "/local",
+        root: "/local",
+        present: true,
+        evidence: "git",
+        remote: null,
+      },
+    },
+  ]);
+  const preview = identity.previewPreparedLearn(plan);
+  assert(preview);
+  assertEquals(preview.change.availabilityOnly, true);
+  assertEquals(preview.change.orderRelevant?.has("/local"), true);
+  // Live state is still "removed" before finishPreparedLearn.
+  assertEquals(identity.availability("/local"), "removed");
+  const committed = identity.finishPreparedLearn(plan);
+  assertEquals(committed.availabilityOnly, true);
+  assertEquals(committed.orderRelevant?.has("/local"), true);
+  assertEquals(identity.availability("/local"), "present");
+
+  // Preserved #repoInventories allows an unchanged learn to hit #isUnchangedLearn in 1 slice.
+  let slices = 0;
+  const unchangedPlan = await identity.prepareLearn(seeds, undefined, {
+    startSlice: () => {
+      slices++;
+      return () => {};
+    },
+  });
+  assert(unchangedPlan);
+  assertEquals(slices, 1);
+  assertEquals(identity.finishPreparedLearn(unchangedPlan).directories.size, 0);
+});
+
+Deno.test("hasOtherLeaf fallback scan ignores superseded non-current records when overlay touches checkout", () => {
+  const identity = new ProjectIdentity();
+  // First learn: old repo r-old claims /target as canonicalRoot from leaf /target.wt.
+  identity.learn([
+    {
+      directory: "/target.wt",
+      sessionCount: 1,
+      lastActivity: 1,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r-old",
+        canonicalRoot: "/target",
+        recordedRoot: "/target.wt",
+        inventory: [{ directory: "/target.wt", kind: "worktree" }],
+      }],
+    },
+  ]);
+  // Supersede /target.wt with r-new (canonicalRoot: "/other"), making r-old non-current.
+  identity.learn([
+    {
+      directory: "/target.wt",
+      sessionCount: 1,
+      lastActivity: 2,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r-new",
+        canonicalRoot: "/other",
+        recordedRoot: "/target.wt",
+        inventory: [{ directory: "/target.wt", kind: "worktree" }],
+      }],
+    },
+    {
+      directory: "/target",
+      sessionCount: 1,
+      lastActivity: 2,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r-target",
+        canonicalRoot: "/target",
+        recordedRoot: "/target",
+        inventory: [{ directory: "/target", kind: "checkout" }],
+      }],
+    },
+    {
+      directory: "/target/sub",
+      sessionCount: 1,
+      lastActivity: 2,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r-target",
+        canonicalRoot: "/target",
+        recordedRoot: null,
+      }],
+    },
+  ]);
+  // Move /target/sub -> /target via evidence "name" with root: null so
+  // overlayTouchedRoots.has("/target") is true and recordedRepository consults
+  // hasOtherLeaf("/target"). Superseded r-old must be ignored by isCurrent().
+  identity.reconcileEvidenceBatch([
+    {
+      directory: "/target/sub",
+      repository: {
+        checkout: "/target",
+        root: null,
+        present: false,
+        evidence: "name",
+      },
+    },
+  ]);
+  assertEquals(identity.topology("/target")?.canonicalRoot, UNKNOWN);
+});
+
+test("cold-start persistence preserves persisted availability, skips redundant SQLite writes, and rolls back on save failure", async () => {
+  const state = await tempDir("cold-start-persist-");
+  const db = new OtkDb(state, [checkoutsMigrations], { busyms: 0 });
+  try {
+    const store = new Checkouts(db);
+    const initial = new ProjectIdentity(store);
+    initial.learn([
+      {
+        directory: "/repo",
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current",
+        identities: [{
+          source: "native",
+          repoID: "r1",
+          canonicalRoot: "/repo",
+          recordedRoot: "/repo",
+          inventory: [{ directory: "/repo", kind: "checkout" }],
+        }],
+      },
+      {
+        directory: "/repo.wt",
+        sessionCount: 1,
+        lastActivity: 1,
+        authority: "current",
+        identities: [{
+          source: "native",
+          repoID: "r1",
+          canonicalRoot: "/repo",
+          recordedRoot: "/repo.wt",
+          inventory: [{ directory: "/repo", kind: "checkout" }],
+        }],
+      },
+    ]);
+    initial.reconcileEvidenceBatch([
+      {
+        directory: "/repo",
+        repository: {
+          checkout: "/repo",
+          root: "/repo",
+          present: true,
+          evidence: "git",
+        },
+      },
+      {
+        directory: "/repo.wt",
+        repository: {
+          checkout: "/repo.wt",
+          root: "/repo",
+          present: false,
+          evidence: "worktree-metadata",
+        },
+      },
+    ]);
+    assertEquals(
+      store.list().find((r) => r.leafDirectory === "/repo.wt")?.availability,
+      "removed",
+    );
+
+    // Cold restart: D55 requires unknown in-memory availability and archived === false.
+    let saveCalls = 0;
+    let failNextSave = false;
+    const observedStore: ConstructorParameters<typeof ProjectIdentity>[0] = {
+      list: () => store.list(),
+      authority: () => store.authority(),
+      remotes: () => store.remotes(),
+      anchors: () => store.anchors(),
+      departures: () => store.departures(),
+      save: (...args) => {
+        saveCalls++;
+        if (failNextSave) throw new Error("disk full");
+        store.save(...args);
+      },
+    };
+    const cold = new ProjectIdentity(observedStore);
+    assertEquals(cold.availability("/repo.wt"), "unknown");
+    assertEquals(cold.archived("/repo.wt"), false);
+
+    // Unrelated affiliation update (canonicalRoot relocation without live inventory)
+    // must NOT clobber persisted "removed" back to "unknown" in SQLite.
+    cold.learn([
+      {
+        directory: "/repo.wt",
+        sessionCount: 1,
+        lastActivity: 2,
+        authority: "current",
+        identities: [{
+          source: "native",
+          repoID: "r1",
+          canonicalRoot: "/repo-relocated",
+          recordedRoot: "/repo.wt",
+        }],
+      },
+    ]);
+    assertEquals(cold.availability("/repo.wt"), "unknown");
+    assertEquals(
+      store.list().find((r) => r.leafDirectory === "/repo.wt")?.availability,
+      "removed",
+    );
+
+    // Live Git evidence confirming persisted "removed" updates in-memory state with 0 SQLite writes.
+    saveCalls = 0;
+    const confirmChange = cold.reconcileEvidenceBatch([
+      {
+        directory: "/repo.wt",
+        repository: {
+          checkout: "/repo.wt",
+          root: "/repo",
+          present: false,
+          evidence: "worktree-metadata",
+        },
+      },
+    ]);
+    assertEquals(confirmChange.availabilityOnly, true);
+    assertEquals(saveCalls, 0);
+    assertEquals(cold.availability("/repo.wt"), "removed");
+    assertEquals(cold.archived("/repo.wt"), true);
+
+    // Thrown history.save() rolls back both in-memory state and #persistedAvailability.
+    failNextSave = true;
+    assertThrows(
+      () =>
+        cold.reconcileEvidenceBatch([
+          {
+            directory: "/repo.wt",
+            repository: {
+              checkout: "/repo.wt",
+              root: "/repo",
+              present: true,
+              evidence: "git",
+            },
+          },
+        ]),
+      Error,
+      "disk full",
+    );
+    assertEquals(cold.availability("/repo.wt"), "removed");
+    assertEquals(
+      store.list().find((r) => r.leafDirectory === "/repo.wt")?.availability,
+      "removed",
+    );
+
+    // Now allow save: availability flip from "removed" -> "present" writes exactly once.
+    failNextSave = false;
+    saveCalls = 0;
+    cold.reconcileEvidenceBatch([
+      {
+        directory: "/repo.wt",
+        repository: {
+          checkout: "/repo.wt",
+          root: "/repo",
+          present: true,
+          evidence: "git",
+        },
+      },
+    ]);
+    assertEquals(saveCalls, 1);
+    assertEquals(cold.availability("/repo.wt"), "present");
+    assertEquals(
+      store.list().find((r) => r.leafDirectory === "/repo.wt")?.availability,
+      "present",
+    );
+
+    // seed.topology === null inventory loss (("present","current") -> ("unknown","unknown"))
+    // on a native-only checkout whose persisted availability is "present" performs 0 SQLite writes.
+    cold.learn([
+      {
+        directory: "/native-only",
+        sessionCount: 1,
+        lastActivity: 3,
+        authority: "current",
+        identities: [{
+          source: "native",
+          repoID: "r-native",
+          canonicalRoot: "/native-only",
+          recordedRoot: "/native-only",
+          inventory: [{ directory: "/native-only", kind: "checkout" }],
+        }],
+      },
+    ]);
+    assertEquals(cold.availability("/native-only"), "present");
+    assertEquals(
+      store.list().find((r) => r.leafDirectory === "/native-only")
+        ?.availability,
+      "present",
+    );
+    saveCalls = 0;
+    cold.learn([
+      {
+        directory: "/native-only",
+        sessionCount: 1,
+        lastActivity: 4,
+        authority: "current",
+        topology: null,
+      },
+    ]);
+    assertEquals(saveCalls, 0);
+    assertEquals(cold.availability("/native-only"), "unknown");
+    assertEquals(
+      store.list().find((r) => r.leafDirectory === "/native-only")
+        ?.availability,
+      "present",
+    );
+  } finally {
+    await db.close();
   }
 });

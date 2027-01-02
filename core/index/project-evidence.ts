@@ -12,6 +12,9 @@ export type ReadProjectEvidence = (
   signal: AbortSignal,
 ) => Promise<ProjectEvidence | undefined>;
 
+export const EVIDENCE_BATCH_SIZE = 64;
+export const EVIDENCE_BATCH_WINDOW_MS = 16;
+
 type Entry = {
   directory: string;
   demand: AbortController;
@@ -20,9 +23,34 @@ type Entry = {
   base?: string;
   request: ProjectEvidenceRequest;
   state: ProjectEvidenceState;
+  epoch: number;
 };
 
 export type ProjectEvidenceState = "pending" | "known" | "unavailable";
+
+export function sameEvidenceRequest(
+  a: ProjectEvidenceRequest,
+  b: ProjectEvidenceRequest,
+): boolean {
+  if (a.directory !== b.directory || a.canonical !== b.canonical) return false;
+  const ac = a.candidates ?? [];
+  const bc = b.candidates ?? [];
+  if (ac.length !== bc.length) return false;
+  for (let i = 0; i < ac.length; i++) {
+    if (ac[i] !== bc[i]) return false;
+  }
+  return true;
+}
+
+export function shouldFlushEvidenceBatch(
+  count: number,
+  elapsedMs: number,
+  hasOverlap: boolean,
+): boolean {
+  return count > 0 &&
+    (hasOverlap || count >= EVIDENCE_BATCH_SIZE ||
+      elapsedMs >= EVIDENCE_BATCH_WINDOW_MS);
+}
 
 export function settledEvidence(
   facts: ProjectEvidence | undefined,
@@ -75,6 +103,13 @@ export class ProjectEvidenceReconciler {
       ):
         | ReturnType<ProjectIdentity["reconcileEvidence"]>
         | Promise<ReturnType<ProjectIdentity["reconcileEvidence"]>>;
+      reconcileEvidenceBatch?(
+        batch: readonly ProjectEvidence[],
+        current?: () => boolean,
+      ):
+        | ReturnType<ProjectIdentity["reconcileEvidence"]>
+        | undefined
+        | Promise<ReturnType<ProjectIdentity["reconcileEvidence"]> | undefined>;
     },
     readonly read: ReadProjectEvidence,
     readonly diagnostic: (cause: unknown) => void,
@@ -102,8 +137,7 @@ export class ProjectEvidenceReconciler {
       const request = this.identity.evidenceRequest(directory, this.#roster);
       const current = this.#entries.get(directory);
       if (current) {
-        const changed =
-          JSON.stringify(current.request) !== JSON.stringify(request);
+        const changed = !sameEvidenceRequest(current.request, request);
         current.request = request;
         if (
           changed ||
@@ -117,6 +151,7 @@ export class ProjectEvidenceReconciler {
           directory,
           request,
           state: "pending",
+          epoch: 0,
           demand: new AbortController(),
           watch: new CatalogFileWatch(
             directory,
@@ -145,7 +180,7 @@ export class ProjectEvidenceReconciler {
       const current = this.#entries.get(directory);
       if (!current) continue;
       const request = this.identity.evidenceRequest(directory, this.#roster);
-      if (JSON.stringify(current.request) !== JSON.stringify(request)) {
+      if (!sameEvidenceRequest(current.request, request)) {
         current.request = request;
         this.#queue(current);
       }
@@ -164,6 +199,14 @@ export class ProjectEvidenceReconciler {
 
   #queue(entry: Entry): void {
     if (entry.demand.signal.aborted) return;
+    entry.epoch++;
+    entry.state = "pending";
+    this.#pending.add(entry);
+    this.#start();
+  }
+
+  #queuePass2(entry: Entry): void {
+    if (entry.demand.signal.aborted) return;
     entry.state = "pending";
     this.#pending.add(entry);
     this.#start();
@@ -179,58 +222,141 @@ export class ProjectEvidenceReconciler {
   }
 
   async #drain(): Promise<void> {
-    const settled = new Map<Entry, Exclude<ProjectEvidenceState, "pending">>();
-    for (const entry of this.#pending) {
-      this.#pending.delete(entry);
-      settled.delete(entry);
-      const signal = entry.demand.signal;
-      try {
-        const request = entry.request;
-        const facts = await this.read(request, signal);
-        if (signal.aborted || this.#pending.has(entry)) continue;
-        if (!facts) {
-          settled.set(entry, "unavailable");
-          continue;
+    const settled = new Map<
+      Entry,
+      { state: Exclude<ProjectEvidenceState, "pending">; epoch: number }
+    >();
+    type BufferedItem = { entry: Entry; facts: ProjectEvidence; epoch: number };
+    const batch: BufferedItem[] = [];
+    const batchedEntries = new Set<Entry>();
+    let batchStartedAt = 0;
+
+    const isFresh = (item: BufferedItem) =>
+      !item.entry.demand.signal.aborted &&
+      item.entry.epoch === item.epoch &&
+      !this.#closed;
+
+    const flushBatch = async (): Promise<void> => {
+      if (!batch.length) return;
+      const items = batch.splice(0);
+      batchedEntries.clear();
+      batchStartedAt = 0;
+      if (this.identity.reconcileEvidenceBatch) {
+        while (!this.#closed) {
+          const fresh = items.filter(isFresh);
+          if (!fresh.length) break;
+          const snap = fresh.map((item) => item.facts);
+          const snapCurrent = () => !this.#closed && fresh.every(isFresh);
+          const applied = await this.identity.reconcileEvidenceBatch(
+            snap,
+            snapCurrent,
+          );
+          if (applied !== undefined) break;
         }
-        // Arm the watcher before settling the sample. When targets change, one
-        // re-read covers the interval between reading Git and arming the watch.
-        const base = facts.directoryPresent === false
-          ? dirname(entry.directory)
-          : entry.directory;
-        if (entry.base !== base || entry.common !== facts.common) {
-          const paths = facts.common ? [base, facts.common] : [base];
-          entry.base = base;
-          entry.common = facts.common;
-          entry.watch.prune(paths);
-          for (const path of paths) entry.watch.add(path);
-          if (!entry.watch.degraded) {
-            await this.identity.reconcileEvidence(
-              facts,
-              () =>
-                !signal.aborted && !this.#pending.has(entry) && !this.#closed,
-            );
-            this.#queue(entry);
+      } else {
+        for (const item of items) {
+          if (!isFresh(item)) continue;
+          await this.identity.reconcileEvidence(
+            item.facts,
+            () => isFresh(item),
+          );
+        }
+      }
+    };
+
+    while (this.#pending.size && !this.#closed) {
+      for (const entry of this.#pending) {
+        // Flush buffered facts for this entry before starting its next read
+        // (e.g. pass-2 after pass-1 watch arming) so pass-1 commits promptly
+        // and cannot deadlock on a gated pass-2 read.
+        if (
+          shouldFlushEvidenceBatch(batch.length, 0, batchedEntries.has(entry))
+        ) {
+          await flushBatch();
+          if (
+            this.#closed || entry.demand.signal.aborted ||
+            !this.#pending.has(entry)
+          ) {
             continue;
           }
         }
-        await this.identity.reconcileEvidence(
-          facts,
-          () => !signal.aborted && !this.#pending.has(entry) && !this.#closed,
-        );
-        settled.set(entry, settledEvidence(facts));
-      } catch (cause) {
-        if (!signal.aborted) {
-          this.diagnostic(cause);
-          settled.set(entry, "unavailable");
+        this.#pending.delete(entry);
+        settled.delete(entry);
+        const signal = entry.demand.signal;
+        const epoch = entry.epoch;
+        try {
+          const request = entry.request;
+          const facts = await this.read(request, signal);
+          if (signal.aborted || entry.epoch !== epoch || this.#closed) continue;
+          if (!facts) {
+            settled.set(entry, { state: "unavailable", epoch });
+            continue;
+          }
+          // Arm the watcher before settling the sample. When targets change, one
+          // re-read covers the interval between reading Git and arming the watch.
+          const base = facts.directoryPresent === false
+            ? dirname(entry.directory)
+            : entry.directory;
+          if (entry.base !== base || entry.common !== facts.common) {
+            const paths = facts.common ? [base, facts.common] : [base];
+            entry.base = base;
+            entry.common = facts.common;
+            entry.watch.prune(paths);
+            for (const path of paths) entry.watch.add(path);
+            if (!entry.watch.degraded) {
+              if (!batch.length) batchStartedAt = performance.now();
+              batch.push({ entry, facts, epoch });
+              batchedEntries.add(entry);
+              this.#queuePass2(entry);
+              if (
+                shouldFlushEvidenceBatch(
+                  batch.length,
+                  performance.now() - batchStartedAt,
+                  false,
+                )
+              ) {
+                await flushBatch();
+              }
+              continue;
+            }
+          }
+          if (!batch.length) batchStartedAt = performance.now();
+          batch.push({ entry, facts, epoch });
+          batchedEntries.add(entry);
+          settled.set(entry, { state: settledEvidence(facts), epoch });
+          if (
+            shouldFlushEvidenceBatch(
+              batch.length,
+              performance.now() - batchStartedAt,
+              false,
+            )
+          ) {
+            await flushBatch();
+          }
+        } catch (cause) {
+          if (!signal.aborted) {
+            this.diagnostic(cause);
+            settled.set(entry, { state: "unavailable", epoch });
+          }
         }
       }
+      await flushBatch();
     }
+
     // A checkout's remote can join another checkout in this same roster pass.
     // Rows publish as each read arrives; saved policy waits for the roster proof.
-    for (const [entry, state] of settled) {
-      if (!entry.demand.signal.aborted) entry.state = state;
+    let transitioned = 0;
+    for (const [entry, { state, epoch }] of settled) {
+      if (
+        !entry.demand.signal.aborted &&
+        !this.#pending.has(entry) &&
+        entry.epoch === epoch
+      ) {
+        entry.state = state;
+        transitioned++;
+      }
     }
-    if (!this.#closed && settled.size) this.settled();
+    if (!this.#closed && transitioned > 0) this.settled();
   }
 
   async close(): Promise<void> {

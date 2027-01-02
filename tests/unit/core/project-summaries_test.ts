@@ -5,9 +5,15 @@ import {
   canYieldProjectionRetry,
   MAX_SLICED_PROJECTION_RETRIES,
   ProjectSummaries,
+  sameSessionTopology,
 } from "../../../core/index/project-summaries.ts";
 import { ProjectIdentity } from "../../../core/index/project-identity.ts";
-import type { IndexMetadata, ProjectSummary } from "@otk/protocol";
+import {
+  entityKey,
+  type IndexMetadata,
+  type ProjectSummary,
+  type ProjectTopology,
+} from "@otk/protocol";
 
 Deno.test("restored finishes count once without adding sessions or touching unrelated projects", function placeRestoredFinish() {
   const published: string[] = [];
@@ -960,4 +966,403 @@ Deno.test("native seed publishes the latest hierarchy under continuous session a
     stopped = true;
     await churn;
   }
+});
+
+Deno.test("sameSessionTopology compares canonicalRoot, parentDirectory, group, repoID, and nativeGroup", () => {
+  const base: ProjectTopology = {
+    repoID: "r1",
+    group: "repo:r1",
+    canonicalRoot: "/repo",
+    leafDirectory: "/repo.wt",
+    parentDirectory: "/repo",
+  };
+  assertEquals(sameSessionTopology(undefined, undefined), true);
+  assertEquals(sameSessionTopology(base, undefined), false);
+  assertEquals(sameSessionTopology(undefined, base), false);
+  assertEquals(sameSessionTopology(base, { ...base }), true);
+  assertEquals(
+    sameSessionTopology(base, { ...base, leafDirectory: "/repo.other" }),
+    true,
+  );
+  assertEquals(
+    sameSessionTopology(base, { ...base, canonicalRoot: "/moved" }),
+    false,
+  );
+  assertEquals(
+    sameSessionTopology(base, { ...base, parentDirectory: undefined }),
+    false,
+  );
+  assertEquals(
+    sameSessionTopology(base, { ...base, group: "github.com/org/repo" }),
+    false,
+  );
+  assertEquals(
+    sameSessionTopology(base, { ...base, repoID: "r2" }),
+    false,
+  );
+  assertEquals(
+    sameSessionTopology(base, { ...base, nativeGroup: "instance:x" }),
+    false,
+  );
+});
+
+Deno.test("availabilityOnly evidence updates leaf and parent without emitting sessions, republishing unrelated projects, or admitting unrelated roots", () => {
+  const published: string[] = [];
+  const admitted: { dirs: string[]; revised: string[] }[] = [];
+  const identity = new ProjectIdentity();
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (row) => published.push(row.directory),
+    () => {},
+    undefined,
+    identity,
+    undefined,
+    undefined,
+    undefined,
+    (dirs, revised) => {
+      admitted.push({ dirs: [...dirs], revised: [...revised ?? []] });
+    },
+  );
+  summaries.seed([
+    {
+      directory: "/repo",
+      sessionCount: 1,
+      lastActivity: 10,
+      hasSessions: true,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.wt", kind: "worktree" },
+        ],
+      }],
+    },
+    {
+      directory: "/repo.wt",
+      sessionCount: 1,
+      lastActivity: 10,
+      hasSessions: true,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo.wt",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.wt", kind: "worktree" },
+        ],
+      }],
+    },
+    {
+      directory: "/unrelated",
+      sessionCount: 1,
+      lastActivity: 10,
+      hasSessions: true,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r2",
+        canonicalRoot: "/unrelated",
+        recordedRoot: "/unrelated",
+        inventory: [{ directory: "/unrelated", kind: "checkout" }],
+      }],
+    },
+  ]);
+  summaries.entry({
+    ...entry("s-root"),
+    directory: "/repo",
+    projectID: "r1",
+    activity: { terminal: 10 },
+  });
+  summaries.entry({
+    ...entry("s-wt"),
+    directory: "/repo.wt",
+    projectID: "r1",
+    activity: { terminal: 10 },
+  });
+  // Record Git repository once (topology-affecting) so next transition is availabilityOnly.
+  summaries.evidence(
+    identity.reconcileEvidenceBatch([
+      {
+        directory: "/repo.wt",
+        repository: {
+          checkout: "/repo.wt",
+          root: "/repo",
+          present: true,
+          evidence: "git",
+        },
+      },
+      {
+        directory: "/unrelated",
+        repository: {
+          checkout: "/unrelated",
+          root: "/unrelated",
+          present: true,
+          evidence: "git",
+          remote: null,
+        },
+      },
+    ]),
+  );
+
+  published.length = 0;
+  admitted.length = 0;
+  const change = identity.reconcileEvidenceBatch([
+    {
+      directory: "/repo.wt",
+      repository: {
+        checkout: "/repo.wt",
+        root: "/repo",
+        present: false,
+        evidence: "worktree-metadata",
+      },
+    },
+  ]);
+  assertEquals(change.availabilityOnly, true);
+  const emitted = summaries.evidence(change);
+  assertEquals(emitted, []);
+  assertEquals(summaries.values.get("/repo.wt")?.availability, "removed");
+  assertEquals(summaries.values.get("/repo.wt")?.archived, true);
+  assertEquals(
+    summaries.states.get(entityKey("archive", "r1"))?.counts.finished,
+    1,
+  );
+  assertEquals(published.includes("/unrelated"), false);
+  assertEquals(admitted, []);
+
+  // When a checkout with a remote entry becomes present, orderRelevant triggers admit.
+  summaries.evidence(
+    identity.reconcileEvidenceBatch([
+      {
+        directory: "/unrelated",
+        repository: {
+          checkout: "/unrelated",
+          root: "/unrelated",
+          present: false,
+          evidence: "none",
+        },
+      },
+    ]),
+  );
+  admitted.length = 0;
+  const presentChange = identity.reconcileEvidenceBatch([
+    {
+      directory: "/unrelated",
+      repository: {
+        checkout: "/unrelated",
+        root: "/unrelated",
+        present: true,
+        evidence: "git",
+        remote: null,
+      },
+    },
+  ]);
+  assertEquals(presentChange.availabilityOnly, true);
+  assertEquals(presentChange.orderRelevant?.has("/unrelated"), true);
+  assertEquals(summaries.evidence(presentChange), []);
+  assertEquals(admitted, [{ dirs: [], revised: ["/unrelated"] }]);
+});
+
+Deno.test("cold-loaded checkout_history leaf not yet in summaries is admitted, archived, and populates parent rollup while excluding non-leaf scope", () => {
+  const savedRows = [
+    {
+      source: "native",
+      repoID: "r1",
+      scope: "/repo",
+      canonicalRoot: "/repo",
+      leafDirectory: "/repo",
+      kind: "checkout" as const,
+      availability: "present" as const,
+      proven: true,
+      repository: "/repo",
+    },
+    {
+      source: "native",
+      repoID: "r1",
+      scope: "/repo.wt/sub",
+      canonicalRoot: "/repo",
+      leafDirectory: "/repo.wt",
+      kind: "worktree" as const,
+      availability: "removed" as const,
+      proven: true,
+      repository: "/repo",
+    },
+  ];
+  const identity = new ProjectIdentity({
+    list: () => savedRows,
+    save: () => {},
+  });
+  const published: ProjectSummary[] = [];
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    (row) => published.push(row),
+    () => {},
+    undefined,
+    identity,
+  );
+  // Before evidence: neither /repo nor /repo.wt is in summaries.values.
+  assertEquals(summaries.values.has("/repo"), false);
+  assertEquals(summaries.values.has("/repo.wt"), false);
+
+  // Confirm persisted "removed" on cold-loaded /repo.wt via availabilityOnly commit.
+  const change = identity.reconcileEvidenceBatch([
+    {
+      directory: "/repo.wt",
+      repository: {
+        checkout: "/repo.wt",
+        root: "/repo",
+        present: false,
+        evidence: "worktree-metadata",
+      },
+    },
+  ]);
+  assertEquals(change.availabilityOnly, true);
+  assertEquals(change.directories.has("/repo.wt/sub"), true);
+  assertEquals(summaries.evidence(change), []);
+
+  // Non-leaf scope "/repo.wt/sub" must NOT be admitted or published.
+  assertEquals(published.some((s) => s.directory === "/repo.wt/sub"), false);
+  assertEquals(summaries.values.has("/repo.wt/sub"), false);
+
+  // Leaf "/repo.wt" was published with archived=true, and parent "/repo" was expanded
+  // into dirty, populated with /repo.wt in leaves, and retained in summaries.values.
+  const wtPublished = published.find((s) => s.directory === "/repo.wt");
+  assertEquals(wtPublished?.availability, "removed");
+  assertEquals(wtPublished?.archived, true);
+  assertEquals(summaries.values.has("/repo"), true);
+  assertEquals(summaries.leaves("/repo").includes("/repo.wt"), true);
+
+  // When a cold-loaded leaf is retained via admit on first publish (deferred, as in InboxFeature),
+  // it also stays in summaries.values and populates the EntityStates archive.
+  const identity2 = new ProjectIdentity({
+    list: () => savedRows,
+    save: () => {},
+  });
+  const admittedCold: string[] = [];
+  const retainedSummaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+    () => {},
+    undefined,
+    identity2,
+    undefined,
+    undefined,
+    undefined,
+    (dirs) => {
+      for (const d of dirs) admittedCold.push(d);
+    },
+  );
+  const change2 = identity2.reconcileEvidenceBatch([
+    {
+      directory: "/repo.wt",
+      repository: {
+        checkout: "/repo.wt",
+        root: "/repo",
+        present: false,
+        evidence: "worktree-metadata",
+      },
+    },
+  ]);
+  assertEquals(change2.availabilityOnly, true);
+  assertEquals(retainedSummaries.evidence(change2), []);
+  assertEquals(admittedCold.includes("/repo.wt"), true);
+  assertEquals(admittedCold.includes("/repo"), true);
+  assertEquals(admittedCold.includes("/repo.wt/sub"), false);
+  retainedSummaries.retain(admittedCold);
+  assertEquals(retainedSummaries.values.get("/repo.wt")?.archived, true);
+  assertEquals(
+    retainedSummaries.states.get(entityKey("archive", "r1"))?.kind,
+    "archive",
+  );
+});
+
+Deno.test("topology-affecting evidence on one worktree emits only sessions in the changed leaf", () => {
+  const identity = new ProjectIdentity();
+  const summaries = new ProjectSummaries(
+    () => ({ seen: 0, finish: 0 }),
+    () => {},
+    () => {},
+    undefined,
+    identity,
+  );
+  summaries.seed([
+    {
+      directory: "/repo",
+      sessionCount: 1,
+      lastActivity: 10,
+      hasSessions: true,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.w1", kind: "worktree" },
+          { directory: "/repo.w2", kind: "worktree" },
+        ],
+      }],
+    },
+    {
+      directory: "/repo.w1",
+      sessionCount: 1,
+      lastActivity: 10,
+      hasSessions: true,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo.w1",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.w1", kind: "worktree" },
+          { directory: "/repo.w2", kind: "worktree" },
+        ],
+      }],
+    },
+    {
+      directory: "/repo.w2",
+      sessionCount: 1,
+      lastActivity: 10,
+      hasSessions: true,
+      authority: "current",
+      identities: [{
+        source: "native",
+        repoID: "r1",
+        canonicalRoot: "/repo",
+        recordedRoot: "/repo.w2",
+        inventory: [
+          { directory: "/repo", kind: "checkout" },
+          { directory: "/repo.w1", kind: "worktree" },
+          { directory: "/repo.w2", kind: "worktree" },
+        ],
+      }],
+    },
+  ]);
+  summaries.entry({ ...entry("s-root"), directory: "/repo", projectID: "r1" });
+  summaries.entry({ ...entry("s-w1"), directory: "/repo.w1", projectID: "r1" });
+  summaries.entry({ ...entry("s-w2"), directory: "/repo.w2", projectID: "r1" });
+
+  // Topology-affecting evidence moves ONLY /repo.w1 to a different repository root "/other".
+  const change = identity.reconcileEvidenceBatch([
+    {
+      directory: "/repo.w1",
+      repository: {
+        checkout: "/repo.w1",
+        root: "/other",
+        present: true,
+        evidence: "git",
+      },
+    },
+  ]);
+  assertEquals(change.availabilityOnly, undefined);
+  const emitted = summaries.evidence(change);
+  assertEquals(emitted.map((e) => e.id), ["s-w1"]);
 });

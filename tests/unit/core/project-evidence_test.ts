@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals } from "@std/assert";
+import { assert, assertEquals } from "@std/assert";
 import { savedProjectReactivation } from "../../../core/features/inbox.ts";
 import {
+  EVIDENCE_BATCH_SIZE,
+  EVIDENCE_BATCH_WINDOW_MS,
   ProjectEvidenceReconciler,
   projectWatchEvent,
   rosterDirectoriesChanged,
+  sameEvidenceRequest,
   settledEvidence,
+  shouldFlushEvidenceBatch,
 } from "../../../core/index/project-evidence.ts";
 
 Deno.test("pending Git evidence defers only saved reactivation", () => {
@@ -240,6 +244,229 @@ Deno.test("recheck evaluates only changed admitted directories and pass-1 watch 
     assertEquals(readsA, readsBefore + 1);
   } finally {
     pass2Gate.resolve();
+    await owner.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("sameEvidenceRequest and shouldFlushEvidenceBatch enforce exact equality and batch boundaries", () => {
+  assertEquals(
+    sameEvidenceRequest(
+      { directory: "/a", canonical: "/m", candidates: ["/c1", "/c2"] },
+      { directory: "/a", canonical: "/m", candidates: ["/c1", "/c2"] },
+    ),
+    true,
+  );
+  assertEquals(
+    sameEvidenceRequest({ directory: "/a" }, {
+      directory: "/a",
+      candidates: [],
+    }),
+    true,
+  );
+  assertEquals(
+    sameEvidenceRequest(
+      { directory: "/a", canonical: "/m" },
+      { directory: "/a", canonical: "/n" },
+    ),
+    false,
+  );
+  assertEquals(
+    sameEvidenceRequest(
+      { directory: "/a", candidates: ["/c1"] },
+      { directory: "/a", candidates: ["/c2"] },
+    ),
+    false,
+  );
+  assertEquals(
+    sameEvidenceRequest(
+      { directory: "/a", candidates: ["/c1"] },
+      { directory: "/a", candidates: ["/c1", "/c2"] },
+    ),
+    false,
+  );
+
+  assertEquals(shouldFlushEvidenceBatch(0, 100, true), false);
+  assertEquals(shouldFlushEvidenceBatch(1, 0, false), false);
+  assertEquals(shouldFlushEvidenceBatch(1, 0, true), true);
+  assertEquals(shouldFlushEvidenceBatch(EVIDENCE_BATCH_SIZE, 0, false), true);
+  assertEquals(
+    shouldFlushEvidenceBatch(1, EVIDENCE_BATCH_WINDOW_MS, false),
+    true,
+  );
+  assertEquals(
+    shouldFlushEvidenceBatch(
+      EVIDENCE_BATCH_SIZE - 1,
+      EVIDENCE_BATCH_WINDOW_MS - 1,
+      false,
+    ),
+    false,
+  );
+});
+
+Deno.test("batched #drain combines directories into bounded reconcileEvidenceBatch calls and flushes pass-1 before pass-2 gate", async () => {
+  const root = await Deno.makeTempDir();
+  const dirs = Array.from({ length: 130 }, (_, i) => `${root}/d${i}`);
+  // Create only d0 on disk so d0 triggers watch arming (pass-1 -> pass-2),
+  // while missing directories stay degraded and complete in a single pass.
+  await Deno.mkdir(dirs[0]);
+  const batches: number[] = [];
+  const pass1Seen = Promise.withResolvers<void>();
+  const pass2Gate = Promise.withResolvers<void>();
+  let d0Reads = 0;
+  const settled = Promise.withResolvers<void>();
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({ directory }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+      reconcileEvidenceBatch: (batch) => {
+        batches.push(batch.length);
+        if (batch.some((item) => item.directory === dirs[0]) && d0Reads === 1) {
+          assertEquals(owner.state(dirs[0]), "pending");
+          pass1Seen.resolve();
+        }
+        return { repos: new Set(), directories: new Set() };
+      },
+    },
+    async (input) => {
+      if (input.directory === dirs[0]) {
+        d0Reads++;
+        if (d0Reads === 2) await pass2Gate.promise;
+      }
+      return {
+        directory: input.directory,
+        directoryPresent: input.directory === dirs[0],
+        repository: null,
+      };
+    },
+    () => {},
+    () => settled.resolve(),
+  );
+  try {
+    owner.roster(dirs);
+    await pass1Seen.promise;
+    assertEquals(owner.state(dirs[0]), "pending");
+    pass2Gate.resolve();
+    await settled.promise;
+    // 130 directories + 1 pass-2 read -> bounded batch commits, far below 130.
+    assert(
+      batches.length <= Math.ceil(dirs.length / EVIDENCE_BATCH_SIZE) + 4,
+      `expected bounded batch count, got ${batches.length} (${batches})`,
+    );
+    assert(
+      batches.some((n) => n > 1),
+      `expected multi-item batches: ${batches}`,
+    );
+    for (const dir of dirs) assertEquals(owner.state(dir), "known");
+  } finally {
+    pass2Gate.resolve();
+    await owner.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("flushBatch retries only fresh items when mid-batch invalidation returns undefined without double-applying", async () => {
+  const root = await Deno.makeTempDir();
+  const dirA = `${root}/missing/a`;
+  const dirB = `${root}/missing/b`;
+  let canonicalA: string | undefined;
+  const committed: string[][] = [];
+  let attempt = 0;
+  const settled = Promise.withResolvers<void>();
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({
+        directory,
+        ...(directory === dirA && canonicalA ? { canonical: canonicalA } : {}),
+      }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+      reconcileEvidenceBatch: (batch, current) => {
+        attempt++;
+        if (attempt === 1) {
+          // Simulate mid-slice invalidation of dirA only.
+          canonicalA = `${root}/main`;
+          owner.recheck(new Set([dirA]));
+          assertEquals(current?.(), false);
+          return undefined;
+        }
+        committed.push(batch.map((f) => f.directory));
+        return { repos: new Set(), directories: new Set() };
+      },
+    },
+    (input) =>
+      Promise.resolve({
+        directory: input.directory,
+        directoryPresent: false,
+        repository: null,
+      }),
+    () => {},
+    () => settled.resolve(),
+  );
+  try {
+    owner.roster([dirA, dirB]);
+    await settled.promise;
+    // Retry 1 commits only the still-fresh dirB; then the re-queued dirA commits once.
+    assertEquals(committed, [[dirB], [dirA]]);
+    assertEquals(owner.state(dirA), "known");
+    assertEquals(owner.state(dirB), "known");
+  } finally {
+    await owner.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("external recheck during tail flushBatch keeps entry pending and prevents premature settled()", async () => {
+  const root = await Deno.makeTempDir();
+  const dirA = `${root}/missing/a`;
+  let canonicalA: string | undefined;
+  let reads = 0;
+  let settledCalls = 0;
+  const settled = Promise.withResolvers<void>();
+  const flushStarted = Promise.withResolvers<void>();
+  const releaseFlush = Promise.withResolvers<void>();
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({
+        directory,
+        ...(canonicalA ? { canonical: canonicalA } : {}),
+      }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+      reconcileEvidenceBatch: async () => {
+        if (reads === 1) {
+          flushStarted.resolve();
+          await releaseFlush.promise;
+        }
+        return { repos: new Set(), directories: new Set() };
+      },
+    },
+    (input) => {
+      reads++;
+      return Promise.resolve({
+        directory: input.directory,
+        directoryPresent: false,
+        repository: null,
+      });
+    },
+    () => {},
+    () => {
+      settledCalls++;
+      settled.resolve();
+    },
+  );
+  try {
+    owner.roster([dirA]);
+    await flushStarted.promise;
+    // Queue a fresh read externally while tail flushBatch() is awaiting.
+    canonicalA = `${root}/changed`;
+    owner.recheck(new Set([dirA]));
+    assertEquals(owner.state(dirA), "pending");
+    releaseFlush.resolve();
+    await settled.promise;
+    assertEquals(reads, 2);
+    assertEquals(settledCalls, 1);
+    assertEquals(owner.state(dirA), "known");
+  } finally {
+    releaseFlush.resolve();
     await owner.close();
     await Deno.remove(root, { recursive: true });
   }

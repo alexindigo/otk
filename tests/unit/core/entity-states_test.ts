@@ -2169,3 +2169,63 @@ test("restoredFinish credits open-task entity and listing immediately before hyd
   assertEquals(states.get(closeTaskKey), undefined);
   assertEquals([...states.listed("/repo")], [openTaskID]);
 });
+
+test("publicationPacket coalesces repeated #placeArchive updates for 50 archived worktrees into one archive publication", () => {
+  const published: { upserts: EntityState[]; removals: string[] }[] = [];
+  const entries = new Map<string, IndexMetadata>();
+  const states = new EntityStates(
+    new SessionSupervision(),
+    {
+      getMetadata: (id) => entries.get(id),
+      ancestors: () => [],
+      descendants: (id) => new Set([id]),
+    },
+    (upserts, removals) =>
+      published.push({ upserts: [...upserts], removals: [...removals] }),
+    new ManualClock(),
+  );
+  const count = 50;
+  for (let i = 0; i < count; i++) {
+    const dir = `/repo.w${i}`;
+    const entry: IndexMetadata = {
+      ...base,
+      id: `s-${i}`,
+      directory: dir,
+      projectID: "r1",
+      activity: { terminal: 100 + i, outcome: "succeeded" },
+    };
+    entries.set(entry.id, entry);
+    states.member(entry.id, dir);
+    states.session(entry, 0, 100 + i);
+  }
+  published.length = 0;
+
+  states.publicationPacket(() => {
+    for (let i = 0; i < count; i++) {
+      const dir = `/repo.w${i}`;
+      states.placement({
+        directory: dir,
+        availability: "removed",
+        archived: true,
+        topology: {
+          repoID: "r1",
+          group: "repo:r1",
+          canonicalRoot: "/repo",
+          leafDirectory: dir,
+          parentDirectory: "/repo",
+        },
+      });
+    }
+  });
+
+  const archiveUpserts = published.flatMap(({ upserts }) => upserts).filter((
+    state,
+  ) => state.kind === "archive" && state.id === "r1");
+  assertEquals(archiveUpserts.length, 1);
+  assertEquals(archiveUpserts[0].counts.finished, count);
+  assertEquals(archiveUpserts[0].counts.unseen, count);
+  assertEquals(
+    states.get(entityKey("archive", "r1"))?.counts.finished,
+    count,
+  );
+});

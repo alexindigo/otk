@@ -2,6 +2,8 @@
 import { test } from "../../support/resources.ts";
 import { assert, assertEquals, assertThrows } from "@std/assert";
 import {
+  Checkouts,
+  checkoutsMigrations,
   Finishes,
   finishesMigrations,
   OtkDb,
@@ -1270,5 +1272,331 @@ test("discoveryProject propagates parent policy transitions to child summaries o
   } finally {
     feature.close();
     await db.close();
+  }
+});
+
+test("InboxFeature batches availability-only evidence without re-observing unchanged sessions or breaking savedProjectReactivation deferral", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    checkoutsMigrations,
+  ], { busyms: 5000 });
+  const checkouts = new Checkouts(db);
+  // Pre-seed checkout_history so cold start has recorded repository metadata on /repo.wt.
+  checkouts.save([
+    {
+      source: "native",
+      repoID: "r1",
+      scope: "/repo",
+      canonicalRoot: "/repo",
+      leafDirectory: "/repo",
+      kind: "checkout",
+      availability: "present",
+      proven: true,
+      repository: "/repo",
+    },
+    {
+      source: "native",
+      repoID: "r1",
+      scope: "/repo.wt",
+      canonicalRoot: "/repo",
+      leafDirectory: "/repo.wt",
+      kind: "worktree",
+      availability: "removed",
+      proven: true,
+      repository: "/repo",
+    },
+  ]);
+  const projects = new Projects(db, () => 1000);
+  // Saved inactive standalone project to verify deferral while pending, then reactivation on settle.
+  projects.inactive("alice", "/standalone", true);
+
+  const index = new IndexStore();
+  const rootEntry: IndexEntry = {
+    id: "s-root",
+    directory: "/repo",
+    projectID: "r1",
+    title: "Root",
+    archived: false,
+    status: "idle",
+    timeCreated: 1,
+    timeUpdated: 10,
+    digest: { state: "digesting", revision: 0, turns: {} },
+    attention: {
+      permissions: 0,
+      questions: 0,
+      childPermissions: 0,
+      childQuestions: 0,
+    },
+  };
+  const wtEntry: IndexEntry = {
+    ...rootEntry,
+    id: "s-wt",
+    directory: "/repo.wt",
+    title: "Worktree",
+    activity: { terminal: 10, outcome: "succeeded" },
+  };
+  const standaloneEntry: IndexEntry = {
+    ...rootEntry,
+    id: "s-standalone",
+    directory: "/standalone",
+    projectID: "r-standalone",
+    title: "Standalone",
+    activity: { terminal: 20, outcome: "succeeded" },
+  };
+  index.upsert(rootEntry);
+  index.upsert(wtEntry);
+  index.upsert(standaloneEntry);
+
+  const gate = Promise.withResolvers<void>();
+  const readStarted = Promise.withResolvers<void>();
+  const feature = new InboxFeature(
+    {
+      projects,
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+      checkouts,
+    },
+    index,
+    "alice",
+    () => Promise.resolve([]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      read: async (input) => {
+        readStarted.resolve();
+        await gate.promise;
+        if (input.directory === "/repo.wt") {
+          return {
+            directory: "/repo.wt",
+            directoryPresent: false,
+            repository: {
+              checkout: "/repo.wt",
+              root: "/repo",
+              present: false,
+              evidence: "worktree-metadata",
+            },
+          };
+        }
+        if (input.directory === "/repo") {
+          return {
+            directory: "/repo",
+            directoryPresent: false,
+            repository: {
+              checkout: "/repo",
+              root: "/repo",
+              present: true,
+              evidence: "git",
+              remote: null,
+            },
+          };
+        }
+        return {
+          directory: input.directory,
+          directoryPresent: false,
+          repository: null,
+        };
+      },
+      diagnostic: () => {},
+    },
+  );
+  try {
+    await readStarted.promise;
+    // While Git evidence is pending, a newer finish on /standalone defers reactivation.
+    const nextStandalone: IndexEntry = {
+      ...standaloneEntry,
+      timeUpdated: 2000,
+      activity: { terminal: 2000, outcome: "succeeded" },
+    };
+    index.upsert(nextStandalone);
+    assertEquals(
+      projects.list("alice").find((p) => p.directory === "/standalone")
+        ?.inactive,
+      true,
+      "saved inactive project must stay deferred while Git evidence is pending",
+    );
+
+    // Track session re-observations on states.session during availability-only evidence commit.
+    const observedSessions: string[] = [];
+    const origSession = feature.states.session.bind(feature.states);
+    feature.states.session = ((...args: Parameters<typeof origSession>) => {
+      observedSessions.push(args[0].id);
+      return origSession(...args);
+    }) as typeof feature.states.session;
+
+    // Wait until /repo.wt becomes archived and /standalone reactivates.
+    const settled = Promise.withResolvers<void>();
+    const check = () => {
+      const wt = feature.summaries.values.get("/repo.wt");
+      const standalone = projects.list("alice").find((p) =>
+        p.directory === "/standalone"
+      );
+      if (wt?.archived === true && standalone?.inactive === false) {
+        settled.resolve();
+      }
+    };
+    const stop = feature.listen(check);
+    const stopProjects = projects.listen(check);
+    gate.resolve();
+    try {
+      check();
+      await settled.promise;
+    } finally {
+      stop();
+      stopProjects();
+    }
+
+    assertEquals(
+      observedSessions.includes("s-root"),
+      false,
+      "unchanged root session must not be re-observed",
+    );
+    assertEquals(
+      observedSessions.includes("s-wt"),
+      false,
+      "unchanged worktree session must not be re-observed",
+    );
+    assertEquals(
+      feature.summaries.values.get("/repo.wt")?.availability,
+      "removed",
+    );
+    assertEquals(feature.summaries.values.get("/repo.wt")?.archived, true);
+    assertEquals(
+      feature.states.get(entityKey("archive", "r1"))?.counts.finished,
+      1,
+    );
+    assertEquals(
+      projects.list("alice").find((p) => p.directory === "/standalone")
+        ?.inactive,
+      false,
+    );
+  } finally {
+    gate.resolve();
+    feature.close();
+    await db.close();
+  }
+});
+
+test("InboxFeature suppresses degraded-watch re-queue on re-entrant projectOrder.admit during evidence apply while external additions still re-read", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+    projectTemplatesMigrations,
+    checkoutsMigrations,
+  ], { busyms: 5000 });
+  const root = await Deno.makeTempDir();
+  const dirA = `${root}/missing/a`;
+  const dirB = `${root}/missing/b`;
+  const dirC = `${root}/missing/c`;
+  const reads: string[] = [];
+  const bSettled = Promise.withResolvers<void>();
+  const cSettled = Promise.withResolvers<void>();
+  const index = new IndexStore();
+  const feature = new InboxFeature(
+    {
+      projects: new Projects(db),
+      tasks: new Tasks(db),
+      seen: new Seen(db),
+      finishes: new Finishes(db),
+      templates: new ProjectTemplates(db),
+      checkouts: new Checkouts(db),
+    },
+    index,
+    "alice",
+    () => Promise.resolve([]),
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    {
+      read: (input) => {
+        reads.push(input.directory);
+        if (input.directory === dirB) {
+          queueMicrotask(() => bSettled.resolve());
+          // Returning a fresh git repo causes applyEvidenceBatch -> summaries.evidence -> projectOrder.admit
+          // (re-entrant projectOrder.listen with setChanged when a new root appears).
+          return Promise.resolve({
+            directory: dirB,
+            directoryPresent: false,
+            repository: {
+              checkout: dirB,
+              root: `${root}/missing/new-parent`,
+              present: true,
+              evidence: "git",
+              remote: { key: "github.com/org/reentrant" },
+            },
+          });
+        }
+        if (input.directory === dirC) {
+          queueMicrotask(() => cSettled.resolve());
+        }
+        return Promise.resolve({
+          directory: input.directory,
+          directoryPresent: false,
+          repository: null,
+        });
+      },
+      diagnostic: () => {},
+    },
+  );
+  try {
+    // Admit dirA first and let its degraded watch settle.
+    feature.projectOrder.admit("alice", [dirA]);
+    while (!reads.includes(dirA)) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    await new Promise((r) => setTimeout(r, 40));
+    const readsOfABeforeB = reads.filter((d) => d === dirA).length;
+    assertEquals(readsOfABeforeB, 1);
+
+    // Admit dirB externally (setChanged=true re-reads degraded dirA once + reads dirB).
+    // When dirB's evidence commits, summaries.evidence() calls projectOrder.admit for
+    // the newly discovered parent root synchronously inside applyingEvidence > 0;
+    // that re-entrant listener MUST NOT trigger a third read of degraded dirA.
+    feature.projectOrder.admit("alice", [dirB]);
+    await bSettled.promise;
+    await new Promise((r) => setTimeout(r, 60));
+    const readsOfAAfterB = reads.filter((d) => d === dirA).length;
+    assertEquals(
+      readsOfAAfterB,
+      2,
+      `re-entrant admit during evidence apply must not re-queue degraded dirA; reads=${
+        JSON.stringify(reads)
+      }`,
+    );
+
+    // Genuine external projectOrder addition (dirC) STILL re-reads degraded dirA.
+    feature.projectOrder.admit("alice", [dirC]);
+    await cSettled.promise;
+    await new Promise((r) => setTimeout(r, 60));
+    const readsOfAAfterC = reads.filter((d) => d === dirA).length;
+    assertEquals(
+      readsOfAAfterC,
+      3,
+      `external projectOrder addition must still re-read degraded dirA; reads=${
+        JSON.stringify(reads)
+      }`,
+    );
+  } finally {
+    feature.close();
+    await db.close();
+    await Deno.remove(root, { recursive: true });
   }
 });
