@@ -5,7 +5,8 @@ import { parseJson } from "@otk/json";
 
 export type PluginDataScope =
   | { kind: "global" }
-  | { kind: "project"; projectKey: string };
+  | { kind: "project"; projectKey: string }
+  | { kind: "task"; taskID: string };
 export interface PluginDataRecord {
   value: unknown;
   revision: number;
@@ -39,6 +40,10 @@ function dataPrefix(scope: PluginDataScope): string {
   if (scope?.kind === "project" && Object.keys(scope).length === 2) {
     dataText(scope.projectKey, 512);
     return `data:project:${encodeURIComponent(scope.projectKey)}:`;
+  }
+  if (scope?.kind === "task" && Object.keys(scope).length === 2) {
+    dataText(scope.taskID, 512);
+    return `data:task:${encodeURIComponent(scope.taskID)}:`;
   }
   throw new TypeError("Invalid plugin data scope");
 }

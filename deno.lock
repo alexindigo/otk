@@ -1823,6 +1823,7 @@
   },
   "workspace": {
     "dependencies": [
+      "jsr:@eemeli/yaml@2.8.3",
       "jsr:@pathfinder/pathfinder@0.2.4",
       "jsr:@std/assert@1.0.19",
       "jsr:@std/encoding@1.0.10",

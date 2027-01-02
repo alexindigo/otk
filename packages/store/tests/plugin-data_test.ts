@@ -13,6 +13,45 @@ const project: PluginDataScope = {
   kind: "project",
   projectKey: "/a:%/project",
 };
+const task: PluginDataScope = { kind: "task", taskID: "task:a/%" };
+test("task data is isolated, encoded, durable and unaffected by session deletion", async () => {
+  await using f = await fixture();
+  f.db.write((tx) => {
+    const namespace = "otk-plugin:user:example";
+    for (
+      const scope of [
+        global,
+        project,
+        task,
+        { kind: "task", taskID: "other" } as const,
+      ]
+    ) {
+      f.store.setDataInTx(
+        namespace,
+        scope,
+        "same",
+        JSON.stringify(scope),
+        0,
+        tx,
+      );
+    }
+    f.store.setSessionRecordInTx(namespace, "task:a/%", "{}", 0, tx);
+    f.store.deleteSessionInTx("task:a/%", tx);
+    assertEquals(f.store.getDataInTx(namespace, task, "same", tx), {
+      value: task,
+      revision: 1,
+    });
+    assert(f.store.getInTx(namespace, "data:task:task%3Aa%2F%25:same", tx));
+    assertEquals(f.store.listDataInTx(namespace, task, "", 10, tx).length, 1);
+    for (const taskID of ["", "x".repeat(513), "bad\0id", "\uD800"]) {
+      assertThrows(
+        () =>
+          f.store.getDataInTx(namespace, { kind: "task", taskID }, "same", tx),
+        TypeError,
+      );
+    }
+  });
+});
 async function fixture() {
   const db = new OtkDb(
     await tempDir("plugin-data-"),

@@ -51,6 +51,7 @@
     "fmt": "deno fmt"
   },
   "imports": {
+    "yaml": "jsr:@eemeli/yaml@2.8.3",
     "markdown-it": "npm:markdown-it@^14.1.0",
     "dompurify": "npm:dompurify@3.4.14",
     "mermaid": "npm:mermaid@^11.16.1",

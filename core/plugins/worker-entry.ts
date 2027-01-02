@@ -10,6 +10,8 @@ import {
   type PluginDataScope,
   type PluginEvents,
   type PluginRequestHandler,
+  type PluginToolContext,
+  type PluginToolHandler,
   type WorkerMessage,
   type WorkerOperation,
   type WorkerRequestKind,
@@ -77,7 +79,7 @@ function failure(): void {
 function registerRequest(
   kind: WorkerRequestKind,
   name: string,
-  handler: PluginRequestHandler,
+  handler: PluginRequestHandler | PluginToolHandler,
 ): () => void {
   if (
     !active || typeof name !== "string" || !name.length ||
@@ -88,7 +90,14 @@ function registerRequest(
     throw new TypeError(`Handler already registered: ${kind}:${name}`);
   }
   function registered(input: unknown): unknown | Promise<unknown> {
-    return handler(input);
+    if (kind === "tool") {
+      const { args, context } = input as {
+        args: unknown;
+        context: PluginToolContext;
+      };
+      return (handler as PluginToolHandler)(args, context);
+    }
+    return (handler as PluginRequestHandler)(input);
   }
   handlers.set(name, registered);
   return function unregisterRequest(): void {
@@ -144,13 +153,14 @@ function context(
         registerRequest("panel", method, handler),
     }),
     tools: Object.freeze({
-      register: (name: string, handler: PluginRequestHandler) =>
+      register: (name: string, handler: PluginToolHandler) =>
         registerRequest("tool", name, handler),
     }),
     data: Object.freeze({
       global: dataContext({ kind: "global" }),
       project: (projectKey: string) =>
         dataContext({ kind: "project", projectKey }),
+      task: (taskID: string) => dataContext({ kind: "task", taskID }),
     }),
     hooks: Object.freeze({
       on<K extends PluginHook>(

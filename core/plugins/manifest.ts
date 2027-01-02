@@ -3,7 +3,10 @@ import {
   type FileRendererDecl,
   pluginIconKeys,
   type PluginPanelDecl,
+  type PluginSkillDecl,
+  type PluginToolDecl,
 } from "@otk/protocol";
+import { parseJson } from "@otk/json";
 export type { FileRendererDecl, PluginPanelDecl } from "@otk/protocol";
 export const pluginHooks = [
   "session.runEnded",
@@ -36,6 +39,8 @@ export interface PluginManifest {
   capabilities: { network: false; sendPrompt: boolean };
   ui: { composerControls: ComposerControl[]; panels?: PluginPanelDecl[] };
   fileRenderers?: FileRendererDecl[];
+  tools?: PluginToolDecl[];
+  skills?: PluginSkillDecl[];
 }
 export const pluginIDPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
 export const panelIDPattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -158,6 +163,8 @@ export function validateManifest(
     "capabilities",
     "ui",
     "fileRenderers",
+    "tools",
+    "skills",
   ]);
   if (
     item.manifestVersion !== 1 || typeof item.id !== "string" ||
@@ -195,6 +202,11 @@ export function validateManifest(
   }
   const composerControls = controls.map(control);
   const fileRenderers = validateFileRenderers(item.fileRenderers);
+  const tools = validateTools(item.tools, item.id);
+  const skills = validateSkills(item.skills);
+  if (tools?.length && runtime?.server === undefined) {
+    throw new TypeError("Plugin tools require runtime.server");
+  }
   if (fileRenderers?.length && runtime?.server === undefined) {
     throw new TypeError("File renderers require runtime.server");
   }
@@ -230,7 +242,90 @@ export function validateManifest(
     },
     ui: { composerControls, ...(panels === undefined ? {} : { panels }) },
     ...(fileRenderers === undefined ? {} : { fileRenderers }),
+    ...(tools === undefined ? {} : { tools }),
+    ...(skills === undefined ? {} : { skills }),
   };
+}
+export function validateTools(
+  value: unknown,
+  pluginId: string,
+): PluginToolDecl[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length > 32) {
+    throw new TypeError("Invalid plugin tools");
+  }
+  const names = new Set<string>();
+  return value.map((raw) => {
+    const item = record(raw, [
+      "name",
+      "description",
+      "inputSchema",
+      "readOnlyHint",
+    ]);
+    if (
+      typeof item.name !== "string" ||
+      !/^[a-z][a-z0-9_-]{0,47}$/.test(item.name) ||
+      `otk_${pluginId}_${item.name}`.length > 64 || names.has(item.name)
+    ) {
+      throw new TypeError("Invalid or duplicate tool name");
+    }
+    names.add(item.name);
+    const schema = item.inputSchema;
+    if (
+      !schema || typeof schema !== "object" || Array.isArray(schema) ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(schema)) ||
+      Reflect.get(schema, "type") !== "object"
+    ) throw new TypeError("Invalid tool inputSchema");
+    const json = JSON.stringify(schema);
+    if (!json || new TextEncoder().encode(json).length > 16 * 1024) {
+      throw new TypeError("Tool inputSchema exceeds 16 KiB");
+    }
+    // Round-trip rejects non-JSON values rather than advertising a different schema.
+    if (!jsonSchemaValue(schema)) {
+      throw new TypeError("Tool inputSchema must be JSON");
+    }
+    return {
+      name: item.name,
+      description: text(item.description, 512),
+      inputSchema: parseJson<Record<string, unknown>>(json),
+      readOnlyHint: flag(item.readOnlyHint, false),
+    };
+  });
+}
+function jsonSchemaValue(value: unknown): boolean {
+  if (
+    value === null || typeof value === "string" || typeof value === "boolean"
+  ) return true;
+  if (typeof value === "number") return Number.isFinite(value);
+  if (Array.isArray(value)) return value.every(jsonSchemaValue);
+  return !!value && typeof value === "object" &&
+    [Object.prototype, null].includes(Object.getPrototypeOf(value)) &&
+    Object.values(value).every(jsonSchemaValue);
+}
+export function validateSkills(value: unknown): PluginSkillDecl[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length > 8) {
+    throw new TypeError("Invalid plugin skills");
+  }
+  const names = new Set<string>();
+  return value.map((raw) => {
+    const item = record(raw, ["name", "path"]);
+    if (
+      typeof item.name !== "string" || !pluginIDPattern.test(item.name) ||
+      names.has(item.name)
+    ) {
+      throw new TypeError("Invalid or duplicate skill name");
+    }
+    names.add(item.name);
+    const path = text(item.path, 200);
+    if (
+      /[\\:%?#]/.test(path) ||
+      path.split("/").some((part) => !part || part === "." || part === "..")
+    ) {
+      throw new TypeError("Skill path must be a contained relative directory");
+    }
+    return { name: item.name, path };
+  });
 }
 export function validateFileRenderers(
   value: unknown,

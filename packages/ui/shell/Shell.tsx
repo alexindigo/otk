@@ -1185,6 +1185,7 @@ export default function Shell(
     plugins: resources.plugins,
     selection: () => session.state.selection,
     project,
+    task: () => navigation.taskNavigation.current().task,
     entry: resources.entry,
     projectLabel: resources.projectLabel,
     fileFacts: resources.fileFacts,

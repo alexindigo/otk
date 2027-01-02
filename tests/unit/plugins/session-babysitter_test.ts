@@ -509,6 +509,7 @@ function serviceFixture() {
         batch: unusedPluginAPI,
       },
       project: unusedPluginAPI,
+      task: unusedPluginAPI,
     },
     hooks: {
       on(name, handler) {

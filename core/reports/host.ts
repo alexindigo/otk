@@ -30,6 +30,7 @@ import {
   type HarnessCore,
   HarnessError,
   type HarnessSink,
+  type HarnessToolHost,
   type HydratePriority,
   isSessionNotFound,
   type TranscriptIngress,
@@ -643,6 +644,7 @@ export function hostContractAdapter(
   }
   let generation = crypto.randomUUID(), epoch = 0, runtimeVersion = "unknown";
   let life = new AbortController();
+  let currentToolHost = createToolHost(life.signal);
   let bridge: ReportBridge | undefined;
   let bridgeSink: HarnessSink | undefined;
   let readsView: ReportedReads | undefined;
@@ -1252,6 +1254,7 @@ export function hostContractAdapter(
         return;
       }
       life = new AbortController();
+      currentToolHost = createToolHost(life.signal);
       catalogRevisions = new HostedRevisions();
       generation = crypto.randomUUID();
       epoch++;
@@ -1488,7 +1491,45 @@ export function hostContractAdapter(
     return pending;
   }
 
+  function createToolHost(signal: AbortSignal): HarnessToolHost {
+    return {
+      attach(input) {
+        const native = adapter.capabilities?.["tools.host"];
+        if (!native) throw new Error("Agent tool hosting is unavailable");
+        signal.throwIfAborted();
+        const handle = native.attach({
+          ...input,
+          call: (name, args, context, active) =>
+            input.call(
+              name,
+              args,
+              { ...context, sessionID: context.sessionID },
+              AbortSignal.any([signal, active]),
+            ),
+        });
+        let closed = false;
+        function close(): void {
+          if (closed) return;
+          closed = true;
+          signal.removeEventListener("abort", close);
+          handle.close();
+        }
+        signal.addEventListener("abort", close, { once: true });
+        return {
+          update(next) {
+            if (!closed) handle.update(next);
+          },
+          close,
+        };
+      },
+    };
+  }
   const core: HarnessCore = {
+    get toolHost() {
+      return !life.signal.aborted && adapter.capabilities?.["tools.host"]
+        ? currentToolHost
+        : undefined;
+    },
     kind: registration.kind,
     supportsSettlement: registration.supportsSettlement === true,
     get version() {

@@ -20,6 +20,18 @@ export type WorkerRequestKind = "render" | "panel" | "tool";
 export type PluginRequestHandler = (
   input: unknown,
 ) => unknown | Promise<unknown>;
+export interface PluginToolContext {
+  sessionID?: string;
+  taskID?: string;
+  taskName?: string;
+  directory: string;
+  projectKey: string;
+  instanceID: string;
+}
+export type PluginToolHandler = (
+  args: unknown,
+  context: PluginToolContext,
+) => unknown | Promise<unknown>;
 export interface PluginData {
   get(key: string): Promise<PluginDataRecord | null>;
   set(
@@ -124,11 +136,12 @@ export interface PluginContext {
     handle(method: string, handler: PluginRequestHandler): () => void;
   };
   readonly tools: {
-    register(name: string, handler: PluginRequestHandler): () => void;
+    register(name: string, handler: PluginToolHandler): () => void;
   };
   readonly data: {
     global: PluginData;
     project(projectKey: string): PluginData;
+    task(taskID: string): PluginData;
   };
   readonly hooks: {
     on<K extends PluginHook>(
@@ -314,7 +327,11 @@ function validateDataRpc(method: WorkerOperation, args: unknown[]): void {
       scope.kind === "project" && Object.keys(scope).length === 2 &&
         typeof scope.projectKey === "string" && !!scope.projectKey.length &&
         scope.projectKey.length <= 512 && !scope.projectKey.includes("\0") &&
-        scope.projectKey.isWellFormed())
+        scope.projectKey.isWellFormed() ||
+      scope.kind === "task" && Object.keys(scope).length === 2 &&
+        typeof scope.taskID === "string" && !!scope.taskID.length &&
+        scope.taskID.length <= 512 && !scope.taskID.includes("\0") &&
+        scope.taskID.isWellFormed())
   ) throw new TypeError("Invalid plugin data scope");
   if (method === "data.batch") {
     if (

@@ -354,3 +354,43 @@ export interface ProvidersCapability {
     call: Call,
   ): Promise<ProviderSignInResult>;
 }
+/** Tools advertised by an application-owned server. @implementedBy otk */
+export interface ToolHostDefinition {
+  readonly name: string;
+  readonly description: string;
+  readonly inputSchema: Record<string, unknown>;
+  readonly readOnlyHint?: boolean;
+}
+/** Native session attribution for one call. @implementedBy adapter */
+export interface ToolHostCallContext {
+  readonly sessionID?: import("./ids.ts").SessionID;
+  readonly directory: string;
+}
+/** Application-authored tool output. @implementedBy otk */
+export interface ToolHostCallResult {
+  readonly content: readonly { readonly type: "text"; readonly text: string }[];
+  readonly isError?: boolean;
+}
+/** One directory-scoped application server. @implementedBy otk */
+export interface ToolHostAttachmentInput {
+  readonly directory: string;
+  readonly serverName: string;
+  readonly serverVersion: string;
+  readonly instructions?: string;
+  readonly tools: readonly ToolHostDefinition[];
+  call(
+    name: string,
+    args: Record<string, unknown>,
+    context: ToolHostCallContext,
+    signal: AbortSignal,
+  ): Promise<ToolHostCallResult>;
+}
+/** Lifetime of an attached application server. @implementedBy adapter */
+export interface ToolHostHandle {
+  update(next: Pick<ToolHostAttachmentInput, "instructions" | "tools">): void;
+  close(): void;
+}
+/** Optional support for application-owned agent tools. @implementedBy adapter */
+export interface ToolHostCapability {
+  attach(input: ToolHostAttachmentInput): ToolHostHandle;
+}

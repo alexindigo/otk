@@ -211,7 +211,11 @@ export class PluginWorkerActions {
       authority.source,
       authority.pluginId,
       scope.kind,
-      scope.kind === "project" ? scope.projectKey : null,
+      scope.kind === "project"
+        ? scope.projectKey
+        : scope.kind === "task"
+        ? scope.taskID
+        : null,
     ]);
     this.options.policy.db.afterCommit(tx, () => {
       const revision = (this.#dataRevisions.get(key) ?? 0) + 1;

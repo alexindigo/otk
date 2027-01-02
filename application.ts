@@ -670,6 +670,7 @@ export async function startApplication(
       index,
       inbox,
       ledger: promptLedger,
+      task: (id) => tasks.getMany([id])[0],
       diagnostic: (cause) => diagnostic("warn", "plugins", cause),
     });
     sources.push(

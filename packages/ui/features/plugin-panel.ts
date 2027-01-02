@@ -5,7 +5,7 @@ import {
   type PluginDataChange,
   type PluginPanelView,
 } from "@otk/client";
-import type { PluginSource } from "@otk/protocol";
+import type { IndexEntry, PluginSource, TaskRecord } from "@otk/protocol";
 import type { PanelViewState } from "../registries/shell.ts";
 
 /** A missing saved plugin view remains owned by its catalog through loading or failure. */
@@ -30,6 +30,7 @@ export interface PluginPanelSession {
   sidecarId: string;
   sessionID: string;
   projectID?: string;
+  taskID?: string;
   directory?: string;
 }
 export interface PluginPanelProject {
@@ -37,6 +38,41 @@ export interface PluginPanelProject {
   projectKey: string;
   directory: string;
   name?: string;
+}
+export interface PluginPanelTask {
+  sidecarId: string;
+  taskID: string;
+  name: string;
+  directory: string;
+  projectKey: string;
+}
+export function pluginPanelSession(
+  sidecarId: string,
+  selected: { sidecarId: string; sessionID: string } | undefined,
+  entry: IndexEntry | undefined,
+): PluginPanelSession | undefined {
+  if (!selected || selected.sidecarId !== sidecarId) return;
+  return {
+    sidecarId,
+    sessionID: selected.sessionID,
+    projectID: entry?.projectID,
+    taskID: entry?.hierarchy?.taskID,
+    directory: entry?.directory,
+  };
+}
+export function pluginPanelTask(
+  sidecarId: string,
+  project: { sidecarId: string; directory: string } | undefined,
+  task: TaskRecord | undefined,
+): PluginPanelTask | undefined {
+  if (!project || project.sidecarId !== sidecarId || !task) return;
+  return {
+    sidecarId,
+    taskID: task.id,
+    name: task.name,
+    directory: task.directory,
+    projectKey: project.directory,
+  };
 }
 export interface PluginPanelContext {
   readonly panelId: string;
@@ -49,6 +85,10 @@ export interface PluginPanelContext {
   project(): PluginPanelProject | undefined;
   onProjectChange(
     listener: (project: PluginPanelProject | undefined) => void,
+  ): () => void;
+  task(): PluginPanelTask | undefined;
+  onTaskChange(
+    listener: (task: PluginPanelTask | undefined) => void,
   ): () => void;
   call(method: string, params?: unknown): Promise<unknown>;
   onDataChanged(listener: (change: PluginDataChange) => void): () => void;

@@ -60,6 +60,7 @@ import {
   PluginDataSource,
 } from "../../../core/plugins/sources.ts";
 import { IndexStore } from "../../../core/index/store.ts";
+import { ProjectIdentity } from "../../../core/index/project-identity.ts";
 import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { SessionEntityListener } from "../../../core/features/inbox.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
@@ -72,6 +73,33 @@ import { fixturePage } from "../../support/message-pages.ts";
 
 const sessionID = "tstv1-parent";
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
+
+test("tool context resolves session task identity and task project directory from shared owners", async () => {
+  await using f = await fixture();
+  const task = {
+    id: "task-1",
+    name: "Tickets",
+    directory: "/project",
+    order: 0,
+    sessions: [sessionID],
+  };
+  f.index.hierarchy.configure(new ProjectIdentity(), () => [task], () => false);
+  f.feature.options.task = (id) => id === task.id ? task : undefined;
+  const location = { instanceID: "host", directory: "/project/worktree" };
+  assertEquals(f.feature.toolContext(location, sessionID), {
+    sessionID,
+    taskID: task.id,
+    taskName: task.name,
+    directory: location.directory,
+    projectKey: task.directory,
+    instanceID: "host",
+  });
+  assertEquals(f.feature.toolContext(location), {
+    directory: location.directory,
+    projectKey: location.directory,
+    instanceID: "host",
+  });
+});
 
 Deno.test("panel receipts are bounded and plugin public failures retain safe handler wording", () => {
   assertEquals(
@@ -670,6 +698,9 @@ test("Worker ctx.data global/project/CAS/batch publish committed scoped invalida
         const deleted = await global.delete("same", { expectedRevision: 1 });
         const recreated = await global.set("same", "recreated", { expectedRevision: 0 });
         await project.batch([{ op: "delete", key: "missing" }]);
+        await ctx.data.task("task-1").set("same", "task");
+        await ctx.data.task("task-2").set("same", "other task");
+        await ctx.data.task("task-1").set("same", "updated task");
         return { absent, set, conflict, batch, failed, values, missingDelete, deleted, recreated,
           global: await global.get("same"), project: await project.get("same") };
       });
@@ -752,6 +783,15 @@ test("Worker ctx.data global/project/CAS/batch publish committed scoped invalida
         scope: { kind: "global" },
         revision: 3,
       },
+      ...([["task-1", 1], ["task-2", 1], ["task-1", 2]] as const).map((
+        [taskID, revision],
+      ) => ({
+        t: "plugins.data" as const,
+        source: "builtin" as const,
+        pluginId: "example",
+        scope: { kind: "task" as const, taskID },
+        revision,
+      })),
     ]);
   } finally {
     detach();

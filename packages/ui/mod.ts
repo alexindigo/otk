@@ -3,6 +3,9 @@ export type {
   PluginModuleLoader,
   PluginPanelContext,
   PluginPanelModule,
+  PluginPanelProject,
+  PluginPanelSession,
+  PluginPanelTask,
 } from "./features/plugin-panels.tsx";
 export { default as ProgressStatus } from "./components/ProgressStatus.tsx";
 export { default as ControlValue } from "./components/ControlValue.tsx";

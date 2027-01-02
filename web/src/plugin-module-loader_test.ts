@@ -7,6 +7,10 @@ import {
 
 const stylesheet =
   "https://sidecar.test/prefix/api/plugins/user/example/digest/styles/panel.css";
+Deno.test("malformed CSS URLs do not reject the stylesheet", () => {
+  const css = 'a { mask: url("http://["); color: red; }';
+  assertEquals(rebasePluginCssUrls(css, stylesheet), css);
+});
 Deno.test("plugin CSS rebases quoted and unquoted relative assets beside the stylesheet", () => {
   assertEquals(
     rebasePluginCssUrls(
