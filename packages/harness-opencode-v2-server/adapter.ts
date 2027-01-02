@@ -46,6 +46,7 @@ import type {
   Admission,
   Call,
   ContractFailure,
+  EnvironmentView,
   Files,
   Instance,
   MessageReads,
@@ -129,6 +130,7 @@ import { commands } from "./commands.ts";
 import { pendingReport, type PendingRoute, V2Pending } from "./pending.ts";
 import { V2Prompt } from "./prompt.ts";
 import { isInertSyntheticInboxItem, V2Shells } from "./shells.ts";
+import { createShellEnvironmentProbe } from "./shell-liveness.ts";
 import { createSessionTransfer, type SessionTransferDeps } from "./transfer.ts";
 import { requestFailureRecord } from "./request-failure.ts";
 import { V2SessionCache } from "./session-cache.ts";
@@ -300,6 +302,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       input.environment.facets.files,
       input.retainedSessions,
       input.environment.facets.home?.path,
+      input.environment,
     );
     return {};
   };
@@ -400,6 +403,8 @@ export class OpencodeV2ServerAdapter implements Adapter {
   readonly pending: V2Pending;
   readonly prompts: V2Prompt;
   readonly #shells = new V2Shells();
+  #environment?: EnvironmentView;
+  readonly #shellProbe = createShellEnvironmentProbe(() => this.#environment);
   #run?: { files?: Files; home?: string };
   #retainedSessions: readonly SessionID[] = [];
   #stopping?: Promise<void>;
@@ -513,15 +518,20 @@ export class OpencodeV2ServerAdapter implements Adapter {
                 () => current() && generation === this.#generation,
               ),
           );
-          this.#activityReview = reviewActivity(
-            client.signal,
-            async () => {
-              if (this.#running.size || this.#shells.sessions().length) {
-                await review.run();
-              }
-            },
-            config.activityReviewMs,
-          );
+          this.#activityReview = (async () => {
+            if (!client.signal.aborted && this.#shells.sessions().length) {
+              await review.run();
+            }
+            await reviewActivity(
+              client.signal,
+              async () => {
+                if (this.#running.size || this.#shells.sessions().length) {
+                  await review.run();
+                }
+              },
+              config.activityReviewMs,
+            );
+          })();
         },
         disconnected: (generation) => {
           this.#resetGeneration(generation);
@@ -1026,12 +1036,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
     files: Files | undefined,
     retainedSessions: readonly SessionID[] = [],
     home?: string,
+    environment?: EnvironmentView,
   ): Promise<void> {
     signal.throwIfAborted();
     if (this.#run || this.#stopping) {
       throw new HarnessError("started", "Harness is already started");
     }
     const run = this.#run = { files, home };
+    this.#environment = environment;
     this.#readerConnected = false;
     this.#retainedSessions = retainedSessions;
     const { config } = this;
@@ -1077,6 +1089,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
     if (this.#stopping) return this.#stopping;
     if (!this.#run) return Promise.resolve();
     this.#run = undefined;
+    this.#environment = undefined;
     this.#toolEndpoint = undefined;
     for (const peer of this.#toolPeers) peer.close();
     this.#toolPeers.clear();
@@ -2841,67 +2854,75 @@ export class OpencodeV2ServerAdapter implements Adapter {
           "activity",
         )
         : {};
-      if (!current() || revision !== this.#executionRevision) return;
+      if (!current()) return;
+      const prunedFallback = new Set<string>();
+      const prunedIdle = new Set<string>();
+      if (revision === this.#executionRevision) {
+        for (const [sid, run] of running) {
+          // A later stream edge can own a successor even if the captured roster
+          // was empty. The next review can qualify that successor instead.
+          if (
+            active[sid] || revision !== this.#executionRevision ||
+            this.#running.get(sid) !== run
+          ) continue;
+          const id = ids.encode(sid);
+          let raw: SessionFacts | undefined;
+          try {
+            const fetched = await client.read(
+              (api) => api.session.get({ sessionID: sid }, { signal }),
+              signal,
+              "activity",
+            );
+            raw = needsQualifyingIdleCheck(
+                fetched,
+                this.#finished.get(id),
+                this.#workObserved.has(sid),
+              )
+              ? await withSessionActivity(client, fetched, signal, "activity")
+              : fetched;
+          } catch (error) {
+            if (!(error instanceof V2MissingSession)) this.diagnostic(error);
+          }
+          if (!current()) return;
+          if (
+            revision !== this.#executionRevision ||
+            this.#running.get(sid) !== run ||
+            (raw && millis(raw.time.busy) > run &&
+              millis(raw.time.busy) > millis(raw.time.idle))
+          ) continue;
+          const entry = raw && this.#metadata(raw, false);
+          this.#running.delete(sid);
+          prunedIdle.add(sid);
+          const completion = this.#completion.get(id);
+          if (
+            completion &&
+            completion === completionBefore.get(id) &&
+            (completion.continuation?.length ||
+              completion.pending.some((key) =>
+                key === "native-admission" || key === "native-start"
+              ))
+          ) {
+            const cleared = clearStaleContinuationCompletion(completion);
+            if (cleared) this.#completion.set(id, cleared);
+            else this.#completion.delete(id);
+          }
+          if (entry) this.#execution(entry);
+          else prunedFallback.add(sid);
+        }
+      }
       const shellOwners = await this.#shells.reconcile(
         client,
         signal,
         current,
         "activity",
+        {
+          probe: this.#shellProbe,
+          service: client.service,
+          sessionRunning: (sid) => this.#running.has(sid),
+        },
       );
       if (!current()) return;
-      for (const [sid, run] of running) {
-        // A later stream edge can own a successor even if the captured roster
-        // was empty. The next review can qualify that successor instead.
-        if (
-          active[sid] || revision !== this.#executionRevision ||
-          this.#running.get(sid) !== run
-        ) continue;
-        const id = ids.encode(sid);
-        let raw: SessionFacts | undefined;
-        try {
-          const fetched = await client.read(
-            (api) => api.session.get({ sessionID: sid }, { signal }),
-            signal,
-            "activity",
-          );
-          raw = needsQualifyingIdleCheck(
-              fetched,
-              this.#finished.get(id),
-              this.#workObserved.has(sid),
-            )
-            ? await withSessionActivity(client, fetched, signal, "activity")
-            : fetched;
-        } catch (error) {
-          if (!(error instanceof V2MissingSession)) this.diagnostic(error);
-        }
-        if (!current()) return;
-        if (
-          revision !== this.#executionRevision ||
-          this.#running.get(sid) !== run ||
-          (raw && millis(raw.time.busy) > run &&
-            millis(raw.time.busy) > millis(raw.time.idle))
-        ) continue;
-        const entry = raw && this.#metadata(raw, false);
-        this.#running.delete(sid);
-        const completion = this.#completion.get(id);
-        if (
-          completion &&
-          completion === completionBefore.get(id) &&
-          (completion.continuation?.length ||
-            completion.pending.some((key) =>
-              key === "native-admission" || key === "native-start"
-            ))
-        ) {
-          const cleared = clearStaleContinuationCompletion(completion);
-          if (cleared) this.#completion.set(id, cleared);
-          else this.#completion.delete(id);
-        }
-        if (entry) this.#execution(entry);
-        else shellOwners.add(sid);
-        if (!this.#shells.busy(sid)) {
-          this.#confirmCompletion(id, client, signal);
-        }
-      }
+      for (const sid of prunedFallback) shellOwners.add(sid);
       for (const sid of shellOwners) {
         const entry = this.#cache.row(ids.encode(sid));
         if (!entry) continue;
@@ -2911,6 +2932,13 @@ export class OpencodeV2ServerAdapter implements Adapter {
           status: busy ? entry.status === "retry" ? "retry" : "busy" : "idle",
           retry: busy ? entry.retry : undefined,
         });
+        if (!busy) this.#confirmCompletion(ids.encode(sid), client, signal);
+      }
+      for (const sid of prunedIdle) {
+        if (
+          !shellOwners.has(sid) && !this.#running.has(sid) &&
+          !this.#shells.busy(sid)
+        ) this.#confirmCompletion(ids.encode(sid), client, signal);
       }
     } catch (error) {
       if (current()) this.diagnostic(error);

@@ -60,6 +60,8 @@ export interface RunningShells extends EntityLamp {
     label: string;
     title: string;
     startedAt?: number;
+    command?: string;
+    stalledSince?: number;
   }[];
 }
 export interface SessionEvidence {

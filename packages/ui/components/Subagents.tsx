@@ -15,9 +15,11 @@ import {
   helperClock,
   helperCountsLabel,
   helperRoster,
+  helperShellSummary,
   lamp,
   lampRunning,
   type LiveWorkOwner,
+  segmentTime,
   taskHelpersState,
   unknownTime,
 } from "@otk/client";
@@ -204,6 +206,11 @@ export default function Subagents(
                     const clock = createMemo(() =>
                       helperClock(evidence(), now())
                     );
+                    const shell = createMemo(() =>
+                      helperShellSummary(evidence())
+                    );
+                    const stalled = () =>
+                      segmentTime({ start: shell()?.stalledSince, end: now() });
                     return (
                       <div class="otk-subagent-row" data-subagent={id}>
                         <div class="otk-subagent-navigation">
@@ -228,7 +235,7 @@ export default function Subagents(
                               />
                               <span
                                 class="otk-control-label"
-                                title={props.title(id)}
+                                title={shell()?.command ?? props.title(id)}
                               >
                                 {props.title(id)}
                               </span>
@@ -275,6 +282,15 @@ export default function Subagents(
                                 </Show>
                               </ChromeMeta>
                             </MetaItem>
+                            <Show when={stalled()}>
+                              {(time) => (
+                                <MetaItem rank={3}>
+                                  <ChromeMeta>
+                                    No output for <TimeText time={time()} />
+                                  </ChromeMeta>
+                                </MetaItem>
+                              )}
+                            </Show>
                           </MetaRow>
                         </div>
                         <div class="otk-subagent-terminate">

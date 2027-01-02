@@ -58,6 +58,7 @@ export {
   helperCountParts,
   helperCountsLabel,
   helperRoster,
+  helperShellSummary,
   type LiveWorkOwner,
   type RunningWork,
 } from "./live-work.ts";

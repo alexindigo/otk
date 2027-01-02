@@ -4,6 +4,7 @@ import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import {
   ActivityPresence,
   countLabel,
+  META_SEPARATOR,
   observeLiveSeconds,
   segmentTime,
   sessionShellsState,
@@ -110,6 +111,8 @@ export default function LiveWork(
                   start: item().startedAt,
                   end: now(),
                 });
+              const stalled = () =>
+                segmentTime({ start: item().stalledSince, end: now() });
               return (
                 <div
                   class="otk-live-work-item"
@@ -124,7 +127,7 @@ export default function LiveWork(
                   />
                   <span
                     class="otk-live-work-title otk-control-label"
-                    title={item().title}
+                    title={item().command ?? item().title}
                   >
                     {item().title}
                   </span>
@@ -145,6 +148,14 @@ export default function LiveWork(
                       {(time) => (
                         <>
                           Running for <TimeText time={time()} />
+                        </>
+                      )}
+                    </Show>
+                    <Show when={stalled()}>
+                      {(time) => (
+                        <>
+                          {META_SEPARATOR}No output for{" "}
+                          <TimeText time={time()} />
                         </>
                       )}
                     </Show>

@@ -4,6 +4,11 @@ import { assertEquals, assertRejects } from "@std/assert";
 import type { ActionOperation } from "../native-operation.ts";
 import { V2Client } from "../client.ts";
 import { parkedShellResult, V2Shells } from "../shells.ts";
+import type { RunningShell } from "../shells.ts";
+import type {
+  ShellEnvironmentProbe,
+  ShellProbeResult,
+} from "../shell-liveness.ts";
 
 Deno.test("user shell records park while model shell jobs queue a native continuation", () => {
   const result = (metadata: Record<string, unknown>) => ({
@@ -78,6 +83,7 @@ Deno.test("V2 shell activity is per running identity, deduplicated and independe
       label: "Shell",
       title: "printf hello",
       startedAt: 1,
+      command: "printf hello",
     },
     {
       id: "sh_b",
@@ -85,6 +91,7 @@ Deno.test("V2 shell activity is per running identity, deduplicated and independe
       label: "Shell",
       title: "printf hello",
       startedAt: 1,
+      command: "printf hello",
     },
   ]);
   assertEquals(owner.items("ses_unrelated"), []);
@@ -360,4 +367,219 @@ Deno.test("V2 read-only stop recovery leaves a running shell untouched", async (
     ["GET", "/api/session/ses_owner", ""],
     exactShellCall("/current"),
   ]);
+});
+
+function reviewFixture() {
+  const owner = new V2Shells();
+  const row: RunningShell = {
+    id: "sh_review",
+    sessionID: "ses_owner",
+    location: original,
+    started: 100,
+    pid: 123,
+    file: "/output/job.out",
+    command: "python3 job.py",
+  };
+  owner.replace([row]);
+  const removed: string[] = [];
+  const controller = new AbortController();
+  const client = new V2Client(
+    serviceForReview(),
+    1000,
+    controller.signal,
+    (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "DELETE") {
+        removed.push(url.pathname);
+        return Promise.resolve(new Response(null, { status: 204 }));
+      }
+      return Promise.resolve(Response.json({ data: [info(row.id)] }));
+    },
+  );
+  function review(result: ShellProbeResult | undefined, options: {
+    now?: number;
+    sessionRunning?: boolean;
+    current?: () => boolean;
+    probe?: ShellEnvironmentProbe;
+    signal?: AbortSignal;
+  } = {}) {
+    return owner.reconcile(
+      client,
+      options.signal ?? controller.signal,
+      options.current ?? (() => true),
+      "activity",
+      {
+        probe: options.probe ??
+          (() => Promise.resolve(new Map(result ? [[row.id, result]] : []))),
+        service: client.service,
+        sessionRunning: () => options.sessionRunning ?? false,
+        now: options.now ?? 1_000_000,
+      },
+    );
+  }
+  return { owner, row, client, removed, controller, review };
+}
+
+function serviceForReview() {
+  return {
+    endpoint: { url: "http://localhost:4000" },
+    pid: 1,
+    version: "2.5.1",
+  };
+}
+
+Deno.test("shell reconciliation retires only proven dead PIDs through a bounded effect", async () => {
+  for (
+    const process of [
+      { exists: false },
+      { exists: true, state: "Z" },
+      { exists: true, startTimeMs: 100_000 },
+    ]
+  ) {
+    const f = reviewFixture();
+    const bounded = f.client.boundedEffect.bind(f.client);
+    let deadline: number | undefined, signal: AbortSignal | undefined;
+    f.client.boundedEffect = (run, timeout, operation) => {
+      deadline = timeout;
+      signal = operation?.signal;
+      return bounded(run, timeout, operation);
+    };
+    assertEquals(await f.review({ process }), new Set(["ses_owner"]));
+    assertEquals(f.removed, ["/api/shell/sh_review"]);
+    assertEquals(deadline, 5_000);
+    assertEquals(signal, f.controller.signal);
+    assertEquals(f.owner.busy("ses_owner"), false);
+    assertEquals(f.owner.terminals("ses_owner"), ["sh_review"]);
+  }
+  for (
+    const result of [undefined, {
+      process: { exists: true, state: "S", startTimeMs: 100 },
+    }]
+  ) {
+    const f = reviewFixture();
+    assertEquals(await f.review(result), new Set());
+    assertEquals(f.owner.busy("ses_owner"), true);
+    assertEquals(f.removed, []);
+  }
+});
+
+Deno.test("dead-shell cleanup ignores native failure but never mutates after lost generation, abort or replacement", async () => {
+  for (const during of ["current", "replace", "abort", "error"] as const) {
+    const f = reviewFixture();
+    let current = true;
+    const entered = Promise.withResolvers<void>(),
+      finish = Promise.withResolvers<void>();
+    f.client.boundedEffect = async () => {
+      entered.resolve();
+      await finish.promise;
+      throw new Error("best effort");
+    };
+    const review = f.review({ process: { exists: false } }, {
+      current: () => current,
+    });
+    await entered.promise;
+    if (during === "current") current = false;
+    if (during === "replace") f.owner.replace([{ ...f.row, started: 200 }]);
+    if (during === "abort") f.controller.abort();
+    finish.resolve();
+    assertEquals(
+      await review,
+      new Set(during === "error" ? ["ses_owner"] : []),
+    );
+    assertEquals(f.owner.busy("ses_owner"), during !== "error");
+    assertEquals(
+      f.owner.terminals("ses_owner"),
+      during === "error" ? ["sh_review"] : [],
+    );
+  }
+});
+
+Deno.test("shell probe results cannot mutate replaced identities or obsolete generations", async () => {
+  for (const during of ["current", "replace"]) {
+    const f = reviewFixture();
+    let current = true;
+    await f.review(undefined, {
+      current: () => current,
+      probe: () => {
+        if (during === "current") current = false;
+        else f.owner.replace([f.row]);
+        return Promise.resolve(
+          new Map([[f.row.id, { process: { exists: false } }]]),
+        );
+      },
+    });
+    assertEquals(f.owner.busy("ses_owner"), true);
+    assertEquals(f.removed, []);
+  }
+});
+
+Deno.test("shell stall tracking is restart-safe, reconnect-stable, and never kills live stagnant work", async () => {
+  const f = reviewFixture();
+  const result = {
+    process: { exists: true },
+    file: { exists: true, size: 10, mtimeMs: 100 },
+  };
+  assertEquals(await f.review(result), new Set(["ses_owner"]));
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, 100);
+  f.owner.replace([{ ...f.row }]);
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, 100);
+  assertEquals(await f.review(result), new Set());
+  assertEquals(f.removed, []);
+  // The mtime stays old while size changes: preserved progress must notice it.
+  assertEquals(
+    await f.review({ ...result, file: { ...result.file, size: 11 } }),
+    new Set(["ses_owner"]),
+  );
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, undefined);
+  assertEquals(
+    await f.review({ ...result, file: { ...result.file, size: 11 } }, {
+      now: 1_700_000,
+    }),
+    new Set(["ses_owner"]),
+  );
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, 1_000_000);
+  assertEquals(
+    await f.review(undefined, { now: 1_700_001, sessionRunning: true }),
+    new Set(["ses_owner"]),
+  );
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, undefined);
+  await f.review({ ...result, file: { ...result.file, size: 11 } }, {
+    now: 1_700_002,
+  });
+  assertEquals(
+    await f.review({ ...result, file: { ...result.file, size: 11 } }, {
+      now: 1_700_001,
+      sessionRunning: true,
+    }),
+    new Set(["ses_owner"]),
+  );
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, undefined);
+});
+
+Deno.test("shell progress clears on retirement, removal and clear, clamps future mtime and fails open on unreadable files", async () => {
+  for (const remove of ["clear", "retire", "event", "replace"]) {
+    const f = reviewFixture();
+    const result = { file: { exists: true, size: 1, mtimeMs: 100 } };
+    await f.review(result);
+    if (remove === "clear") f.owner.clear();
+    if (remove === "retire") f.owner.retire("ses_owner");
+    if (remove === "event") {
+      f.owner.event({ type: "shell.deleted", data: { id: f.row.id } });
+    }
+    if (remove === "replace") f.owner.replace([]);
+    f.owner.replace([f.row]);
+    // If old progress leaked, the changed size would incorrectly reset the clock.
+    await f.review({ file: { ...result.file, size: 2 } });
+    assertEquals(f.owner.items("ses_owner")[0].stalledSince, 100);
+  }
+  for (const mtimeMs of [undefined, NaN, 2_000_000]) {
+    const f = reviewFixture();
+    const result = { file: { exists: true, size: 1, mtimeMs } };
+    await f.review(result);
+    assertEquals(f.owner.items("ses_owner")[0].stalledSince, undefined);
+  }
+  const f = reviewFixture();
+  await f.review({ file: { exists: false } });
+  assertEquals(f.owner.items("ses_owner")[0].stalledSince, undefined);
+  assertEquals(f.owner.busy("ses_owner"), true);
 });
