@@ -1,5 +1,8 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-turn-usage-trigger {
+  display: inline-flex;
+  align-items: center;
+  min-block-size: var(--control-size);
   font: inherit;
   color: inherit;
   padding: 0 var(--space-1);

@@ -19,6 +19,9 @@ export interface FittedAction {
   run(): void;
 }
 
+const pillClass = (icon?: () => Element) =>
+  icon ? "otk-icon-button" : "otk-pill otk-fitted-action-pill";
+
 /** Action labels fit in full or move to the shared More surface. */
 export default function FittedActions(
   props: { items: readonly FittedAction[]; inline?: boolean },
@@ -31,10 +34,9 @@ export default function FittedActions(
         intrinsic={props.inline}
         singleLine={props.inline}
         measure={(item) => (
-          <span class={item().icon ? "otk-icon-button" : "otk-pill"}>
+          <span class={pillClass(item().icon)}>
             <Show when={item().icon} fallback={item().label}>
-              {(icon) =>
-                icon()()}
+              {(icon) => icon()()}
             </Show>
           </span>
         )}
@@ -67,7 +69,7 @@ export default function FittedActions(
         {(item) => (
           <button
             type="button"
-            class={[item().icon ? "otk-icon-button" : "otk-pill", item().class]
+            class={[pillClass(item().icon), item().class]
               .filter(Boolean).join(" ")}
             aria-label={item().ariaLabel ?? item().label}
             disabled={item().disabled}

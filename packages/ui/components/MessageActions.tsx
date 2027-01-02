@@ -29,6 +29,7 @@ const actions = {
 export default function MessageActions(props: {
   kind: keyof typeof actions;
   class?: string;
+  density?: "default" | "compact";
   target: ContentTarget;
   failure?: "line" | "marker";
 }) {
@@ -92,6 +93,7 @@ export default function MessageActions(props: {
   return (
     <span
       class={["otk-message-action-group", props.class]}
+      data-density={props.density}
     >
       <span class="otk-message-actions">
         <For each={available()} keyed={(action) => action.id}>

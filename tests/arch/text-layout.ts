@@ -23,7 +23,7 @@ const unitAlias = new RegExp(`^${cssVar}$`);
 const semanticLengths: Record<string, RegExp> = {
   "packages/ui/theme.css":
     /^--(?:space-\d+|(?:lane|overlay|popover)-gutter|(?:lane|rail)-width|(?:form-control|control|send-button)-size|control-inner-size|icon-compact|avatar-compact|row-(?:compact|project))$/,
-  "packages/ui/components/CodeBlock.css": /^--control-size$/,
+  "packages/ui/components/MessageActions.css": /^--control-size$/,
   "packages/ui/components/ControlValue.css": /^--control-inner-size$/,
   "packages/ui/components/Tree.css":
     /^--(?:tree-indent|tree-box-size|selection-mark)$/,

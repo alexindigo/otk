@@ -448,3 +448,26 @@ export const FolderIcon = (props: IconProps = {}) => (
     <path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
   </Icon>
 );
+
+// Tabler Icons, outline/zoom-out.svg (MIT): https://tabler.io/icons/icon/zoom-out
+export const ZoomOutIcon = (props: IconProps = {}) => (
+  <Icon size={props.size} class={props.class}>
+    <circle cx="10" cy="10" r="7" />
+    <path d="M7 10h6M21 21l-6-6" />
+  </Icon>
+);
+
+// Tabler Icons, outline/zoom-in.svg (MIT): https://tabler.io/icons/icon/zoom-in
+export const ZoomInIcon = (props: IconProps = {}) => (
+  <Icon size={props.size} class={props.class}>
+    <circle cx="10" cy="10" r="7" />
+    <path d="M7 10h6M10 7v6M21 21l-6-6" />
+  </Icon>
+);
+
+// Tabler Icons, outline/chevron-left.svg (MIT): https://tabler.io/icons/icon/chevron-left
+export const ChevronLeftIcon = (props: IconProps = {}) => (
+  <Icon size={props.size} class={props.class}>
+    <path d="M15 6l-6 6l6 6" />
+  </Icon>
+);

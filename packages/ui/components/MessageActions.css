@@ -23,3 +23,7 @@
   white-space: nowrap;
   pointer-events: none;
 }
+.otk-message-action-group[data-density="compact"] {
+  --control-size: calc(24 * var(--otk-unit));
+  --message-action-gap: calc(2 * var(--otk-unit));
+}
