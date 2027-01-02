@@ -44,7 +44,11 @@ export default function MessageFooter(props: {
       >
         {props.leading}
         <Show when={props.at !== undefined}>
-          <Clock at={props.at!} />
+          <Show when={props.whole} fallback={<Clock at={props.at!} />}>
+            <MetaItem>
+              <Clock at={props.at!} />
+            </MetaItem>
+          </Show>
         </Show>
         {props.duration}
         {props.work}

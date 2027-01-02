@@ -47,7 +47,12 @@ export function MetaText(
   );
 }
 
-export { type MetaControl, MetaItem, MetaRow } from "./MetaRow.tsx";
+export {
+  type MetaControl,
+  MetaItem,
+  MetaRow,
+  type MetaRowItem,
+} from "./MetaRow.tsx";
 
 export default function ChromeMeta(
   props: Omit<ComponentProps<"span">, "class"> & {
