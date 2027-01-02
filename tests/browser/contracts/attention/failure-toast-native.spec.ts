@@ -47,7 +47,7 @@ test("attention.native-failure-toast-identifies-the-background-session", {
   await expect(toast).toHaveCount(1);
   await expect(toast).toContainText("Running session failed");
   await expect(toast).toContainText("missing-failure-fixture-agent");
-  await expect(toast.locator(".otk-toast-project-name")).toHaveText(
+  await expect(toast.locator(".otk-toast-project-name:visible")).toHaveText(
     basename(state.directory),
   );
   const target = toast.locator(".otk-toast-task").getByRole("link", {

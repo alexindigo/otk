@@ -92,3 +92,61 @@ Deno.test("W3C: Sidebar's new session keeps its action on the shared icon button
   assertEquals(session?.get("flex"), "0 0 auto");
   assertEquals(session?.has("padding"), false);
 });
+
+Deno.test("W3C: Toasts supplies its own compact project and task labels through MetaItem", async () => {
+  const text = await read("Toasts.tsx");
+  const source = new Source(text);
+  for (const name of ["otk-toast-project-item", "otk-toast-task"]) {
+    const item = source.all.find((node) =>
+      node.type === "JSXOpeningElement" &&
+      source.name(node.name) === "MetaItem" &&
+      source.string(source.attr(node, "class")) === name
+    );
+    assert(item?.type === "JSXOpeningElement");
+    assert(source.attr(item, "compact"));
+    assert(source.attr(item, "title"));
+    assertEquals(source.attr(item, "compactInPlace"), undefined);
+  }
+  assertStringIncludes(text, "compact={projectLabel(true)}");
+  assertMatch(
+    text,
+    /compact=\{sessionLabel\(\)\s*\? taskLabel\(task, true\)\s*: undefined\}/,
+  );
+  assertStringIncludes(text, "{projectLabel()}");
+  assertStringIncludes(text, "? taskLabel(task)");
+  for (const name of ["project", "task"]) {
+    assertMatch(
+      text,
+      new RegExp(
+        `"otk-toast-${name}-name otk-control-label",\\s*\\{ "is-compact": compact \\}`,
+      ),
+    );
+  }
+  const styles = rules(await read("Toasts.css"));
+  for (const name of ["project", "task"]) {
+    const label = styles.find((rule) =>
+      rule.selector === `.otk-toast-${name}-name.is-compact`
+    )?.declarations;
+    assertEquals(label?.get("max-inline-size"), "8ch");
+  }
+  const meta = await read("MetaRow.tsx");
+  assertStringIncludes(
+    meta,
+    '<span class="otk-meta-compact" aria-hidden="true">{props.compact}</span>',
+  );
+});
+
+Deno.test("W3C: Toasts leaves MetaItem state and the shared Toast dismiss geometry to their owners", async () => {
+  const styles = await read("Toasts.css");
+  assertNotMatch(styles, /\.otk-toast-close\b|\.otk-meta-item\b/);
+  assertStringIncludes(
+    await read("surface/Toast.tsx"),
+    'class="otk-icon-button otk-toast-close"',
+  );
+  assertEquals(
+    rules(await Deno.readTextFile(new URL("../theme.css", import.meta.url)))
+      .find((rule) => rule.selector === ".otk-icon-button")
+      ?.declarations.get("width"),
+    "var(--control-size)",
+  );
+});
