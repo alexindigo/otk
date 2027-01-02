@@ -22,6 +22,7 @@ import type {
   RpcExecutionPolicy,
 } from "../requests/types.ts";
 import {
+  assertPublicationActive,
   foreignSession,
   type OwnershipMap,
   type SessionAdmission,
@@ -38,12 +39,14 @@ import {
   captureReadConnection,
   NativeReadinessPending,
   readHarnessFailure,
+  requireInstanceReadable,
   rethrowHarnessFailure,
+  unavailableSessionOwner,
 } from "../requests/harness-failure.ts";
 import {
   type InstanceRegistry,
   type InstanceRuntime,
-  resolveSessionInstance,
+  resolveSessionOwner,
 } from "../instances.ts";
 import { MigratingSessions } from "../requests/migrating.ts";
 
@@ -402,9 +405,15 @@ export class RpcRegistry {
     return this.#sessions?.instances.get(id)?.connectionState === "connected";
   }
   nativeUnavailable(id: string): OperationFailure | undefined {
-    return this.#sessions?.instances.get(id)?.nativeUnavailable();
+    if (!this.#sessions) return;
+    const instance = this.#sessions.instances.get(id);
+    return instance
+      ? instance.nativeUnavailable()
+      : new OperationFailure("rejected", "instance.unavailable", undefined, {
+        reason: "The requested harness instance is no longer available.",
+      });
   }
-  #target(id: string, native = false): SessionTarget {
+  #target(id: string, _native = false): SessionTarget {
     if (!this.#sessions) {
       return {
         harness: this.context.harness,
@@ -412,11 +421,11 @@ export class RpcRegistry {
       };
     }
     const { instances, ownership } = this.#sessions;
-    const named = ownership.get(id);
-    const instance = native && named !== undefined
-      ? instances.get(named)
-      : resolveSessionInstance(instances, ownership, id);
-    if (!instance || !native && !instance.publication().active()) {
+    const resolved = resolveSessionOwner(instances, ownership, id);
+    if (resolved.kind === "unavailable") {
+      throw unavailableSessionOwner(resolved.owner, resolved.instance, id);
+    }
+    if (resolved.kind === "unknown") {
       const failure = new HarnessError(
         "session",
         "That session is no longer available.",
@@ -426,7 +435,7 @@ export class RpcRegistry {
       );
       throw failure;
     }
-    return this.#instanceTarget(instance);
+    return this.#instanceTarget(resolved.instance);
   }
   #instanceTarget(instance: InstanceRuntime): SessionTarget {
     const expandable = this.#sessions!.instances.expandable;
@@ -453,6 +462,18 @@ export class RpcRegistry {
     signal?.throwIfAborted();
     const unique = [...new Set(ids)];
     if (!unique.length) return {};
+    if (this.#sessions) {
+      const { instances, ownership } = this.#sessions;
+      for (const id of unique) {
+        const resolved = resolveSessionOwner(instances, ownership, id);
+        if (resolved.kind === "unavailable") {
+          throw unavailableSessionOwner(resolved.owner, resolved.instance, id);
+        }
+        if (resolved.kind === "instance") {
+          requireInstanceReadable(resolved.instance, id);
+        }
+      }
+    }
     const rows = await this.#sessionReads.identities(unique, signal);
     signal?.throwIfAborted();
     const result = Object.fromEntries(
@@ -552,13 +573,16 @@ export class RpcRegistry {
               }
               const id = pinned ?? exact ??
                 sessions.instances.default.descriptor.id;
+              const sessionID = execution.admittedCustody?.scope_session ??
+                scope.sessionID;
               const instance = sessions.instances.get(id);
-              if (!instance || nativeOwner && nativeOwner !== instance) {
+              if (!instance) {
+                throw unavailableSessionOwner(id, instance, sessionID);
+              }
+              if (nativeOwner && nativeOwner !== instance) {
                 foreignSession();
               }
               nativeOwner = instance;
-              const sessionID = execution.admittedCustody?.scope_session ??
-                scope.sessionID;
               const sessionOwner = sessionID === undefined
                 ? undefined
                 : sessions.ownership.get(sessionID);
@@ -568,8 +592,8 @@ export class RpcRegistry {
               const failure = instance.nativeUnavailable();
               if (failure) throw failure;
               if (!instance.nativeReady) throw new NativeReadinessPending(id);
-              if (selected?.sessionAdmission?.active() === false) {
-                foreignSession();
+              if (selected?.sessionAdmission) {
+                assertPublicationActive(selected.sessionAdmission, sessionID);
               }
             };
             async function fence(): Promise<void> {

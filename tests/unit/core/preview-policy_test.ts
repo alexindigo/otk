@@ -16,7 +16,10 @@ function backend(directory: string): Harness {
     core: {
       kind: "fixture",
       version: "1",
-      start: () => Promise.resolve(),
+      start: (sink) => {
+        sink.connection?.("connected");
+        return Promise.resolve();
+      },
       stop: () => Promise.resolve(),
       subscriptions() {},
       getSession: () => Promise.reject(new Error("unused")),

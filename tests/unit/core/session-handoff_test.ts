@@ -452,6 +452,8 @@ test("PromptLedger holds prompts with session-operation while migrating and deli
     undefined,
     pubB,
   );
+  await instances.default.start({} as HarnessSink);
+  await second.start({} as HarnessSink);
   instances.default.connectionState = "connected";
   second.connectionState = "connected";
   const index = new IndexStore();
@@ -537,6 +539,8 @@ test("PromptLedger holds prompts with session-operation while migrating and deli
     assertEquals(delivered, [`gen2:${msg1}`, `gen2:${msg2}`]);
   } finally {
     ledger.close();
+    await second.stop();
+    await instances.default.stop();
     pubA.stop();
     pubB.stop();
     await db.close();
@@ -560,7 +564,16 @@ test("prepareTerminalCreate waits out migration and re-resolves container PTY ta
     false,
     pubA,
   );
-  instances.add({ id: "gen2", kind: "fixture" }, gen2.harness, undefined, pubB);
+  const second = instances.add(
+    { id: "gen2", kind: "fixture" },
+    gen2.harness,
+    undefined,
+    pubB,
+  );
+  await instances.default.start({} as HarnessSink);
+  await second.start({} as HarnessSink);
+  instances.default.connectionState = "connected";
+  second.connectionState = "connected";
   const owners = new OwnershipMap(new SessionOwners(db), () => {});
   owners.scope(instances.default.publication()).claim(sessionA);
   const rpc = new RpcRegistry(gen1.harness, db);
@@ -636,6 +649,8 @@ test("prepareTerminalCreate waits out migration and re-resolves container PTY ta
     assertEquals(preparedCalls, ["gen1", "gen2"]);
     assertEquals(pinned, ["gen2"]);
   } finally {
+    await second.stop();
+    await instances.default.stop();
     pubA.stop();
     pubB.stop();
     await db.close();

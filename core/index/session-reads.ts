@@ -23,14 +23,21 @@ import {
 import {
   type InstanceRegistry,
   type InstanceRuntime,
-  resolveSessionInstance,
+  resolveSessionOwner,
 } from "../instances.ts";
 import {
-  foreignSession,
+  assertPublicationActive,
+  assertSessionAllowed,
+  assertSessionClaimed,
   type OwnershipMap,
   type SessionAdmission,
 } from "./ownership.ts";
-import { withHarnessFailure } from "../requests/harness-failure.ts";
+import {
+  NativeReadinessPending,
+  requireInstanceReadable,
+  unavailableSessionOwner,
+  withHarnessFailure,
+} from "../requests/harness-failure.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
 import { reportedReads } from "../reports/reads.ts";
 import {
@@ -97,7 +104,8 @@ export function isProviderAuthFailure(error: unknown): boolean {
 /** Instance-level auth or unavailability errors do not invalidate sibling sources. */
 export function isUnavailableListFailure(error: unknown): boolean {
   if (error instanceof OperationFailure) {
-    return error.code === "provider-auth" || error.outcome === "unavailable";
+    return error.code === "provider-auth" ||
+      error.code === "instance.unavailable" || error.outcome === "unavailable";
   }
   if (error instanceof HarnessError) {
     return error.code === "unavailable";
@@ -411,17 +419,22 @@ export class SessionReads {
   #resolve(id: string): Source | undefined {
     if (!this.instances) {
       const source = this.standalone();
-      if (source.admission && !source.admission.allows(id)) foreignSession();
+      if (source.admission) assertSessionAllowed(source.admission, id);
       return source;
     }
     // Legacy singleton reads may precede the first inventory publication after
     // restart. The read itself must prove the identity before claiming it.
-    const instance = resolveSessionInstance(
+    const resolved = resolveSessionOwner(
       this.instances,
       this.ownership!,
       id,
     );
-    return instance && this.#source(instance);
+    if (resolved.kind === "unknown") return;
+    if (resolved.kind === "unavailable") {
+      throw unavailableSessionOwner(resolved.owner, resolved.instance, id);
+    }
+    requireInstanceReadable(resolved.instance, id);
+    return this.#source(resolved.instance);
   }
 
   #require(id: string): Source {
@@ -472,8 +485,8 @@ export class SessionReads {
     if (id !== row.id) {
       throw new Error(`Session read returned ${row.id} for ${id}`);
     }
-    if (source.admission && !source.admission.claim(row.id, row.parentID)) {
-      foreignSession();
+    if (source.admission) {
+      assertSessionClaimed(source.admission, row.id, row.parentID);
     }
   }
 
@@ -488,9 +501,19 @@ export class SessionReads {
       HarnessCore,
       { source: Source; keys: Set<string> }
     >();
+    let hasReadableOwner = false;
+    let firstUnavailable: unknown;
     for (const id of ids) {
-      const source = this.#resolve(id);
+      let source: Source | undefined;
+      try {
+        source = this.#resolve(id);
+      } catch (error) {
+        if (!(error instanceof OperationFailure)) throw error;
+        firstUnavailable ??= error;
+        continue;
+      }
       if (!source) continue;
+      hasReadableOwner = true;
       const key = this.#key(source, id);
       // A closed session is answered from the Directory, not from native.
       if (key && this.directory!.verdict(key).state !== "live") continue;
@@ -498,6 +521,7 @@ export class SessionReads {
       if (!batch) batches.set(source.core, batch = { source, keys: new Set() });
       batch.keys.add(id);
     }
+    if (!hasReadableOwner && firstUnavailable) throw firstUnavailable;
     const parts = await Promise.all(
       [...batches.values()].map(async ({ source, keys }) => ({
         source,
@@ -650,10 +674,13 @@ export class SessionReads {
     if (!instances || input.before) return;
     const primary = instances.default;
     if (!primary.initialInventoryPending) return;
-    const sources = typeof input.parentID === "string"
-      ? [resolveSessionInstance(instances, this.ownership!, input.parentID)]
-        .filter((owner) => owner !== undefined)
+    const resolved = typeof input.parentID === "string"
+      ? resolveSessionOwner(instances, this.ownership!, input.parentID)
+      : undefined;
+    const sources = resolved
+      ? resolved.kind === "instance" ? [resolved.instance] : []
       : [...instances.values()];
+    if (!sources.length) return;
     // Catch-up is not a prerequisite for a bounded native page. The retained
     // reply belongs only to bootstrap, before native can answer the scope.
     function needsPreview() {
@@ -690,29 +717,38 @@ export class SessionReads {
     key: string;
     read(signal?: AbortSignal): Promise<SessionListResult>;
   } {
-    const owner = typeof input.parentID === "string"
-      ? this.#require(input.parentID)
-      : undefined;
+    const parent = input.parentID;
+    const readableSources = (): Source[] => {
+      if (!this.instances) return [this.standalone()];
+      const resolved = typeof parent === "string"
+        ? resolveSessionOwner(this.instances, this.ownership!, parent)
+        : undefined;
+      const instances = resolved
+        ? resolved.kind === "instance" ? [resolved.instance] : []
+        : [...this.instances.values()];
+      return instances.filter((instance) => instance.readable)
+        .map((instance) => this.#source(instance));
+    };
+    const sourceScope = (sources: Source[]): string => {
+      sources.sort((a, b) =>
+        (a.admission?.instanceID ?? "").localeCompare(
+          b.admission?.instanceID ?? "",
+        )
+      );
+      return JSON.stringify([
+        sessionListKey({ ...input, before: undefined }),
+        sources.map(({ admission }) => [
+          admission?.instanceID,
+          admission?.generation,
+        ]),
+      ]);
+    };
     // Exact directory inventory may not be resident, especially after restart.
     // Ask each active source for bounded evidence; never start a source here.
-    const sources = owner
-      ? [owner]
-      : this.instances
-      ? [...this.instances.values()].filter((instance) => instance.serving)
-        .map((instance) => this.#source(instance))
-      : [this.standalone()];
-    sources.sort((a, b) =>
-      (a.admission?.instanceID ?? "").localeCompare(
-        b.admission?.instanceID ?? "",
-      )
-    );
-    const scope = JSON.stringify([
-      sessionListKey({ ...input, before: undefined }),
-      sources.map((
-        { admission },
-      ) => [admission?.instanceID, admission?.generation]),
+    let key = JSON.stringify([
+      sourceScope(readableSources()),
+      input.before ?? null,
     ]);
-    const parent = input.parentID;
     const read = async (
       source: Source,
       before: string | undefined,
@@ -745,11 +781,7 @@ export class SessionReads {
           sortKeys,
         };
       }
-      if (!source.admission.active()) {
-        throw new Error(
-          `Session list source ${source.admission.instanceID} retired`,
-        );
-      }
+      assertPublicationActive(source.admission);
       const items = [];
       for (const row of page.items) {
         signal?.throwIfAborted();
@@ -774,12 +806,34 @@ export class SessionReads {
       };
     };
     return {
-      key: JSON.stringify([scope, input.before ?? null]),
+      get key() {
+        return key;
+      },
       read: async (signal) => {
         signal?.throwIfAborted();
+        const sources = typeof parent === "string"
+          ? [this.#require(parent)]
+          : readableSources();
         if (!sources.length) {
+          const instances = [...(this.instances?.values() ?? [])];
+          const attaching = instances.filter((instance) =>
+            !instance.nativeUnavailable()
+          );
+          if (attaching.length === 1) requireInstanceReadable(attaching[0]);
+          if (attaching.length > 1) {
+            throw new NativeReadinessPending(
+              attaching.map((instance) => instance.descriptor.id),
+            );
+          }
+          const terminal = instances.map((instance) =>
+            instance.nativeUnavailable()
+          )
+            .find((failure) => failure !== undefined);
+          if (terminal) throw terminal;
           missingSession(`No active session source for ${input.directory}`);
         }
+        const readScope = sourceScope(sources);
+        key = JSON.stringify([readScope, input.before ?? null]);
         const aggregate = sources.length > 1;
         const combined = input.before?.startsWith("owners:");
         if (input.before && aggregate !== combined) this.#cursorChanged();
@@ -803,7 +857,7 @@ export class SessionReads {
             throw error;
           }
         }
-        return await this.#merged(input, scope, sources, read, signal);
+        return await this.#merged(input, readScope, sources, read, signal);
       },
     };
   }

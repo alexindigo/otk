@@ -11,12 +11,48 @@ export class RoutedHarnessFailure extends OperationFailure {
 
 /** The core gate declined dispatch. No adapter effect was attempted. */
 export class NativeReadinessPending extends RoutedHarnessFailure {
-  constructor(harnessID: string) {
+  readonly harnessIDs: readonly string[];
+  constructor(harnessID: string | readonly string[]) {
+    const harnessIDs = typeof harnessID === "string" ? [harnessID] : harnessID;
     super(
-      harnessID,
+      harnessIDs[0],
       new OperationFailure("unavailable", "instance.unavailable", undefined),
     );
+    this.harnessIDs = harnessIDs;
   }
+}
+
+/** An unavailable durable owner is not a missing session. */
+export function unavailableSessionOwner(
+  owner: string,
+  instance: Pick<InstanceRuntime, "nativeUnavailable"> | undefined,
+  sessionID?: string,
+): OperationFailure {
+  return instance?.nativeUnavailable() ??
+    new OperationFailure(
+      "rejected",
+      "instance.unavailable",
+      new Error(
+        sessionID
+          ? `Session ${sessionID} belongs to unavailable instance ${owner}`
+          : `Instance ${owner} is not available`,
+      ),
+      { reason: "The harness instance owning this session is not available." },
+    );
+}
+
+/** Read admission waits for a connected owner, not merely a live publication. */
+export function requireInstanceReadable(
+  instance: Pick<
+    InstanceRuntime,
+    "descriptor" | "readable" | "nativeUnavailable"
+  >,
+  _sessionID?: string,
+): void {
+  if (instance.readable) return;
+  const terminal = instance.nativeUnavailable();
+  if (terminal) throw terminal;
+  throw new NativeReadinessPending(instance.descriptor.id);
 }
 
 export function rethrowHarnessFailure(

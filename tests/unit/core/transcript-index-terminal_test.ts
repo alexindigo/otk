@@ -84,6 +84,7 @@ for (const ending of ["idle", "digest deletion", "owner loss"] as const) {
         version: "1",
         start(target) {
           sink = target;
+          target.connection?.("connected");
           publication.bind(target.content);
           return Promise.resolve();
         },

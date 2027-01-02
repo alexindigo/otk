@@ -79,6 +79,7 @@ function backend(name: string, rows: IndexMetadata[]) {
       version: "1",
       start(target) {
         sink = target;
+        sink.connection?.("connected");
         return Promise.resolve();
       },
       stop: () => Promise.resolve(),
@@ -936,6 +937,7 @@ test("multi-instance session listing isolates per-source provider-auth and unava
       (_level, message) => diagnostics.push(message),
     );
     await solo.default.start({} as HarnessSink);
+    solo.default.connectionState = "connected";
     const singleEmpty = await reads.listSessions({ directory, limit: 5 });
     assertEquals(singleEmpty.items, []);
     assertEquals(singleEmpty.older, null);
@@ -948,6 +950,7 @@ test("multi-instance session listing isolates per-source provider-auth and unava
       onlyAuthB.harness,
     );
     await extra.start({} as HarnessSink);
+    extra.connectionState = "connected";
     const multiEmpty = await reads.listSessions({ directory, limit: 5 });
     assertEquals(multiEmpty.items, []);
     assertEquals(multiEmpty.older, null);

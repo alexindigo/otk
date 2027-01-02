@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { DiagnosticSink, ExecutionOwner } from "@otk/protocol";
+import { OperationFailure } from "@otk/protocol";
 import type { SessionMetadata } from "@otk/protocol";
 import type { SessionOwners, StoreWrite } from "@otk/store";
 import { ExecutionFailure } from "../requests/failures.ts";
@@ -62,6 +63,60 @@ export interface SessionAdmission extends InstancePublication {
   ): readonly SessionMetadata[];
   placement?(id: string): ExecutionOwner | undefined;
   recordPlacement?(id: string, owner: ExecutionOwner): void;
+}
+
+export function assertPublicationActive(
+  admission: InstancePublication,
+  sessionID?: string,
+): void {
+  if (!admission.active()) {
+    throw new OperationFailure(
+      "rejected",
+      "instance.unavailable",
+      new Error(
+        sessionID
+          ? `Publication for instance ${admission.instanceID} retired while admitting ${sessionID}`
+          : `Publication for instance ${admission.instanceID} retired`,
+      ),
+      { reason: "The harness connection changed. Retry when ready." },
+    );
+  }
+}
+
+export function assertSessionOwned(
+  admission: SessionAdmission,
+  id: string,
+): void {
+  assertPublicationActive(admission, id);
+  if (!admission.owns(id)) {
+    assertPublicationActive(admission, id);
+    foreignSession();
+  }
+}
+
+export function assertSessionAllowed(
+  admission: SessionAdmission,
+  id: string,
+  options?: ClaimOptions,
+): void {
+  assertPublicationActive(admission, id);
+  if (!admission.allows(id, options)) {
+    assertPublicationActive(admission, id);
+    foreignSession();
+  }
+}
+
+export function assertSessionClaimed(
+  admission: SessionAdmission,
+  id: string,
+  parentID?: string,
+  options?: ClaimOptions,
+): void {
+  assertPublicationActive(admission, id);
+  if (!admission.claim(id, parentID, options)) {
+    assertPublicationActive(admission, id);
+    foreignSession();
+  }
 }
 
 /** Shared admission authority; SQLite owns cold and nonresident identities. */

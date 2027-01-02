@@ -49,7 +49,11 @@ import {
   type SessionDirectory,
   type StoreWrite,
 } from "@otk/store";
-import type { SessionAdmission } from "../../index/ownership.ts";
+import {
+  assertPublicationActive,
+  assertSessionClaimed,
+  type SessionAdmission,
+} from "../../index/ownership.ts";
 import type { IndexStore } from "../../index/store.ts";
 import type { RequestCoordinator } from "../../requests/coordinator.ts";
 import {
@@ -504,8 +508,9 @@ export function admitKnownLedgerSession(input: {
   directory?: Pick<SessionDirectory, "verdict">;
   inLedger: boolean;
   db: OtkDb;
-}): "admitted" | "rejected" | "unknown" {
+}): "admitted" | "rejected" | "unknown" | "retired" {
   const { sessionID, admission, metadata, directory, inLedger, db } = input;
+  if (!admission.active()) return "retired";
   const verdict = directory?.verdict({
     instanceID: admission.instanceID,
     sessionID,
@@ -730,6 +735,8 @@ export class PromptLedger implements FrameSource {
       target,
       kind === "command" ? "commands" : kind === "shell" ? "shell" : "prompt",
     );
+    // Cold singleton targets can be proven from persistent evidence before
+    // native inventory is ready. Both enqueue and peer sends use this fence.
     if (target.sessionAdmission && !target.sessionAdmission.owns(id)) {
       const verdict = admitKnownLedgerSession({
         sessionID: id,
@@ -739,6 +746,7 @@ export class PromptLedger implements FrameSource {
         inLedger: this.#sessions.has(id) || this.#store.live(id).length > 0,
         db: this.#store.db,
       });
+      assertPublicationActive(target.sessionAdmission, id);
       if (verdict === "rejected") {
         throw new HarnessError("session", "That session is not available.");
       }
@@ -748,14 +756,12 @@ export class PromptLedger implements FrameSource {
           signal ?? ctx.execution?.signal,
         );
         const rows = await (ctx.execution?.wait?.(reading) ?? reading);
-        if (
-          !rows.some((row) =>
-            row.id === id &&
-            target.sessionAdmission!.claim(row.id, row.parentID)
-          )
-        ) {
+        assertPublicationActive(target.sessionAdmission, id);
+        const row = rows.find((row) => row.id === id);
+        if (!row) {
           throw new HarnessError("session", "That session is not available.");
         }
+        assertSessionClaimed(target.sessionAdmission, row.id, row.parentID);
       }
     }
     return target;

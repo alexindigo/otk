@@ -40,7 +40,10 @@ import type { IndexStore } from "../index/store.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import type { RpcContext, RpcRegistry, SessionTarget } from "../ws/registry.ts";
 import type { InstanceRegistry } from "../instances.ts";
-import { foreignSession, type SessionAdmission } from "../index/ownership.ts";
+import {
+  assertSessionOwned,
+  type SessionAdmission,
+} from "../index/ownership.ts";
 import { object, sessionID, text } from "../ws/params.ts";
 import {
   localWrite,
@@ -109,7 +112,7 @@ export function applyInitialSessionAuto(
   choice: boolean,
   tx: StoreWrite,
 ): void {
-  if (owner && (!owner.active() || !owner.owns(sessionID))) foreignSession();
+  if (owner) assertSessionOwned(owner, sessionID);
   if (store.sessionPolicy(sessionID) === undefined) {
     writeSessionChoice(store, {
       sessionID,

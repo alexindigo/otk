@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type {
   Harness,
   HarnessToolAttachment,
@@ -11,6 +11,7 @@ import type {
   RequestEvent,
   RpcMethod,
 } from "@otk/protocol";
+import { OperationFailure } from "@otk/protocol";
 import {
   OtkDb,
   permissionMigrations,
@@ -27,6 +28,8 @@ import {
   RpcRegistry,
 } from "../../../core/mod.ts";
 import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
+import type { SessionAdmission } from "../../../core/index/ownership.ts";
+import { ExecutionFailure } from "../../../core/requests/failures.ts";
 import {
   escapePeerEnvelopeAttribute,
   escapePeerEnvelopeText,
@@ -487,6 +490,49 @@ test("2.469 scope retirement aborts pending preparation and fences stale calls",
   assertEquals(f.store.live(target), []);
   assertEquals(f.closed, [0]);
 });
+
+for (
+  const phase of ["retired", "known", "missing", "claim", "foreign"] as const
+) {
+  test(`2.472 peer target admission distinguishes ${phase} publication from foreign ownership`, async function peerPublicationAdmission() {
+    await using f = await setup();
+    if (phase !== "known") f.index.remove(target);
+    let active = phase !== "retired";
+    const scope: SessionAdmission = {
+      instanceID: "standalone",
+      generation: 1,
+      active: () => active,
+      owns: () => false,
+      allows: () => true,
+      claim: () => {
+        if (phase !== "foreign") active = false;
+        return false;
+      },
+    };
+    f.rpc.sessionAdmission = scope;
+    f.native.core.identities = () => {
+      if (phase === "missing") active = false;
+      return Promise.resolve(
+        phase === "missing"
+          ? []
+          : [{ id: target, directory: "/authoritative" }],
+      );
+    };
+    f.native.core.getSession = () =>
+      Promise.reject(new Error("Rejected admission must not read the target"));
+    const error = await assertRejects(() => f.ledger.preparePeerTarget(target));
+    if (phase === "foreign") {
+      assert(error instanceof ExecutionFailure);
+      assertEquals(error.failure.code, "session.owner");
+      assertEquals(error.failure.retry, "none");
+    } else {
+      assert(error instanceof OperationFailure);
+      assertEquals(error.outcome, "rejected");
+      assertEquals(error.code, "instance.unavailable");
+    }
+    assertEquals(f.store.live(target), []);
+  });
+}
 
 test("2.469 RequestCoordinator persists fresh and deduplicated send receipts and scopes interactive status", async () => {
   await using f = await setup();
