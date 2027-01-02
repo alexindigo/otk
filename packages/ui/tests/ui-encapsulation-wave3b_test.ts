@@ -64,3 +64,43 @@ Deno.test("W3B: full metadata centers its content without overriding compact hid
     /\.otk-meta-item\.is-compact:not\(\[data-meta-compact\]\) > \.otk-meta-full\s*\{\s*display:\s*none\s*;\s*\}/,
   );
 });
+
+Deno.test("W3B: zoom and previous artwork use the shared chrome icon contract", async () => {
+  const icons = await read("ChromeIcons.tsx");
+  for (const name of ["ZoomOutIcon", "ZoomInIcon", "ChevronLeftIcon"]) {
+    assertMatch(
+      icons,
+      new RegExp(
+        `export const ${name} = \\(props: IconProps = \\{\\}\\) => \\(\\s*<Icon size=\\{props.size\\} class=\\{props.class\\}>`,
+      ),
+    );
+  }
+  assertStringIncludes(icons, '<circle cx="10" cy="10" r="7" />');
+  assertStringIncludes(icons, '<path d="M7 10h6M21 21l-6-6" />');
+  assertStringIncludes(icons, '<path d="M7 10h6M10 7v6M21 21l-6-6" />');
+  assertStringIncludes(icons, '<path d="M15 6l-6 6l6 6" />');
+});
+
+Deno.test("W3B: image viewers compose shared icons without local SVG or sizing", async () => {
+  const image = await read("ImageView.tsx");
+  const file = await read("parts/FilePart.tsx");
+  assertMatch(
+    image,
+    /import \{ ZoomInIcon, ZoomOutIcon \} from "\.\/ChromeIcons\.tsx"/,
+  );
+  assertMatch(
+    file,
+    /import \{ ChevronIcon, ChevronLeftIcon \} from "\.\.\/ChromeIcons\.tsx"/,
+  );
+  for (const name of ["ZoomOutIcon", "ZoomInIcon"]) {
+    assertStringIncludes(image, `<${name} />`);
+  }
+  for (const name of ["ChevronLeftIcon", "ChevronIcon"]) {
+    assertStringIncludes(file, `<${name} />`);
+  }
+  assertNotMatch(image, /<svg\b/);
+  assertNotMatch(file, /<svg\b/);
+  for (const path of ["ImageView.css", "parts/FilePart.css"]) {
+    assertNotMatch(await read(path), /[^{}]*\bsvg\b[^{}]*\{/);
+  }
+});
