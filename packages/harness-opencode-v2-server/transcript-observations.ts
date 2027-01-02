@@ -32,14 +32,14 @@ export type TranscriptObservation =
   | { op: "session.selection"; selection: AppliedSelection }
   | ({ op: "session.revert.committed" } & RevertCommit)
   | { op: "todo.set"; items: NonNullable<State["todos"]> }
-  | { op: "diff.set"; files: NonNullable<State["diff"]> };
+  | { op: "diff.set"; files: NonNullable<State["diff"]> }
+  | { op: "stream.reconcile" };
 
 /** Additional observations are only used by the direct replay fixtures. */
 export type FixtureObservation =
   | TranscriptObservation
   | { op: "agent.colors"; colors: Record<string, AgentColor> }
   | { op: "session.error"; error?: string; errorState?: SessionFailureFact }
-  | { op: "stream.reconcile" }
   | {
     op: "stream.recovery";
     messageID: string;

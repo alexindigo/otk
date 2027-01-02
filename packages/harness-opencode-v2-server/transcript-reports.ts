@@ -423,13 +423,18 @@ export class V2TranscriptReports {
     return this.#snapshots.has(session);
   }
 
-  snapshot(session: string, messages: MappedMessage[]): void {
+  snapshot(
+    session: string,
+    messages: MappedMessage[],
+    metadataIncomplete?: true,
+  ): void {
     if (this.#snapshots.has(session) || this.target.stream() === undefined) {
       return;
     }
     this.#snapshots.add(session);
     this.transcript(session, {
       snapshot: { messages: messages.map(nativeMessageFact) },
+      ...(metadataIncomplete ? { metadataIncomplete: true } : {}),
     });
   }
 
@@ -473,6 +478,9 @@ export class V2TranscriptReports {
         return;
       case "diff.set":
         this.transcript(session, { state: { diff: event.files } });
+        return;
+      case "stream.reconcile":
+        this.transcript(session, { metadataIncomplete: true });
         return;
     }
   }
