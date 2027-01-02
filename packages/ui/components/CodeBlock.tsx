@@ -68,7 +68,12 @@ export default function CodeBlock(props: {
         </Match>
       </Switch>
       <div class="otk-code-block-actions">
-        <MessageActions kind="code" target={target()} failure="marker" />
+        <MessageActions
+          kind="code"
+          density="compact"
+          target={target()}
+          failure="marker"
+        />
       </div>
     </div>
   );

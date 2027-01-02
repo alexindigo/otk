@@ -64,6 +64,11 @@
   display: inline-flex;
   align-items: center;
 }
+.otk-meta-item > .otk-meta-full {
+  display: inline-flex;
+  align-items: center;
+  min-inline-size: 0;
+}
 .otk-meta-compact,
 .otk-meta-item.is-compact:not([data-meta-compact]) > .otk-meta-full {
   display: none;
@@ -117,9 +122,6 @@
 .otk-meta-item.is-compact[data-meta-compact] {
   --meta-label-full: none;
   --meta-label-compact: inline;
-}
-.otk-meta-item > .otk-meta-full {
-  min-inline-size: 0;
 }
 .otk-meta-row.reflows-lead {
   flex-wrap: wrap;
