@@ -13,13 +13,19 @@ import {
   acceptEntityStreamRevision,
   acceptsSelectionEpoch,
   applySelectionToEntity,
+  canMergeProjectOpenedMarks,
   canRecordOpenedInScope,
   createInbox as createInboxReplica,
+  deleteCanonicalTaskAnswer,
   evaluateInboxBaseline,
+  resolveInboxBaselineTaskScope,
+  setCanonicalTaskAnswer,
   unread,
   unseenSessionFinish,
 } from "../inbox.ts";
 import { DEFAULT_PREFS, entityKey, isPreference } from "@otk/protocol";
+import { fixtureMessagePolicy } from "../../../tests/support/message-pages.ts";
+import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { lamp, presentedEntity } from "../entity-state.ts";
 import type {
   EntityState,
@@ -1361,6 +1367,394 @@ Deno.test("2.468a: cross-directory inbox.entities arriving ahead of inbox.snapsh
     });
     assertEquals(inbox.entities.get(taskK), undefined);
     assertEquals(inbox.entities.get("session:ses-b")?.id, "ses-b");
+  } finally {
+    inbox.stop();
+  }
+});
+
+Deno.test("2.471: resolveInboxBaselineTaskScope, canMergeProjectOpenedMarks, setCanonicalTaskAnswer, and deleteCanonicalTaskAnswer truth tables", () => {
+  assertEquals(
+    resolveInboxBaselineTaskScope({
+      taskDirectory: null,
+      epoch: 5,
+      currentEpoch: 5,
+      currentScope: "/p",
+    }),
+    undefined,
+  );
+  assertEquals(
+    resolveInboxBaselineTaskScope({
+      taskDirectory: "/p",
+      epoch: 5,
+      currentEpoch: 5,
+      currentScope: "/other",
+    }),
+    "/p",
+  );
+  assertEquals(
+    resolveInboxBaselineTaskScope({
+      taskDirectory: "/p",
+      epoch: 4,
+      currentEpoch: 5,
+      currentScope: "/p",
+    }),
+    undefined,
+  );
+  assertEquals(
+    resolveInboxBaselineTaskScope({
+      taskDirectory: "/p",
+      epoch: undefined,
+      currentEpoch: 5,
+      currentScope: "/other",
+    }),
+    "/p",
+  );
+  assertEquals(
+    resolveInboxBaselineTaskScope({
+      taskDirectory: undefined,
+      epoch: 5,
+      currentEpoch: 5,
+      currentScope: "/p",
+    }),
+    "/p",
+  );
+  assertEquals(
+    resolveInboxBaselineTaskScope({
+      taskDirectory: undefined,
+      epoch: undefined,
+      currentEpoch: 0,
+      currentScope: "/p",
+    }),
+    undefined,
+  );
+
+  assertEquals(
+    canMergeProjectOpenedMarks({
+      hasLiveTasks: true,
+      hasLiveOpened: false,
+      source: "live",
+    }),
+    false,
+  );
+  assertEquals(
+    canMergeProjectOpenedMarks({
+      hasLiveTasks: false,
+      hasLiveOpened: true,
+      source: "cached",
+    }),
+    false,
+  );
+  assertEquals(
+    canMergeProjectOpenedMarks({
+      hasLiveTasks: false,
+      hasLiveOpened: true,
+      source: "live",
+    }),
+    true,
+  );
+  assertEquals(
+    canMergeProjectOpenedMarks({
+      hasLiveTasks: false,
+      hasLiveOpened: false,
+      source: "cached",
+    }),
+    true,
+  );
+
+  const resolve = (d: string) => (d === "/wt" ? "/repo" : d);
+  const t1: TaskRecord = {
+    id: "t1",
+    directory: "/repo",
+    name: "T1",
+    order: 0,
+    sessions: [],
+  };
+  const t2: TaskRecord = {
+    id: "t2",
+    directory: "/wt",
+    name: "T2",
+    order: 1,
+    sessions: [],
+  };
+  const map = new Map<string, TaskRecord[]>([
+    ["/repo", [t1]],
+    ["/wt", [t1]],
+    ["/other", [t1]],
+  ]);
+  // setCanonicalTaskAnswer deletes every colliding alias key and stores under raw scope.
+  assertEquals(setCanonicalTaskAnswer(map, "/wt", [t2], resolve), "/repo");
+  assertEquals([...map.keys()], ["/other", "/wt"]);
+  assertEquals(map.get("/wt"), [t2]);
+  assertEquals(deleteCanonicalTaskAnswer(map, "/repo", resolve), "/repo");
+  assertEquals([...map.keys()], ["/other"]);
+});
+
+Deno.test("2.471: mergeProjectTasks clears pre-summary aliases, resolveTasks merges colliding keys, and explicit taskDirectory preserves raw scope rekeying", () => {
+  const mkSummary = (
+    directory: string,
+    scopes: string[],
+  ): ProjectSummary => ({
+    directory,
+    scopes,
+    topology: {
+      repoID: "repo-1",
+      leafDirectory: directory,
+      canonicalRoot: directory,
+    },
+    status: "none",
+    sessionCount: null,
+    unseenCount: 0,
+    lastActivity: 0,
+    authority: "current",
+  });
+  const tRepo: TaskRecord = {
+    id: "t-repo",
+    directory: "/repo",
+    name: "Repo Task",
+    order: 0,
+    sessions: ["s1"],
+  };
+  const tWt: TaskRecord = {
+    id: "t-wt",
+    directory: "/wt",
+    name: "WT Task",
+    order: 1,
+    sessions: ["s2"],
+  };
+  const tFresh: TaskRecord = {
+    id: "t-fresh",
+    directory: "/repo",
+    name: "Fresh Task",
+    order: 0,
+    sessions: ["s3"],
+  };
+
+  // 1. Pre-summary alias insertion ("/repo" then "/wt"), followed by summaries mapping "/wt" -> "/repo".
+  const inbox = createInboxReplica({
+    call: () => Promise.reject(new Error("unused")),
+  });
+  try {
+    inbox.seedProjects!([
+      { directory: "/repo", tasks: [tRepo] },
+      { directory: "/wt", tasks: [tWt] },
+    ]);
+    inbox.seed!({
+      projects: [],
+      summaries: { "/repo": mkSummary("/repo", ["/repo", "/wt"]) },
+    });
+    // Colliding pre-summary keys merge by task.id without losing tRepo.
+    assertEquals(
+      inbox.projectTasks("/repo")?.map((t) => t.id),
+      ["t-repo", "t-wt"],
+    );
+    // mergeProjectTasks("/repo", [tFresh]) deletes colliding "/wt" alias and returns [tFresh].
+    inbox.mergeProjectTasks!("/repo", [tFresh]);
+    assertEquals(inbox.projectTasks("/repo")?.map((t) => t.id), ["t-fresh"]);
+  } finally {
+    inbox.stop();
+  }
+
+  // 2. Scoped baseline with explicit taskDirectory: "/checkout" while currentScope() === "/checkout/subdir"
+  // preserves raw scope so inbox.summaries rekeys cleanly to "/moved".
+  const rawScope = "/checkout/subdir";
+  const inboxRekey = createInboxReplica(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => 3,
+    undefined,
+    () => rawScope,
+  );
+  const subTask: TaskRecord = {
+    id: "t-sub",
+    directory: rawScope,
+    name: "Subdir Task",
+    order: 0,
+    sessions: ["s-sub"],
+  };
+  try {
+    inboxRekey.receive({
+      t: "inbox.snapshot",
+      epoch: 3,
+      taskDirectory: "/checkout",
+      generation: "g-rekey",
+      revision: 0,
+      inbox: {
+        ...snapshot(),
+        tasks: [subTask],
+        summaries: { "/checkout": mkSummary("/checkout", [rawScope]) },
+      },
+    });
+    assertEquals(inboxRekey.projectTasks("/checkout"), [subTask]);
+    assertEquals(inboxRekey.hasLiveTaskScope?.("/checkout"), true);
+    inboxRekey.receive({
+      t: "inbox.summaries",
+      generation: "g-rekey",
+      from: 0,
+      revision: 2,
+      summaries: [mkSummary("/moved", [rawScope])],
+      remove: ["/checkout"],
+    });
+    assertEquals(inboxRekey.projectTasks("/checkout"), undefined);
+    assertEquals(inboxRekey.projectTasks("/moved"), [subTask]);
+    assertEquals(inboxRekey.hasLiveTaskScope?.("/moved"), true);
+  } finally {
+    inboxRekey.stop();
+  }
+});
+
+Deno.test("2.471: 3-way baseline taskDirectory, scoped inbox.patch, targeted taskProjection, and post-welcome seedProjects/mergeProjectOpenedMarks guards", () => {
+  let activeScope: string | undefined = "/projA";
+  let dirEpoch = 1;
+  const taskA: TaskRecord = {
+    id: "t-a",
+    directory: "/projA",
+    name: "Task A",
+    order: 0,
+    sessions: ["sa"],
+  };
+  const taskB: TaskRecord = {
+    id: "t-b",
+    directory: "/projB",
+    name: "Task B",
+    order: 0,
+    sessions: ["sb"],
+  };
+  const inbox = createInboxReplica(
+    { call: () => Promise.reject(new Error("unused")) },
+    undefined,
+    undefined,
+    () => dirEpoch,
+    undefined,
+    () => activeScope,
+  );
+  try {
+    // Seed cached tasks + opened marks for /projA and /projB before live snapshot.
+    inbox.seedProjects!([
+      { directory: "/projA", tasks: [taskA], openedSessions: { sa: 10 } },
+      { directory: "/projB", tasks: [taskB], openedSessions: { sb: 20 } },
+    ]);
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), ["t-a"]);
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), ["t-b"]);
+
+    // 1. Unscoped baseline (taskDirectory: null, tasks: []) preserves cached tasks and opened marks,
+    // does not tombstone /projA or /projB, and sets hasLiveTaskScope === false.
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 1,
+      taskDirectory: null,
+      generation: "g1",
+      revision: 0,
+      taskRevision: 5,
+      inbox: { ...snapshot(), tasks: [] },
+    });
+    assertEquals(inbox.hasLiveTaskScope?.("/projA"), false);
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), ["t-a"]);
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), ["t-b"]);
+    assertEquals([...inbox.openedMarks("/projA").keys()], ["sa"]);
+    // Subsequent mergeProjectTasks still succeeds (no deletion tombstones recorded).
+    const taskA2: TaskRecord = { ...taskA, name: "Task A Hydrated" };
+    inbox.mergeProjectTasks!("/projA", [taskA2]);
+    assertEquals(inbox.projectTasks("/projA")?.[0]?.name, "Task A Hydrated");
+
+    // 2. Scoped baseline for /projA preserves /projB tasks without tombstones and sets live scope on /projA only.
+    const sessA: EntityState = {
+      kind: "session",
+      id: "sa",
+      state: "none",
+      previous: "none",
+      opened: true,
+      openedAt: 100,
+      counts: { blocked: 0, working: 0, finished: 0, unseen: 0 },
+    };
+    inbox.receive({
+      t: "inbox.snapshot",
+      epoch: 1,
+      taskDirectory: "/projA",
+      generation: "g1",
+      revision: 1,
+      taskRevision: 6,
+      inbox: {
+        ...snapshot(),
+        tasks: [taskA],
+        entities: { "session:sa": sessA },
+      },
+    });
+    assertEquals(inbox.hasLiveTaskScope?.("/projA"), true);
+    assertEquals(inbox.hasLiveTaskScope?.("/projB"), false);
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), ["t-a"]);
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), ["t-b"]);
+
+    // 3. inbox.patch updates /projA without leaking /projB tasks into projectTasks("/projA").
+    const taskAPatched: TaskRecord = { ...taskA, name: "Task A Patched" };
+    inbox.receive({
+      t: "inbox.patch",
+      generation: "g1",
+      from: 1,
+      revision: 2,
+      taskRevision: 7,
+      ops: [{ op: "task.upsert", task: taskAPatched }],
+    });
+    assertEquals(inbox.projectTasks("/projA")?.map((t) => t.id), ["t-a"]);
+    assertEquals(inbox.projectTasks("/projA")?.[0]?.name, "Task A Patched");
+    assertEquals(inbox.projectTasks("/projB")?.map((t) => t.id), ["t-b"]);
+
+    // 4. Late taskProjection for /projA after switching activeScope to unbaselined /projB
+    // refreshes /projA without promoting /projB into liveProjectTasks.
+    activeScope = "/projB";
+    dirEpoch = 2;
+    const taskAProjected: TaskRecord = { ...taskA, name: "Task A Projected" };
+    inbox.taskProjection({
+      generation: "g1",
+      revision: 8,
+      entityRevision: 2,
+      tasks: [taskAProjected],
+      entities: [],
+    });
+    assertEquals(inbox.projectTasks("/projA")?.[0]?.name, "Task A Projected");
+    assertEquals(inbox.hasLiveTaskScope?.("/projB"), false);
+    assertEquals(inbox.tasksRevalidating?.("/projB"), true);
+
+    // 5. Reviewer #6 check: mergeProjectOpenedMarks(source: "live") with equal marks still
+    // records liveOpenedScopes so a subsequent cached call cannot overwrite it.
+    inbox.mergeProjectOpenedMarks!("/projB", { sb: 20 }, { source: "live" });
+    inbox.mergeProjectOpenedMarks!("/projB", { stale: 1 }, {
+      source: "cached",
+    });
+    assertEquals(inbox.openedMarks("/projB").has("sb"), true);
+    assertEquals(inbox.openedMarks("/projB").has("stale"), false);
+
+    // 6. Post-welcome seedProjects does not regress retained live tasks or live opened marks.
+    inbox.receive({
+      t: "welcome",
+      protocol: 34,
+      messages: fixtureMessagePolicy,
+      requests: { ...fixtureRequests(), principal: "alice" },
+      sidecar: {
+        version: "test",
+        build: "test",
+        instance: "test",
+        harness: { kind: "test", version: "test", url: "" },
+      },
+    });
+    inbox.seedProjects!([
+      {
+        directory: "/projA",
+        tasks: [{ ...taskA, name: "Stale IDB A" }],
+        openedSessions: { staleA: 1 },
+      },
+      {
+        directory: "/projB",
+        tasks: [{ ...taskB, name: "Stale IDB B" }],
+        openedSessions: { staleB: 1 },
+      },
+    ]);
+    assertEquals(inbox.projectTasks("/projA")?.[0]?.name, "Task A Projected");
+    assertEquals(inbox.projectTasks("/projB")?.[0]?.name, "Task B");
+    assertEquals(inbox.openedMarks("/projA").has("sa"), true);
+    assertEquals(inbox.openedMarks("/projA").has("staleA"), false);
+    assertEquals(inbox.openedMarks("/projB").has("sb"), true);
+    assertEquals(inbox.openedMarks("/projB").has("staleB"), false);
   } finally {
     inbox.stop();
   }

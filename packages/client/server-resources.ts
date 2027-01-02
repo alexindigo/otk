@@ -66,6 +66,7 @@ import {
   type CachedProject,
   type CachedRoster,
   type CachedServerCapabilities,
+  hasCachedProjectTasks,
   LocalCache,
   type LocalCacheOptions,
   mergeCachedProjectSessions,
@@ -638,6 +639,50 @@ export function bootTranscript(
   return selected?.sidecarId === sidecarId ? selected.sessionID : undefined;
 }
 
+/** Determine which canonical directory an inbox.snapshot authoritatively
+ * delivers tasks for. An explicit `taskDirectory: null` is unscoped and
+ * must never poison LocalCache via deliveredProjectTasks. */
+export function resolveSnapshotDeliveredDirectory(input: {
+  taskDirectory?: string | null;
+  epoch?: number;
+  viewDirectoryEpoch: number;
+  viewDirectory?: string;
+}): string | undefined {
+  if (input.taskDirectory === null) return undefined;
+  if (typeof input.taskDirectory === "string") {
+    return input.epoch === undefined || input.epoch >= input.viewDirectoryEpoch
+      ? input.taskDirectory
+      : undefined;
+  }
+  return input.epoch !== undefined && input.epoch >= input.viewDirectoryEpoch
+    ? input.viewDirectory
+    : undefined;
+}
+
+/** Persist opened session marks to LocalCache only when the inbox is ready
+ * and the project has a live authoritative task scope, so unscoped snapshots
+ * never overwrite cached openedSessions with an empty map. */
+export function canPersistProjectOpenedSessions(input: {
+  ready: boolean;
+  hasLiveScope: boolean;
+}): boolean {
+  return input.ready && input.hasLiveScope;
+}
+
+/** Decide whether an in-memory or freshly loaded CachedProject still needs
+ * application into Inbox/listOwners, allowing taskless placeholders to
+ * upgrade once real task inventory arrives. */
+export function shouldApplyCachedProject(
+  cached: CachedProject | undefined,
+  applied: ReadonlySet<string>,
+  appliedTasks: ReadonlySet<string>,
+): boolean {
+  if (!cached) return false;
+  if (!applied.has(cached.directory)) return true;
+  return hasCachedProjectTasks(cached) &&
+    !appliedTasks.has(cached.directory);
+}
+
 export function selectEagerCacheDirectories(input: {
   sidecarId: string;
   roster: Pick<CachedRoster, "projects" | "summaries" | "projectLocations">;
@@ -645,6 +690,7 @@ export function selectEagerCacheDirectories(input: {
   activeDirectory?: string;
   requestedDirectories?: Iterable<string>;
   requestedSessions?: Iterable<Pick<Selection, "sessionID" | "rootID">>;
+  sessionDirectory?: (sessionID: string) => string | undefined;
 }): string[] {
   const summaries = input.roster.summaries ?? {};
   const index = createProjectDirectoryIndex(summaries);
@@ -671,15 +717,20 @@ export function selectEagerCacheDirectories(input: {
     }
     return undefined;
   };
+  const resolveTargetDirectory = (
+    target: Pick<Selection, "sessionID" | "rootID">,
+  ) =>
+    input.sessionDirectory?.(target.sessionID) ??
+      (target.rootID ? input.sessionDirectory?.(target.rootID) : undefined) ??
+      locationDirectory(target.sessionID) ??
+      locationDirectory(target.rootID);
   addKnown(input.activeDirectory);
   if (input.requestedDirectories) {
     for (const directory of input.requestedDirectories) addKnown(directory);
   }
   if (input.requestedSessions) {
     for (const target of input.requestedSessions) {
-      addKnown(
-        locationDirectory(target.sessionID) ?? locationDirectory(target.rootID),
-      );
+      addKnown(resolveTargetDirectory(target));
     }
   }
   if (input.hash) {
@@ -689,10 +740,7 @@ export function selectEagerCacheDirectories(input: {
     if (draft?.sidecarId === input.sidecarId) addKnown(draft.directory);
     const selected = route(input.hash);
     if (selected?.sidecarId === input.sidecarId) {
-      addKnown(
-        locationDirectory(selected.sessionID) ??
-          locationDirectory(selected.rootID),
-      );
+      addKnown(resolveTargetDirectory(selected));
     }
   }
   if (targets.size > 0) return [...targets];
@@ -995,6 +1043,7 @@ export function createServerResources(o: {
     if (source === "live" && changed.length) {
       void localCaches.get(id)?.saveSessions(changed);
     }
+    drainRequestedCacheSessions(id);
     if (!changed.length) return;
     const ids = changed.map(({ id }) => id);
     for (const observer of observers) observer.sessions?.(id, ids);
@@ -1009,7 +1058,14 @@ export function createServerResources(o: {
   };
   const hydratedCacheProjects = new Map<
     string,
-    { principal: string; attempted: Set<string> }
+    {
+      principal: string;
+      attempted: Set<string>;
+      inFlight: Set<string>;
+      applied: Set<string>;
+      appliedTasks: Set<string>;
+      pendingDirectories: Set<string>;
+    }
   >();
   const requestedCacheDirectories = new Map<string, Set<string>>();
   const requestedCacheSessions = new Map<
@@ -1021,111 +1077,28 @@ export function createServerResources(o: {
     if (!state || state.principal !== principal) {
       hydratedCacheProjects.set(
         id,
-        state = { principal, attempted: new Set() },
+        state = {
+          principal,
+          attempted: new Set(),
+          inFlight: new Set(),
+          applied: new Set(),
+          appliedTasks: new Set(),
+          pendingDirectories: new Set(),
+        },
       );
     }
     return state;
   };
-  const applyCachedProjects = (
-    id: string,
-    expected: string,
-    projects: readonly CachedProject[],
-  ) => {
-    const cache = localCaches.get(id);
-    if (stopped || !cache || cache.principal !== expected || !projects.length) {
-      return;
-    }
-    for (const cached of projects) {
-      if (cached.sessionOwners) {
-        rememberSessionOwners(id, Object.entries(cached.sessionOwners), false);
-      }
-      const rows = [
-        ...cached.recentSessions,
-        ...Object.values(cached.taskSessions ?? {}).flat(),
-      ];
-      if (rows.length) learnSessions(id, rows.map(listedSession), "saved");
-    }
-    const model = inbox(id);
-    if (!model.state.ready) {
-      if (model.seedProjects) {
-        model.seedProjects(
-          projects.map((cached) => ({
-            directory: cached.directory,
-            tasks: cached.tasks,
-            ...(cached.openedSessions
-              ? { openedSessions: cached.openedSessions }
-              : {}),
-          })),
-        );
-      } else {
-        for (const cached of projects) {
-          model.seedProjectTasks?.(cached.directory, cached.tasks);
-          if (cached.openedSessions) {
-            model.mergeProjectOpenedMarks?.(
-              cached.directory,
-              cached.openedSessions,
-            );
-          }
-        }
-      }
-    } else {
-      for (const cached of projects) {
-        if (model.projectTasks(cached.directory) === undefined) {
-          model.mergeProjectTasks?.(cached.directory, cached.tasks);
-        }
-        if (cached.openedSessions) {
-          model.mergeProjectOpenedMarks?.(
-            cached.directory,
-            cached.openedSessions,
-          );
-        }
-      }
-    }
-    for (const cached of projects) {
-      listOwners.get(id)?.seedProject?.(cached);
-    }
-    notifyCache(id, "hydrated");
-  };
-  const ensureCachedProject = (id: string, directory: string) => {
-    if (stopped) return;
-    const cache = localCaches.get(id);
-    const expected = cache?.principal;
-    if (!cache || !expected) return;
-    if (!cache.roster) {
-      let pending = requestedCacheDirectories.get(id);
-      if (!pending) requestedCacheDirectories.set(id, pending = new Set());
-      pending.add(directory);
-      return;
-    }
-    const resolved = projectOwner(id).resolve(directory);
-    const state = cacheAttemptState(id, expected);
-    if (state.attempted.has(resolved)) return;
-    state.attempted.add(resolved);
-    if (cache.project(resolved)) return;
-    void cache.loadProject(resolved).then((cached) => {
-      if (stopped || !cached || cache.principal !== expected) return;
-      applyCachedProjects(id, expected, [cached]);
-    });
-  };
-  const ensureCachedSession = (
+  const resolveCachedSessionDirectory = (
     id: string,
     target: Pick<Selection, "sessionID" | "rootID">,
-  ) => {
-    if (stopped) return;
-    const cache = localCaches.get(id);
-    const expected = cache?.principal;
-    if (!cache || !expected) return;
-    if (!cache.roster) {
-      let pending = requestedCacheSessions.get(id);
-      if (!pending) requestedCacheSessions.set(id, pending = []);
-      if (
-        !pending.some((item) =>
-          item.sessionID === target.sessionID && item.rootID === target.rootID
-        )
-      ) pending.push({ sessionID: target.sessionID, rootID: target.rootID });
-      return;
-    }
-    const locations = cache.roster.projectLocations ?? [];
+  ): string | undefined => {
+    const fromFact = sessionFacts.get(id, target.sessionID)?.directory ??
+      (target.rootID
+        ? sessionFacts.get(id, target.rootID)?.directory
+        : undefined);
+    if (fromFact) return fromFact;
+    const locations = localCaches.get(id)?.roster?.projectLocations ?? [];
     for (let i = locations.length - 1; i >= 0; i--) {
       const loc = locations[i];
       if (
@@ -1133,10 +1106,196 @@ export function createServerResources(o: {
         (loc.sessionID === target.sessionID ||
           (target.rootID !== undefined && loc.sessionID === target.rootID))
       ) {
-        ensureCachedProject(id, loc.directory);
-        return;
+        return loc.directory;
       }
     }
+    return undefined;
+  };
+  const drainRequestedCacheSessions = (id: string) => {
+    const pending = requestedCacheSessions.get(id);
+    if (!pending?.length) return;
+    const remaining: Pick<Selection, "sessionID" | "rootID">[] = [];
+    const resolvedDirs: string[] = [];
+    for (const target of pending) {
+      const dir = resolveCachedSessionDirectory(id, target);
+      if (dir) resolvedDirs.push(dir);
+      else remaining.push(target);
+    }
+    if (remaining.length) requestedCacheSessions.set(id, remaining);
+    else requestedCacheSessions.delete(id);
+    for (const dir of resolvedDirs) ensureCachedProject(id, dir);
+  };
+  const applyCachedProjects = (
+    id: string,
+    expected: string,
+    projects: readonly CachedProject[],
+    options?: { deferNotify?: boolean },
+  ) => {
+    const cache = localCaches.get(id);
+    if (stopped || !cache || cache.principal !== expected || !projects.length) {
+      return;
+    }
+    const state = cacheAttemptState(id, expected);
+    const toApply = projects.filter((cached) =>
+      shouldApplyCachedProject(cached, state.applied, state.appliedTasks)
+    );
+    if (!toApply.length) return;
+    const taskEntries: CachedProject[] = [];
+    for (const cached of toApply) {
+      state.attempted.add(cached.directory);
+      state.applied.add(cached.directory);
+      if (hasCachedProjectTasks(cached)) {
+        state.appliedTasks.add(cached.directory);
+        taskEntries.push(cached);
+      }
+      if (cached.sessionOwners) {
+        rememberSessionOwners(id, Object.entries(cached.sessionOwners), false);
+      }
+    }
+    // Seed Inbox and listOwners BEFORE learning sessions/notifying so any
+    // observer immediately reads restored tasks, opened marks, and rows.
+    const model = inbox(id);
+    if (!model.state.ready) {
+      if (taskEntries.length) {
+        if (model.seedProjects) {
+          model.seedProjects(
+            taskEntries.map((cached) => ({
+              directory: cached.directory,
+              tasks: cached.tasks,
+              ...(cached.openedSessions
+                ? { openedSessions: cached.openedSessions }
+                : {}),
+            })),
+          );
+        } else {
+          for (const cached of taskEntries) {
+            model.seedProjectTasks?.(cached.directory, cached.tasks);
+            if (cached.openedSessions) {
+              model.mergeProjectOpenedMarks?.(
+                cached.directory,
+                cached.openedSessions,
+                { source: "cached" },
+              );
+            }
+          }
+        }
+      }
+      for (const cached of toApply) {
+        if (!hasCachedProjectTasks(cached) && cached.openedSessions) {
+          model.mergeProjectOpenedMarks?.(
+            cached.directory,
+            cached.openedSessions,
+            { source: "cached" },
+          );
+        }
+      }
+    } else {
+      for (const cached of toApply) {
+        if (
+          hasCachedProjectTasks(cached) &&
+          model.projectTasks(cached.directory) === undefined
+        ) {
+          model.mergeProjectTasks?.(cached.directory, cached.tasks);
+        }
+        if (cached.openedSessions) {
+          model.mergeProjectOpenedMarks?.(
+            cached.directory,
+            cached.openedSessions,
+            { source: "cached" },
+          );
+        }
+      }
+    }
+    for (const cached of toApply) {
+      listOwners.get(id)?.seedProject?.(cached);
+    }
+    const learnedRows = toApply.flatMap((cached) => [
+      ...cached.recentSessions,
+      ...Object.values(cached.taskSessions ?? {}).flat(),
+    ]).map(listedSession);
+    if (options?.deferNotify) {
+      let changedIds: string[] = [];
+      if (learnedRows.length) {
+        const changed = sessionFacts.learn(id, learnedRows, "saved");
+        rememberSessionOwners(
+          id,
+          learnedRows.flatMap((record) => {
+            const owner = sessionFacts.get(id, record.id)?.owner;
+            return owner ? [[record.id, owner] as const] : [];
+          }),
+        );
+        changedIds = changed.map(({ id }) => id);
+      }
+      queueMicrotask(() => {
+        if (stopped || localCaches.get(id)?.principal !== expected) return;
+        drainRequestedCacheSessions(id);
+        if (changedIds.length) {
+          for (const observer of observers) observer.sessions?.(id, changedIds);
+        }
+        notifyCache(id, "hydrated");
+      });
+      return;
+    }
+    if (learnedRows.length) learnSessions(id, learnedRows, "saved");
+    notifyCache(id, "hydrated");
+  };
+  const ensureCachedProject = (
+    id: string,
+    directory: string,
+    options?: { deferNotify?: boolean },
+  ) => {
+    if (stopped) return;
+    const cache = localCaches.get(id);
+    const expected = cache?.principal;
+    if (!cache || !expected) return;
+    const state = cacheAttemptState(id, expected);
+    if (!cache.roster) {
+      state.pendingDirectories.add(directory);
+    }
+    const resolved = projectOwner(id).resolve(directory);
+    const memoryHit = cache.project(resolved);
+    if (memoryHit && memoryHit.directory === resolved) {
+      if (
+        shouldApplyCachedProject(memoryHit, state.applied, state.appliedTasks)
+      ) {
+        applyCachedProjects(id, expected, [memoryHit], options);
+      }
+      return;
+    }
+    if (state.inFlight.has(resolved) || state.attempted.has(resolved)) return;
+    state.inFlight.add(resolved);
+    void cache.loadProject(resolved).then((cached) => {
+      if (stopped || cache.principal !== expected) return;
+      const currentState = cacheAttemptState(id, expected);
+      currentState.inFlight.delete(resolved);
+      currentState.attempted.add(resolved);
+      if (cached) applyCachedProjects(id, expected, [cached]);
+    }, () => {
+      if (cache.principal !== expected) return;
+      cacheAttemptState(id, expected).inFlight.delete(resolved);
+    });
+  };
+  const ensureCachedSession = (
+    id: string,
+    target: Pick<Selection, "sessionID" | "rootID">,
+    options?: { deferNotify?: boolean },
+  ) => {
+    if (stopped) return;
+    const cache = localCaches.get(id);
+    const expected = cache?.principal;
+    if (!cache || !expected) return;
+    const dir = resolveCachedSessionDirectory(id, target);
+    if (dir) {
+      ensureCachedProject(id, dir, options);
+      return;
+    }
+    let pending = requestedCacheSessions.get(id);
+    if (!pending) requestedCacheSessions.set(id, pending = []);
+    if (
+      !pending.some((item) =>
+        item.sessionID === target.sessionID && item.rootID === target.rootID
+      )
+    ) pending.push({ sessionID: target.sessionID, rootID: target.rootID });
   };
   const localCache = (id: string): LocalCache => {
     let cache = localCaches.get(id);
@@ -1146,7 +1305,11 @@ export function createServerResources(o: {
         {
           ...o.localCacheOptions?.(id),
           onTranscript: ({ info }) => {
-            if (info) learnSessions(id, [sessionRecord(info)], "transcript");
+            if (info) {
+              const record = sessionRecord(info);
+              learnSessions(id, [record], "transcript");
+              if (record.directory) ensureCachedProject(id, record.directory);
+            }
           },
         },
       );
@@ -1162,6 +1325,7 @@ export function createServerResources(o: {
           void cache.loadSession(active).then((record) => {
             if (record && cache!.principal === expected) {
               learnSessions(id, [record], "saved");
+              if (record.directory) ensureCachedProject(id, record.directory);
             }
           });
         }
@@ -1172,7 +1336,18 @@ export function createServerResources(o: {
         });
         void cache.loadRoster().then((roster) => {
           if (!stopped) void loadSessions(id, cache!);
-          if (stopped || !roster || cache!.principal !== expected) return;
+          if (stopped || cache!.principal !== expected) return;
+          const state = cacheAttemptState(id, expected);
+          const requestedDirs = requestedCacheDirectories.get(id);
+          requestedCacheDirectories.delete(id);
+          const pendingDirs = [...state.pendingDirectories];
+          state.pendingDirectories.clear();
+          if (!roster) {
+            for (const dir of requestedDirs ?? []) ensureCachedProject(id, dir);
+            for (const dir of pendingDirs) ensureCachedProject(id, dir);
+            drainRequestedCacheSessions(id);
+            return;
+          }
           if (roster.serverCapabilities && !welcomedServers.has(id)) {
             cachedCapabilities.set(id, roster.serverCapabilities);
             bumpCapabilities();
@@ -1184,10 +1359,7 @@ export function createServerResources(o: {
             summaries: roster.summaries,
           });
           notifyCache(id, "hydrated");
-          const requestedDirs = requestedCacheDirectories.get(id);
-          const requestedSess = requestedCacheSessions.get(id);
-          requestedCacheDirectories.delete(id);
-          requestedCacheSessions.delete(id);
+          const requestedSess = [...(requestedCacheSessions.get(id) ?? [])];
           const eager = selectEagerCacheDirectories({
             sidecarId: id,
             roster,
@@ -1195,25 +1367,63 @@ export function createServerResources(o: {
             activeDirectory: visible?.project.sidecarId === id
               ? visible.project.directory
               : undefined,
-            requestedDirectories: requestedDirs,
+            requestedDirectories: new Set([
+              ...(requestedDirs ?? []),
+              ...pendingDirs,
+            ]),
             requestedSessions: requestedSess,
+            sessionDirectory: (sessionID) =>
+              sessionFacts.get(id, sessionID)?.directory,
           });
-          const state = cacheAttemptState(id, expected);
-          const toLoad = eager.filter((directory) => {
-            if (state.attempted.has(directory)) return false;
-            state.attempted.add(directory);
-            return true;
-          });
-          if (!toLoad.length) return;
-          void Promise.all(
-            toLoad.map((directory) => cache!.loadProject(directory)),
-          ).then((loaded) => {
-            if (stopped || cache!.principal !== expected) return;
-            const present = loaded.filter((item): item is CachedProject =>
-              !!item
-            );
-            if (present.length) applyCachedProjects(id, expected, present);
-          });
+          const readyInMemory: CachedProject[] = [];
+          const toLoad: string[] = [];
+          for (const directory of eager) {
+            const resolved = projectOwner(id).resolve(directory);
+            const memoryHit = cache!.project(resolved);
+            if (memoryHit && memoryHit.directory === resolved) {
+              if (
+                shouldApplyCachedProject(
+                  memoryHit,
+                  state.applied,
+                  state.appliedTasks,
+                )
+              ) readyInMemory.push(memoryHit);
+              continue;
+            }
+            if (state.inFlight.has(resolved) || state.attempted.has(resolved)) {
+              continue;
+            }
+            state.inFlight.add(resolved);
+            toLoad.push(resolved);
+          }
+          if (readyInMemory.length) {
+            applyCachedProjects(id, expected, readyInMemory);
+          }
+          if (toLoad.length) {
+            void Promise.all(
+              toLoad.map((directory) => cache!.loadProject(directory)),
+            ).then((loaded) => {
+              if (stopped || cache!.principal !== expected) return;
+              const currentState = cacheAttemptState(id, expected);
+              for (const directory of toLoad) {
+                currentState.inFlight.delete(directory);
+                currentState.attempted.add(directory);
+              }
+              const present = loaded.filter((item): item is CachedProject =>
+                !!item
+              );
+              if (present.length) applyCachedProjects(id, expected, present);
+            }, () => {
+              if (cache!.principal !== expected) return;
+              const currentState = cacheAttemptState(id, expected);
+              for (const directory of toLoad) {
+                currentState.inFlight.delete(directory);
+              }
+            });
+          }
+          // Prune ONLY session requests whose directory resolved; keep
+          // unresolved entries queued until learnSessions resolves them.
+          drainRequestedCacheSessions(id);
         });
       }
     }
@@ -1227,10 +1437,18 @@ export function createServerResources(o: {
     if (!cache || !expected || !cache.roster) return;
     const conn = sidecars.connection(id);
     const state = cacheAttemptState(id, expected);
-    const directories = selectWarmProjectDirectories(
-      cache.roster,
-      state.attempted,
-    );
+    const done = new Set<string>();
+    for (const dir of state.attempted) {
+      const mem = cache.project(dir);
+      if (
+        !mem ||
+        !shouldApplyCachedProject(mem, state.applied, state.appliedTasks)
+      ) {
+        done.add(dir);
+      }
+    }
+    for (const dir of state.inFlight) done.add(dir);
+    const directories = selectWarmProjectDirectories(cache.roster, done);
     if (!directories.length) return;
     void cache.warmProjects(
       directories,
@@ -1338,12 +1556,19 @@ export function createServerResources(o: {
   };
   const persistProjectOpenedSessions = (id: string, directory: string) => {
     const model = inboxes.get(id);
-    if (!model?.state.ready) return;
     const cache = localCaches.get(id);
     const expected = cache?.principal;
-    if (stopped || !cache || !expected) return;
+    if (stopped || !model || !cache || !expected) return;
     const owner = projectOwner(id);
     const resolved = owner.resolve(directory);
+    if (
+      !canPersistProjectOpenedSessions({
+        ready: model.state.ready,
+        hasLiveScope: model.hasLiveTaskScope
+          ? model.hasLiveTaskScope(resolved)
+          : true,
+      })
+    ) return;
     const scopes = new Set([directory, resolved, ...owner.scopes(resolved)]);
     const tasks = (model.projectTasks(resolved) ?? model.state.inbox.tasks)
       .filter((task) => scopes.has(task.directory));
@@ -1354,25 +1579,22 @@ export function createServerResources(o: {
       entry: (sessionID) => o.index.getMetadata(id, sessionID),
       record: (sessionID) => sessionFacts.get(id, sessionID),
     });
-    const current = cache.project(resolved)?.openedSessions;
-    if (
-      current &&
-      Object.keys(current).length === Object.keys(openedSessions).length &&
-      Object.entries(openedSessions).every(([key, value]) =>
-        current[key] === value
-      )
-    ) return;
     const summary = model.state.inbox.summaries?.[resolved];
-    void cache.loadProject(resolved).then((loaded) => {
-      if (stopped || cache.principal !== expected) return;
-      const existing = cache.project(resolved) ?? loaded;
-      return cache.saveProject(
-        patchCachedProject(
-          resolved,
-          existing,
-          { openedSessions },
-          summary ? projectScopesKey(summary) : resolved,
-        ),
+    void cache.updateProject(resolved, (existing) => {
+      if (stopped || cache.principal !== expected) return undefined;
+      const current = existing?.openedSessions;
+      if (
+        current &&
+        Object.keys(current).length === Object.keys(openedSessions).length &&
+        Object.entries(openedSessions).every(([key, value]) =>
+          current[key] === value
+        )
+      ) return undefined;
+      return patchCachedProject(
+        resolved,
+        existing,
+        { openedSessions },
+        summary ? projectScopesKey(summary) : resolved,
       );
     }).catch(() => {});
   };
@@ -1408,15 +1630,18 @@ export function createServerResources(o: {
       // The snapshot carries every task of its view's directory; scheduling
       // must not re-read what was just delivered.
       const summaries = snapshot.inbox.summaries ?? {};
+      const covered = resolveSnapshotDeliveredDirectory({
+        taskDirectory: snapshot.taskDirectory,
+        epoch: snapshot.epoch,
+        viewDirectoryEpoch: conn.viewDirectoryEpoch ?? conn.viewEpoch,
+        viewDirectory: conn.viewDirectory,
+      });
       hydrator(id).deliver(
         summaries,
         deliveredProjectTasks({
           summaries,
           tasks: snapshot.inbox.tasks,
-          covered: snapshot.epoch !== undefined &&
-              snapshot.epoch >= (conn.viewDirectoryEpoch ?? conn.viewEpoch)
-            ? conn.viewDirectory
-            : undefined,
+          covered,
         }),
       );
     }
@@ -1789,9 +2014,8 @@ export function createServerResources(o: {
               learnSessions(id, items.map(listedSession), "live");
               const targetDir = projectOwner(id).resolve(directory);
               const summary = inbox(id).state.inbox.summaries?.[targetDir];
-              void cache.loadProject(targetDir).then((loaded) => {
-                if (stopped || cache.principal !== expected) return;
-                const existing = cache.project(targetDir) ?? loaded;
+              void cache.updateProject(targetDir, (existing) => {
+                if (stopped || cache.principal !== expected) return undefined;
                 const limit = Math.max(
                   existing?.recentLimit ?? 0,
                   SESSION_LIST_SIZE,
@@ -1809,25 +2033,23 @@ export function createServerResources(o: {
                     knownSessionOwners.get(id)?.get(row.id);
                   if (owner) sessionOwners[row.id] = owner;
                 }
-                return cache.saveProject(
-                  patchCachedProject(
-                    targetDir,
-                    existing,
-                    {
-                      recentSessions,
-                      ...(Object.keys(sessionOwners).length
-                        ? { sessionOwners }
-                        : {}),
-                      ...(summary
-                        ? {
-                          lastActivity: summary.lastActivity,
-                          sessionCount: summary.sessionCount,
-                          scopesKey: projectScopesKey(summary),
-                        }
-                        : {}),
-                    },
-                    summary ? projectScopesKey(summary) : targetDir,
-                  ),
+                return patchCachedProject(
+                  targetDir,
+                  existing,
+                  {
+                    recentSessions,
+                    ...(Object.keys(sessionOwners).length
+                      ? { sessionOwners }
+                      : {}),
+                    ...(summary
+                      ? {
+                        lastActivity: summary.lastActivity,
+                        sessionCount: summary.sessionCount,
+                        scopesKey: projectScopesKey(summary),
+                      }
+                      : {}),
+                  },
+                  summary ? projectScopesKey(summary) : targetDir,
                 );
               }).catch(() => {});
             },
@@ -1941,26 +2163,23 @@ export function createServerResources(o: {
           const sorted = [...tasks].sort((a, b) =>
             a.order - b.order || a.id.localeCompare(b.id)
           );
-          void cache.loadProject(resolved).then((loaded) => {
-            if (stopped || cache.principal !== expected) return;
-            const existing = cache.project(resolved) ?? loaded;
-            return cache.saveProject(
-              patchCachedProject(
-                resolved,
-                existing,
-                {
-                  tasks: sorted,
-                  ...(taskVersion !== undefined
-                    ? {
-                      taskVersion,
-                      tasksPageSize: conn.hydrationSettings.tasksPageSize,
-                      tasksComplete: true,
-                      tasksCursor: null,
-                    }
-                    : {}),
-                },
-                summary ? projectScopesKey(summary) : resolved,
-              ),
+          void cache.updateProject(resolved, (existing) => {
+            if (stopped || cache.principal !== expected) return undefined;
+            return patchCachedProject(
+              resolved,
+              existing,
+              {
+                tasks: sorted,
+                ...(taskVersion !== undefined
+                  ? {
+                    taskVersion,
+                    tasksPageSize: conn.hydrationSettings.tasksPageSize,
+                    tasksComplete: true,
+                    tasksCursor: null,
+                  }
+                  : {}),
+              },
+              summary ? projectScopesKey(summary) : resolved,
             );
           }).catch(() => {});
         },
@@ -3197,11 +3416,11 @@ export function createServerResources(o: {
       ]);
       const cached = cache?.project(resolved) ??
         cache?.project(project.directory);
-      if (!cached) {
-        ensureCachedProject(project.sidecarId, project.directory);
-        if (resolved !== project.directory) {
-          ensureCachedProject(project.sidecarId, resolved);
-        }
+      ensureCachedProject(project.sidecarId, project.directory, {
+        deferNotify: true,
+      });
+      if (resolved !== project.directory) {
+        ensureCachedProject(project.sidecarId, resolved, { deferNotify: true });
       }
       const inboxModel = inboxes.get(project.sidecarId);
       const projectTaskSource = inboxModel?.projectTasks(resolved) ??
@@ -3264,17 +3483,27 @@ export function createServerResources(o: {
     cachedSessionPreview(target) {
       const cache = localCaches.get(target.sidecarId);
       if (!cache) return undefined;
-      const liveTasks = inboxes.get(target.sidecarId)?.state.inbox.tasks ?? [];
+      const owner = projectOwner(target.sidecarId);
+      const inboxModel = inboxes.get(target.sidecarId);
+      const liveTasks = inboxModel?.allTasks?.() ??
+        inboxModel?.state.inbox.tasks ?? [];
       const preview = selectCachedSessionPreview(
         cache.loadedProjects(),
         target.sessionID,
         liveTasks,
         target.rootID,
+        (sessionID) => sessionFacts.get(target.sidecarId, sessionID),
+        (directory) => owner.resolve(directory),
       );
       if (!preview) {
-        ensureCachedSession(target.sidecarId, target);
+        ensureCachedSession(target.sidecarId, target, { deferNotify: true });
         return undefined;
       }
+      ensureCachedProject(
+        target.sidecarId,
+        preview.cachedDirectory ?? preview.destination.directory,
+        { deferNotify: true },
+      );
       return {
         selection: {
           ...target,

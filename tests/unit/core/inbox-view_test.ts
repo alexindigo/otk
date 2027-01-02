@@ -323,3 +323,79 @@ test("2.468a: InboxFeature.get includes an existing selected session even before
     await db.close();
   }
 });
+
+test("2.471: openInboxView baseline emits canonical taskDirectory when scoped and null when unscoped", async () => {
+  const db = new OtkDb(await fixture(), [
+    projectsMigrations,
+    projectTemplatesMigrations,
+    tasksMigrations,
+    seenMigrations,
+    finishesMigrations,
+  ], { busyms: 5000 });
+  const stores = {
+    projects: new Projects(db),
+    templates: new ProjectTemplates(db),
+    tasks: new Tasks(db),
+    seen: new Seen(db),
+    finishes: new Finishes(db),
+  };
+  stores.projects.add("alice", "/p");
+  await stores.tasks.create("/p", "Task One", ["s-1"]);
+  const index = new IndexStore();
+  index.upsertMetadata(metadata("s-1"));
+  const feature = new InboxFeature(
+    stores,
+    index,
+    "alice",
+    () => Promise.resolve([]),
+  );
+  let scope: import("@otk/protocol").ViewLease = {
+    epoch: 1,
+    crumbs: [],
+    rows: [],
+  };
+  const source = feature.open(() => scope, "conn-1", () => new Set());
+  try {
+    // 1. Unscoped view emits taskDirectory: null and tasks: [].
+    const unscoped = await source.snapshot?.(new AbortController().signal);
+    assertEquals(unscoped?.t, "inbox.snapshot");
+    if (unscoped?.t === "inbox.snapshot") {
+      assertEquals(unscoped.epoch, 1);
+      assertEquals(unscoped.taskDirectory, null);
+      assertEquals(unscoped.inbox.tasks, []);
+    }
+    const wireUnscoped: string[] = [];
+    await source.inboxSnapshot?.(new AbortController().signal, (segments) => {
+      wireUnscoped.push(segments.join(""));
+    });
+    assertEquals(wireUnscoped.length, 1);
+    const parsedUnscoped = JSON.parse(wireUnscoped[0]);
+    assertEquals(parsedUnscoped.taskDirectory, null);
+    assertEquals(parsedUnscoped.inbox.tasks, []);
+
+    // 2. Scoped view emits canonical leaf taskDirectory and project tasks.
+    scope = { epoch: 2, directory: "/p", crumbs: [], rows: [] };
+    const scoped = await source.snapshot?.(new AbortController().signal);
+    assertEquals(scoped?.t, "inbox.snapshot");
+    if (scoped?.t === "inbox.snapshot") {
+      assertEquals(scoped.epoch, 2);
+      assertEquals(scoped.taskDirectory, "/p");
+      assertEquals(scoped.inbox.tasks.map((task) => task.name), ["Task One"]);
+    }
+    const wireScoped: string[] = [];
+    await source.inboxSnapshot?.(new AbortController().signal, (segments) => {
+      wireScoped.push(segments.join(""));
+    });
+    assertEquals(wireScoped.length, 1);
+    const parsedScoped = JSON.parse(wireScoped[0]);
+    assertEquals(parsedScoped.taskDirectory, "/p");
+    assertEquals(
+      parsedScoped.inbox.tasks.map((task: { name: string }) => task.name),
+      ["Task One"],
+    );
+  } finally {
+    source.close?.();
+    feature.close();
+    await db.close();
+  }
+});

@@ -451,6 +451,10 @@ export interface TaskProjectionReceipt {
 }
 export interface InboxBaseline extends InboxVersion {
   epoch?: number;
+  /** Canonical directory whose complete task set `inbox.tasks` carries;
+   * `null` for an explicitly unscoped view snapshot (`tasks: []`);
+   * omitted on full connection-wide `inbox.get` baselines. */
+  taskDirectory?: string | null;
   inbox: InboxSnapshot;
   summaryRevision?: number;
   taskRevision?: number;

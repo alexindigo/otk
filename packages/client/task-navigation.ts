@@ -446,13 +446,16 @@ export function resolveActiveTaskPath(input: {
   routeID?: string;
   opened: ReadonlyMap<string, OpenedMark>;
   hasTask: boolean;
+  locationKind?: TaskLocation["kind"];
   parentOf(id: string): string | undefined;
 }): TrailCrumb[] {
-  const { activePath, routeID, opened, hasTask, parentOf } = input;
+  const { activePath, routeID, opened, hasTask, locationKind, parentOf } =
+    input;
   const filtered = hasTask
     ? activePath.filter(({ id }) => id === routeID || opened.has(id))
     : [...activePath];
-  if (!hasTask || !routeID || filtered.some(({ id }) => id === routeID)) {
+  const includeRoute = hasTask || locationKind === "discovered";
+  if (!includeRoute || !routeID || filtered.some(({ id }) => id === routeID)) {
     return filtered;
   }
   const ancestors = sessionAncestors(
@@ -462,7 +465,10 @@ export function resolveActiveTaskPath(input: {
   const chain: TrailCrumb[] = [];
   for (let depth = 0; depth < ancestors.length; depth++) {
     const id = ancestors[depth];
-    if (opened.has(id) && !filtered.some((item) => item.id === id)) {
+    if (
+      (!hasTask || opened.has(id)) &&
+      !filtered.some((item) => item.id === id)
+    ) {
       chain.push({
         id,
         kind: depth > 0 ? "helper" : "member",
@@ -643,6 +649,7 @@ export function createTaskNavigation(
       routeID,
       opened,
       hasTask: !!task,
+      locationKind: location.kind,
       parentOf: parentOfMetadata,
     });
     const pathSlot = path[0]?.id;

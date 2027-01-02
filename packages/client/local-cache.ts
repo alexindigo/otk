@@ -145,6 +145,38 @@ export interface CachedProject {
 export interface CachedProjectPreview {
   sessionID: string;
   destination: TaskDestination;
+  /** Canonical directory key of the matched CachedProject (may differ from
+   * `destination.directory` when a task or session lives in a worktree). */
+  cachedDirectory?: string;
+}
+
+/** True when a CachedProject carries authoritative task inventory (not merely a
+ * taskless placeholder written by recentSessions or openedSessions). */
+export function hasCachedProjectTasks(
+  cached: CachedProject | undefined,
+): boolean {
+  return Boolean(
+    cached &&
+      (cached.tasks.length > 0 || cached.tasksComplete ||
+        cached.taskVersion >= 0),
+  );
+}
+
+/** Strict placement gate for cached session previews: require complete ancestry
+ * in both assigned-task and unassigned-legacy branches so unresolved helpers or
+ * taskless placeholders are never misclassified as Discovered. */
+export function isProvenCachedSessionPreview(
+  preview: CachedProjectPreview | undefined,
+  sessionID: string,
+  hasTaskInventory: boolean,
+): boolean {
+  if (!preview || preview.sessionID !== sessionID) return false;
+  const { hierarchy, task } = preview.destination;
+  if (hierarchy.ancestry !== "complete") return false;
+  if (hierarchy.membership?.kind === "assigned" && task !== undefined) {
+    return true;
+  }
+  return hasTaskInventory && hierarchy.membership?.kind === "unassigned";
 }
 
 /** Pick the best cached session + TaskDestination preview for an instant project
@@ -194,7 +226,30 @@ export function selectCachedProjectPreview(
       directory: s.directory,
       parentID: s.parentID,
     }));
-    if (!allSessions.has(sessionID)) {
+    const seenEntries = new Set(entries.map((entry) => entry.id));
+    // Seed missing open-task roots so helpers of cached task roots resolve
+    // with complete ancestry even when the root itself is absent from recentSessions.
+    for (const openTask of openTasks) {
+      for (const rootSessionID of openTask.sessions) {
+        if (!seenEntries.has(rootSessionID)) {
+          seenEntries.add(rootSessionID);
+          entries.push({
+            id: rootSessionID,
+            directory: openTask.directory,
+            parentID: undefined,
+          });
+        }
+      }
+      if (openTask.reopenSession && !seenEntries.has(openTask.reopenSession)) {
+        seenEntries.add(openTask.reopenSession);
+        entries.push({
+          id: openTask.reopenSession,
+          directory: openTask.directory,
+          parentID: undefined,
+        });
+      }
+    }
+    if (!seenEntries.has(sessionID)) {
       entries.push({
         id: sessionID,
         directory: targetDir,
@@ -268,8 +323,33 @@ export function selectCachedSessionPreview(
   sessionID: string,
   extraTasks: readonly TaskRecord[] = [],
   rootID?: string,
+  sessionFact?: (id: string) => SessionRecord | undefined,
+  resolveDirectory?: (directory: string) => string,
 ): CachedProjectPreview | undefined {
   const candidates = [...projects];
+  const factRows: SessionStructure[] = [];
+  let unresolvedParentID: string | undefined;
+  if (sessionFact) {
+    const visited = new Set<string>();
+    let cur: string | undefined = sessionID;
+    while (cur && !visited.has(cur)) {
+      visited.add(cur);
+      const fact = sessionFact(cur);
+      if (!fact) {
+        if (cur !== sessionID) unresolvedParentID = cur;
+        break;
+      }
+      factRows.push({
+        id: fact.id,
+        directory: fact.directory,
+        ...(fact.parentID ? { parentID: fact.parentID } : {}),
+        title: fact.title,
+        timeCreated: fact.time?.created ?? 0,
+      });
+      cur = fact.parentID;
+    }
+  }
+  const inferredRootID = rootID ?? unresolvedParentID ?? factRows.at(-1)?.id;
   const containsSession = (cached: CachedProject, id: string): boolean =>
     cached.recentSessions.some((row) => row.id === id) ||
     cached.tasks.some((task) =>
@@ -279,38 +359,57 @@ export function selectCachedSessionPreview(
       rows.some((row) => row.id === id)
     );
   const matchingTasks = (directory: string) =>
-    extraTasks.filter((task) => task.directory === directory);
-  for (const cached of candidates) {
-    if (!containsSession(cached, sessionID)) continue;
+    extraTasks.filter((task) =>
+      task.directory === directory ||
+      (resolveDirectory?.(task.directory) ?? task.directory) === directory
+    );
+  const projectOwnsDirectory = (cached: CachedProject, dir: string): boolean =>
+    dir === cached.directory ||
+    (resolveDirectory?.(dir) ?? dir) === cached.directory ||
+    cached.scopesKey.split("\0").includes(dir) ||
+    cached.tasks.some((task) => task.directory === dir);
+  const tryProject = (
+    cached: CachedProject,
+    extraSessions: readonly SessionStructure[],
+  ): CachedProjectPreview | undefined => {
+    const matched = matchingTasks(cached.directory);
     const preview = selectCachedProjectPreview(
       cached,
       sessionID,
-      matchingTasks(cached.directory),
+      matched,
+      extraSessions,
     );
-    if (preview?.sessionID === sessionID) return preview;
+    const hasInventory = hasCachedProjectTasks(cached) || matched.length > 0;
+    if (!isProvenCachedSessionPreview(preview, sessionID, hasInventory)) {
+      return undefined;
+    }
+    return { ...preview!, cachedDirectory: cached.directory };
+  };
+  for (const cached of candidates) {
+    if (!containsSession(cached, sessionID)) continue;
+    const proven = tryProject(cached, factRows);
+    if (proven) return proven;
   }
-  if (rootID && rootID !== sessionID) {
+  if (inferredRootID && inferredRootID !== sessionID) {
     for (const cached of candidates) {
-      if (!containsSession(cached, rootID)) continue;
-      const synthetic: CachedProject = {
-        ...cached,
-        recentSessions: [
-          ...cached.recentSessions,
-          {
-            id: sessionID,
-            directory: cached.directory,
-            parentID: rootID,
-            title: sessionID,
-            timeCreated: 0,
-          },
-        ],
-      };
-      const preview = selectCachedProjectPreview(
-        synthetic,
-        sessionID,
-        matchingTasks(cached.directory),
-      );
-      if (preview?.sessionID === sessionID) return preview;
+      if (!containsSession(cached, inferredRootID)) continue;
+      const extraSessions: SessionStructure[] = factRows.length ? factRows : [{
+        id: sessionID,
+        directory: cached.directory,
+        parentID: inferredRootID,
+        title: sessionID,
+        timeCreated: 0,
+      }];
+      const proven = tryProject(cached, extraSessions);
+      if (proven) return proven;
+    }
+  }
+  if (factRows.length > 0) {
+    const factDir = factRows[0].directory;
+    for (const cached of candidates) {
+      if (!projectOwnsDirectory(cached, factDir)) continue;
+      const proven = tryProject(cached, factRows);
+      if (proven) return proven;
     }
   }
   return undefined;
@@ -1070,6 +1169,8 @@ export class LocalCache {
   #historyPending = false;
   #roster: CachedRoster | undefined;
   #projects = new Map<string, CachedProject>();
+  #projectReads = new Map<string, Promise<CachedProject | undefined>>();
+  #projectWrites = new Map<string, Promise<void>>();
   #catalogs = new Map<string, CachedDisplayCatalog>();
   #transcripts = new Map<string, CachedTranscript>();
   #reads = new Map<string, Promise<CachedTranscript | undefined>>();
@@ -1135,6 +1236,8 @@ export class LocalCache {
     if (switched) {
       this.#roster = undefined;
       this.#projects.clear();
+      this.#projectReads = new Map();
+      this.#projectWrites = new Map();
       this.#catalogs.clear();
       this.#transcripts = new Map();
       this.#reads = new Map();
@@ -1155,13 +1258,15 @@ export class LocalCache {
   }
 
   async loadRoster(): Promise<CachedRoster | undefined> {
-    if (!this.#principal) return undefined;
+    const principal = this.#principal;
+    if (!principal) return undefined;
     const value = await this.#storage.get<CachedRoster>("sidebar", [
       this.serverOrigin,
-      this.#principal,
+      principal,
       "roster",
       "main",
     ]);
+    if (this.#principal !== principal) return undefined;
     if (value) this.#roster = value;
     return value;
   }
@@ -1169,7 +1274,8 @@ export class LocalCache {
   async saveRoster(
     roster: Omit<CachedRoster, "savedAt"> & { savedAt?: number },
   ): Promise<void> {
-    if (!this.#principal) return;
+    const principal = this.#principal;
+    if (!principal) return;
     const incoming: CachedRoster = {
       ...roster,
       savedAt: roster.savedAt ?? this.#now(),
@@ -1180,29 +1286,49 @@ export class LocalCache {
     this.#roster = next;
     await this.#storage.put(
       "sidebar",
-      [this.serverOrigin, this.#principal, "roster", "main"],
+      [this.serverOrigin, principal, "roster", "main"],
       next,
     );
   }
 
   async loadProject(directory: string): Promise<CachedProject | undefined> {
-    if (!this.#principal) return undefined;
+    const principal = this.#principal;
+    if (!principal) return undefined;
     const hit = this.#projects.get(directory);
     if (hit) return hit;
-    const value = await this.#storage.get<CachedProject>("sidebar", [
-      this.serverOrigin,
-      this.#principal,
-      "project",
-      directory,
-    ]);
-    if (value) this.#projects.set(directory, value);
-    return value;
+    const reads = this.#projectReads;
+    let reading = reads.get(directory);
+    if (!reading) {
+      reading = this.#storage.get<CachedProject>("sidebar", [
+        this.serverOrigin,
+        principal,
+        "project",
+        directory,
+      ]).then((value) => {
+        if (
+          this.#principal !== principal ||
+          reads !== this.#projectReads ||
+          reads.get(directory) !== reading
+        ) {
+          return undefined;
+        }
+        const current = this.#projects.get(directory);
+        if (current) return current;
+        if (value) this.#projects.set(directory, value);
+        return value;
+      }).finally(() => {
+        if (reads.get(directory) === reading) reads.delete(directory);
+      });
+      reads.set(directory, reading);
+    }
+    return await reading;
   }
 
   async saveProject(
     project: Omit<CachedProject, "savedAt"> & { savedAt?: number },
   ): Promise<void> {
-    if (!this.#principal) return;
+    const principal = this.#principal;
+    if (!principal) return;
     const incoming: CachedProject = {
       ...project,
       savedAt: project.savedAt ?? this.#now(),
@@ -1213,20 +1339,82 @@ export class LocalCache {
     this.#projects.set(project.directory, next);
     await this.#storage.put(
       "sidebar",
-      [this.serverOrigin, this.#principal, "project", project.directory],
+      [this.serverOrigin, principal, "project", project.directory],
       next,
     );
   }
 
+  /** Serialize per-directory read-modify-write mutations so concurrent writers
+   * (tasks, recentSessions, taskSessions, openedSessions) never clobber sibling fields. */
+  async updateProject(
+    directory: string,
+    mutate: (
+      existing: CachedProject | undefined,
+    ) => (Omit<CachedProject, "savedAt"> & { savedAt?: number }) | undefined,
+  ): Promise<CachedProject | undefined> {
+    const principal = this.#principal;
+    if (!principal) return undefined;
+    const writes = this.#projectWrites;
+    const previous = writes.get(directory) ?? Promise.resolve();
+    let result: CachedProject | undefined;
+    const task = previous.catch(() => {}).then(async () => {
+      if (this.#principal !== principal || writes !== this.#projectWrites) {
+        return;
+      }
+      const existing = this.#projects.get(directory) ??
+        await this.loadProject(directory);
+      if (this.#principal !== principal || writes !== this.#projectWrites) {
+        return;
+      }
+      const next = mutate(existing);
+      if (!next) return;
+      await this.saveProject(next);
+      if (this.#principal !== principal || writes !== this.#projectWrites) {
+        return;
+      }
+      result = this.#projects.get(directory);
+    });
+    const tracked = task.then(() => {}, () => {});
+    writes.set(directory, tracked);
+    try {
+      await task;
+    } finally {
+      if (writes.get(directory) === tracked) writes.delete(directory);
+    }
+    return result;
+  }
+
   async deleteProject(directory: string): Promise<void> {
-    if (!this.#principal || this.#historyPending) return;
-    this.#projects.delete(directory);
-    await this.#storage.del("sidebar", [
-      this.serverOrigin,
-      this.#principal,
-      "project",
-      directory,
-    ]);
+    const principal = this.#principal;
+    if (!principal || this.#historyPending) return;
+    const writes = this.#projectWrites;
+    const previous = writes.get(directory) ?? Promise.resolve();
+    const task = previous.catch(() => {}).then(async () => {
+      if (
+        this.#principal !== principal ||
+        writes !== this.#projectWrites ||
+        this.#historyPending
+      ) return;
+      this.#projectReads.delete(directory);
+      this.#projects.delete(directory);
+      await this.#storage.del("sidebar", [
+        this.serverOrigin,
+        principal,
+        "project",
+        directory,
+      ]);
+      if (this.#principal === principal && writes === this.#projectWrites) {
+        this.#projectReads.delete(directory);
+        this.#projects.delete(directory);
+      }
+    });
+    const tracked = task.then(() => {}, () => {});
+    writes.set(directory, tracked);
+    try {
+      await task;
+    } finally {
+      if (writes.get(directory) === tracked) writes.delete(directory);
+    }
   }
 
   #catalogMapKey(target: string, directory: string): string {
@@ -1460,7 +1648,11 @@ export class LocalCache {
     if (!principal || !idle()) return;
     for (const directory of directories) {
       if (this.#principal !== principal || !idle()) return;
-      if (this.#projects.has(directory)) continue;
+      const existing = this.#projects.get(directory);
+      if (existing) {
+        onProject?.(existing);
+        continue;
+      }
       const loaded = await this.loadProject(directory);
       if (this.#principal !== principal) return;
       if (loaded) onProject?.(loaded);
@@ -1546,6 +1738,8 @@ export class LocalCache {
   }
 
   close(): void {
+    this.#projectReads = new Map();
+    this.#projectWrites = new Map();
     this.#storage.close?.();
   }
 }

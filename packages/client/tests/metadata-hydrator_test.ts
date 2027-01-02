@@ -1064,3 +1064,206 @@ Deno.test("planNextHydrationStep schedules lightweight project-tasks before heav
     },
   );
 });
+
+Deno.test("2.471: MetadataHydrator commits via updateProject without clobbering sibling fields, respects delivered/taskVersion drift, and resets completely across principal switches", async () => {
+  const storage = createMemoryCacheStorage();
+  const cache = new LocalCache("http://localhost:1598", {
+    storage,
+    principalStore: fakePrincipalStore(),
+    now: () => 100,
+  });
+  cache.setPrincipal("A");
+
+  // 1. Slow partial project-tasks RPC neither clobbers sibling openedSessions nor overwrites
+  // fresher deliver() (tasksComplete: true) or advances across summary.taskVersion drift.
+  let tasksGate: PromiseWithResolvers<TaskRecord[]> | undefined = Promise
+    .withResolvers<TaskRecord[]>();
+  let tasksStarted = Promise.withResolvers<void>();
+  const deliveredCallbacks: string[] = [];
+  const rpcCalls: string[] = [];
+  let sessionsRejectGate: PromiseWithResolvers<SessionListPage> | undefined;
+  const sessionsStarted = Promise.withResolvers<void>();
+  const rpc: HydrationRpc = {
+    taskSessions: () => Promise.resolve([]),
+    projectSessions: (dir, _limit, signal) => {
+      rpcCalls.push(`projectSessions:${dir}`);
+      if (sessionsRejectGate) {
+        const gate = sessionsRejectGate;
+        sessionsRejectGate = undefined;
+        sessionsStarted?.resolve();
+        return new Promise<SessionListPage>((resolve, reject) => {
+          signal.addEventListener("abort", () => {
+            reject(
+              new RequestFailure({
+                code: "provider-auth",
+                retry: "none",
+                diagnosticID: "stale-auth",
+              }),
+            );
+          }, { once: true });
+          gate.promise.then(resolve, reject);
+        });
+      }
+      return Promise.resolve(listPage([]));
+    },
+    projectTasks: (dir) => {
+      rpcCalls.push(`projectTasks:${dir}`);
+      if (tasksGate) {
+        const gate = tasksGate;
+        tasksGate = undefined;
+        tasksStarted.resolve();
+        return gate.promise;
+      }
+      return Promise.resolve([]);
+    },
+  };
+  const hydrator = new MetadataHydrator({
+    cache,
+    rpc,
+    settings: { recentSessionsPerProject: 10, tasksPageSize: 2 },
+    onProjectTasks: (dir, tasks) => {
+      deliveredCallbacks.push(`${dir}:${tasks.map((t) => t.id).join(",")}`);
+    },
+  });
+  const s1 = summary("/p", {
+    taskVersion: 1,
+    lastActivity: 100,
+    sessionCount: 1,
+  });
+  const tLive: TaskRecord = {
+    id: "t-live",
+    directory: "/p",
+    name: "Live",
+    order: 0,
+    sessions: ["s-live"],
+  };
+  const tStale: TaskRecord = {
+    id: "t-stale",
+    directory: "/p",
+    name: "Stale",
+    order: 0,
+    sessions: ["s-stale"],
+  };
+  const firstTasksGate = tasksGate;
+  hydrator.sync({
+    currentDirectory: "/p",
+    summaries: { "/p": s1 },
+    tasks: [],
+  });
+  await tasksStarted.promise;
+  // Concurrent sibling openedSessions write + fresher delivered snapshot arrive while tasks.list is in flight.
+  await cache.updateProject(
+    "/p",
+    (existing) =>
+      existing
+        ? { ...existing, openedSessions: { "s-live": 50 } }
+        : cachedProject("/p", {
+          tasks: [],
+          taskVersion: -1,
+          tasksComplete: false,
+          openedSessions: { "s-live": 50 },
+        }),
+  );
+  hydrator.deliver({ "/p": s1 }, [{
+    directory: "/p",
+    taskVersion: 1,
+    tasks: [tLive],
+  }]);
+  firstTasksGate.resolve([tStale, { ...tStale, id: "t-stale-2", order: 1 }]);
+  await hydrator.drain();
+  // Sibling openedSessions AND fresher delivered task survive; stale partial RPC did not fire callback.
+  assertEquals(cache.project("/p")?.openedSessions, { "s-live": 50 });
+  assertEquals(cache.project("/p")?.tasks.map((t) => t.id), ["t-live"]);
+  assertEquals(cache.project("/p")?.tasksComplete, true);
+  assertEquals(deliveredCallbacks, []);
+
+  // 2. taskVersion drift during in-flight project-tasks RPC aborts commit.
+  const driftGate = Promise.withResolvers<TaskRecord[]>();
+  tasksGate = driftGate;
+  tasksStarted = Promise.withResolvers<void>();
+  const s2 = summary("/q", { taskVersion: 1 });
+  hydrator.sync({
+    currentDirectory: "/q",
+    summaries: { "/q": s2 },
+    tasks: [],
+  });
+  await tasksStarted.promise;
+  hydrator.sync({
+    currentDirectory: "/q",
+    summaries: { "/q": summary("/q", { taskVersion: 2 }) },
+    tasks: [],
+  });
+  driftGate.resolve([tStale]);
+  await hydrator.drain();
+  assertEquals(cache.project("/q")?.tasks, []);
+  assertEquals(cache.project("/q")?.taskVersion, 2);
+
+  // 3. cache.setPrincipal("B"); hydrator.reset(); hydrator.setSettings(...)
+  // issues ZERO RPCs and ZERO writes before principal B calls sync().
+  rpcCalls.length = 0;
+  cache.setPrincipal("B");
+  hydrator.reset();
+  hydrator.setSettings({ recentSessionsPerProject: 20, tasksPageSize: 50 });
+  await hydrator.drain();
+  assertEquals(rpcCalls, []);
+  assertEquals(cache.loadedProjects(), []);
+
+  // 4. Principal switch + reset() during in-flight project-sessions RPC aborts old controller
+  // and an old-principal auth rejection NEVER sets #authBlockedSessions for principal C.
+  sessionsRejectGate = Promise.withResolvers<SessionListPage>();
+  const bSummaries = {
+    "/curB": summary("/curB", { taskVersion: 0 }),
+    "/otherB": summary("/otherB", {
+      taskVersion: 0,
+      lastActivity: 500,
+      sessionCount: 2,
+    }),
+  };
+  hydrator.deliver(
+    bSummaries,
+    deliveredProjectTasks({
+      summaries: bSummaries,
+      tasks: [],
+      covered: "/curB",
+    }),
+  );
+  hydrator.sync({
+    currentDirectory: "/curB",
+    summaries: bSummaries,
+    tasks: [],
+  });
+  await sessionsStarted.promise;
+  cache.setPrincipal("C");
+  hydrator.reset();
+  await Promise.resolve();
+  await Promise.resolve();
+  // Now principal C syncs and MUST be able to hydrate project-sessions (not auth-blocked!).
+  rpcCalls.length = 0;
+  const cSummaries = {
+    "/curC": summary("/curC", { taskVersion: 0 }),
+    "/otherC": summary("/otherC", {
+      taskVersion: 0,
+      lastActivity: 500,
+      sessionCount: 2,
+    }),
+  };
+  hydrator.deliver(
+    cSummaries,
+    deliveredProjectTasks({
+      summaries: cSummaries,
+      tasks: [],
+      covered: "/curC",
+    }),
+  );
+  hydrator.sync({
+    currentDirectory: "/curC",
+    summaries: cSummaries,
+    tasks: [],
+  });
+  await hydrator.drain();
+  assertEquals(
+    rpcCalls.includes("projectSessions:/otherC"),
+    true,
+  );
+  hydrator.stop();
+});

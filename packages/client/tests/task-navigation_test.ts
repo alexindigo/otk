@@ -589,3 +589,98 @@ Deno.test("forked child session stays under its parent session in the task crumb
     replica.stop();
   }
 });
+
+Deno.test("2.471: resolveActiveTaskPath and createTaskNavigation synthesize offline discovered crumbs without changing project/omitted behavior", () => {
+  const parents = new Map<string, string>([
+    ["legacy-child", "legacy-root"],
+  ]);
+  const parentOf = (id: string) => parents.get(id);
+
+  // Omitted or "project" locationKind preserves existing hasTask: false behavior (no synthetic crumb).
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "legacy-root",
+      opened: new Map(),
+      hasTask: false,
+      parentOf,
+    }),
+    [],
+  );
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "legacy-root",
+      opened: new Map(),
+      hasTask: false,
+      locationKind: "project",
+      parentOf,
+    }),
+    [],
+  );
+
+  // Discovered offline root builds [routeID].
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "legacy-root",
+      opened: new Map(),
+      hasTask: false,
+      locationKind: "discovered",
+      parentOf,
+    }).map((c) => [c.id, c.depth, c.helper]),
+    [["legacy-root", 0, false]],
+  );
+
+  // Discovered offline child builds [parent, routeID] without requiring opened marks.
+  assertEquals(
+    resolveActiveTaskPath({
+      activePath: [],
+      routeID: "legacy-child",
+      opened: new Map(),
+      hasTask: false,
+      locationKind: "discovered",
+      parentOf,
+    }).map((c) => [c.id, c.depth, c.helper]),
+    [
+      ["legacy-root", 0, false],
+      ["legacy-child", 1, true],
+    ],
+  );
+
+  // End-to-end createTaskNavigation.current([]) in kind: "discovered" renders the legacy crumb with its record title.
+  const project = { sidecarId: "local", directory: "/proj" };
+  const replica = createEntityStateStore({ read: () => undefined });
+  try {
+    const navigation = createTaskNavigation(() => undefined, undefined, {
+      entry: () => undefined,
+      record: (_, id) =>
+        id === "legacy-root"
+          ? { title: "Legacy Root Title", directory: "/proj" }
+          : id === "legacy-child"
+          ? {
+            title: "Legacy Helper Title",
+            parentID: "legacy-root",
+            directory: "/proj",
+          }
+          : undefined,
+      entities: () => replica,
+      opened: () => new Map(),
+    });
+    navigation.accept({
+      ...project,
+      kind: "discovered",
+      member: "legacy-child",
+    });
+    const view = navigation.current([]);
+    assertEquals(
+      view.crumbs.map((c) => [c.key, c.title, c.current, c.childOfPrevious]),
+      [
+        ["legacy-root", "Legacy Root Title", false, false],
+        ["legacy-child", "Legacy Helper Title", true, true],
+      ],
+    );
+  } finally {
+    replica.stop();
+  }
+});
