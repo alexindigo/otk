@@ -76,12 +76,6 @@
 .otk-choice-frame.is-selected .otk-choice-mark-slot {
   color: var(--otk-accent);
 }
-.otk-choice-frame.is-selected .otk-choice-mark > rect {
-  fill: currentColor;
-}
-.otk-choice-mark .otk-checkbox-dot {
-  fill: var(--otk-cta-label);
-}
 .otk-choice-frame.is-selected .otk-choice-editor,
 .otk-choice-editor:focus {
   border-color: var(--otk-focus);

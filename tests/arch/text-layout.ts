@@ -36,10 +36,6 @@ const semanticLengths: Record<string, RegExp> = {
 // Individual artwork dimensions, not layout exceptions. Match the declaration
 // as well as the owner so that adding another fixed width there still fails.
 const artWidths: Record<string, Record<string, string>> = {
-  "packages/ui/components/EdgeTriangle.css": {
-    ".otk-edge-triangle svg: inline-size: calc(16*var(--otk-unit))":
-      "Edge-navigation glyph inside its independent hit target.",
-  },
   "packages/ui/components/ProjectChip.css": {
     ".otk-project-avatar: width: calc(18*var(--otk-unit))": "Avatar artwork.",
   },

@@ -263,10 +263,24 @@ export const CheckboxMarkIcon = (
   props: IconProps & { checked: boolean },
 ) => (
   <Icon size={props.size} class={props.class}>
-    <rect x="3" y="3" width="18" height="18" rx="2" />
+    <rect
+      x="3"
+      y="3"
+      width="18"
+      height="18"
+      rx="2"
+      fill={props.checked ? "currentColor" : "none"}
+    />
     <Show when={props.checked}>
       <g>
-        <circle class="otk-checkbox-dot" cx="12" cy="12" r="5" stroke="none" />
+        <circle
+          class="otk-checkbox-dot"
+          cx="12"
+          cy="12"
+          r="5"
+          fill="var(--otk-cta-label)"
+          stroke="none"
+        />
       </g>
     </Show>
   </Icon>
