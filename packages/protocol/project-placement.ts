@@ -101,3 +101,36 @@ export function archiveEntityID(
     summary.topology?.canonicalRoot ??
     summary.directory;
 }
+
+/** Shared lifecycle/attention placement for archive and project membership. */
+export function isCheckoutArchived(input: {
+  lifecycle?: Pick<ProjectSummary, "archived" | "availability" | "topology">;
+  status?: ProjectStatus | null;
+  dependencies?: number;
+  liveWork?: true;
+}): boolean {
+  return projectPlacement({
+    lifecycle: input.lifecycle,
+    status: input.status ?? "none",
+    dependencies: input.dependencies,
+    liveWork: input.liveWork,
+    inactive: false,
+    hasSessions: false,
+  }).section === "archived";
+}
+
+/** A project's own checkout plus non-archived children, or itself as fallback. */
+export function contributingProjectLeaves(
+  directory: string,
+  leaves: Iterable<string>,
+  isArchived: (leaf: string) => boolean,
+): string[] {
+  const result = new Set<string>();
+  let hasAny = false;
+  for (const leaf of leaves) {
+    hasAny = true;
+    if (leaf === directory || !isArchived(leaf)) result.add(leaf);
+  }
+  if (!hasAny) result.add(directory);
+  return [...result];
+}

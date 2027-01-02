@@ -401,7 +401,7 @@ export class InboxFeature implements FrameSource {
       directory,
       ...(this.summaries.values.get(directory)?.scopes ?? []),
     ]);
-    for (const leaf of this.summaries.leaves(directory)) {
+    for (const leaf of this.summaries.activeLeaves(directory)) {
       scopes.add(leaf);
       for (const scope of this.summaries.values.get(leaf)?.scopes ?? []) {
         scopes.add(scope);
@@ -480,7 +480,7 @@ export class InboxFeature implements FrameSource {
     if (!opened?.size) return {};
     const resolved = this.summaries.leaf(directory);
     const scopes = new Set(
-      this.summaries.values.get(resolved)?.scopes ?? [resolved],
+      this.summaries.activeScopes(resolved),
     );
     const tasks = this.activeProjectTasks(resolved);
     const taskIDs = new Set(tasks.map((task) => task.id));
@@ -709,7 +709,7 @@ export class InboxFeature implements FrameSource {
       }
     }
     const scopes = new Set(
-      this.summaries.values.get(directory)?.scopes ?? [directory],
+      this.summaries.activeScopes(directory),
     );
     const extras: string[] = [];
     for (const scope of scopes) {
@@ -1194,6 +1194,7 @@ export class InboxFeature implements FrameSource {
           this.#persistProjectStatus(directory, state, since);
         },
       },
+      () => this.#publication.listingChanged(),
     );
     const identityOwner = new ProjectIdentity(
       stores.checkouts,

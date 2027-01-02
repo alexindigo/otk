@@ -483,7 +483,7 @@ export function openInboxView(
       .filter((change) =>
         change.directory !== undefined
           ? directory !== undefined &&
-            (o.summaries.values.get(directory)?.scopes ?? [directory])
+            o.summaries.activeScopes(directory)
               .includes(change.directory)
           : true
       ).map((change) => change.value);

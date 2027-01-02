@@ -212,11 +212,33 @@ export class ProjectSummaries {
   leaf(directory: string, repoID?: string, instance?: string): string {
     return this.identity.leaf(directory, repoID, instance);
   }
-  /** All checkout leaves belonging to a project directory, matching EntityStates.#project. */
+  /** All repository checkout leaves, including archived population. */
   leaves(directory: string): readonly string[] {
     const leaves = this.#leaves.get(directory);
     if (!leaves?.size) return [this.leaf(directory)];
     return [...leaves];
+  }
+  /** Checkout leaves currently contributing to the project's attention. */
+  activeLeaves(directory: string): readonly string[] {
+    const resolved = this.leaf(directory);
+    const leaves = this.#leaves.get(resolved);
+    if (!leaves?.size) return [resolved];
+    return this.states.projectLeaves(resolved, leaves);
+  }
+  /** Exact native scopes of the contributing leaves. */
+  activeScopes(directory: string): readonly string[] {
+    const resolved = this.leaf(directory);
+    const scopes = new Set<string>([
+      resolved,
+      ...(this.values.get(resolved)?.scopes ?? []),
+    ]);
+    for (const leaf of this.activeLeaves(resolved)) {
+      scopes.add(leaf);
+      for (const scope of this.values.get(leaf)?.scopes ?? []) {
+        scopes.add(scope);
+      }
+    }
+    return [...scopes].sort();
   }
   sessionLeaf(entry: IndexMetadata): string {
     return this.leaf(entry.directory, entry.projectID, this.instance(entry.id));

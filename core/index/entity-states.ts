@@ -3,6 +3,7 @@ import {
   aggregateTransition,
   archiveEntityID,
   type ComposerLinkState,
+  contributingProjectLeaves,
   type DiscoveredRoot,
   discoveredRoot,
   type EntityCounts,
@@ -12,7 +13,7 @@ import {
   HELPER_LAMP_STATE,
   type HierarchySession,
   type IndexMetadata,
-  projectPlacement,
+  isCheckoutArchived,
   type ProjectStatus,
   type ProjectSummary,
   rollupStatus,
@@ -396,6 +397,7 @@ export class EntityStates {
       };
       persist?(directory: string, state: ProjectStatus, since: number): void;
     },
+    readonly onListingChanged?: () => void,
   ) {}
   /** Seed persisted per-user project state-since rows (pending until startup settles). */
   loadProjectStates(rows: ReadonlyMap<string, StoredProjectState>): void {
@@ -689,7 +691,7 @@ export class EntityStates {
     }
     for (const checkout of checkouts) this.#checkout(checkout, upserts);
     this.#refreshTasks(dirty, upserts, removals);
-    this.#refreshHelperProjects(projects, upserts);
+    this.#refreshProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
   }
 
@@ -763,6 +765,17 @@ export class EntityStates {
     if (upserts.length) this.publish(upserts, []);
     return this.#states.get(entityKey("project", directory))!;
   }
+  /** The same checkout membership used by project rollups and view leases. */
+  projectLeaves(
+    directory: string,
+    leaves: Iterable<string> = this.#leaves.get(directory) ?? [directory],
+  ): readonly string[] {
+    return contributingProjectLeaves(
+      directory,
+      leaves,
+      (leaf) => this.#archiveOf.has(leaf),
+    );
+  }
   /** Reconcile only the membership supplied by ProjectPrograms, not sidebar rows. */
   programs(groups: ReadonlyMap<string, readonly string[]>): void {
     const previous = this.#programProjects;
@@ -804,25 +817,44 @@ export class EntityStates {
       topology: facts.topology,
     });
     const upserts: EntityState[] = [];
-    this.#placeArchive(facts.directory, upserts);
+    if (this.#placeArchive(facts.directory, upserts)) {
+      const parents = [...this.#projectsOf.get(facts.directory) ?? []].filter(
+        (project) => project !== facts.directory,
+      );
+      this.#refreshProjects(parents, upserts);
+    }
     if (upserts.length) this.publish(upserts, []);
   }
 
   drop(directory: string): void {
     const upserts: EntityState[] = [];
-    this.#placement.delete(directory);
-    this.#placeArchive(directory, upserts);
     const removals: string[] = [];
-    for (const kind of ["checkout", "project"] as const) {
-      const key = entityKey(kind, directory);
-      if (this.#states.delete(key)) removals.push(key);
+    const memberProjects = [...this.#projectsOf.get(directory) ?? []].filter(
+      (parent) => parent !== directory,
+    );
+    for (const parent of memberProjects) {
+      const leaves = this.#leaves.get(parent);
+      if (!leaves) continue;
+      const remaining = leaves.filter((leaf) => leaf !== directory);
+      this.#leaves.set(parent, remaining.length ? remaining : [parent]);
     }
+    this.#projectsOf.delete(directory);
     for (const leaf of this.#leaves.get(directory) ?? []) {
       this.#projectsOf.get(leaf)?.delete(directory);
     }
     this.#leaves.delete(directory);
+    for (const kind of ["checkout", "project"] as const) {
+      const key = entityKey(kind, directory);
+      if (this.#states.delete(key)) removals.push(key);
+    }
     this.#forms.delete(directory);
     this.#checkoutDependencies.delete(directory);
+    this.#placement.delete(directory);
+    const archiveChanged = this.#placeArchive(directory, upserts);
+    if (memberProjects.length && !archiveChanged) {
+      this.#bumpListingRevision();
+    }
+    this.#refreshProjects(memberProjects, upserts);
     const program = this.#programOf.get(directory);
     if (program) this.#program(program, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
@@ -961,7 +993,7 @@ export class EntityStates {
       this.#checkout(checkout, upserts);
     }
     this.#refreshTasks(tasks, upserts, removals);
-    this.#refreshHelperProjects(projects, upserts);
+    this.#refreshProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
     return verdict;
   }
@@ -994,7 +1026,7 @@ export class EntityStates {
     }
     this.#checkoutOf.delete(id);
     this.#refreshTasks(tasks, upserts, removals);
-    this.#refreshHelperProjects(projects, upserts);
+    this.#refreshProjects(projects, upserts);
     if (upserts.length || removals.length) this.publish(upserts, removals);
   }
   #contribution(id: string): Contribution {
@@ -1367,7 +1399,14 @@ export class EntityStates {
     tasks: Set<string>;
     projects: Set<string>;
     archives: Set<string>;
+    listingChanged: boolean;
   };
+
+  #bumpListingRevision(): void {
+    this.#listingRevision++;
+    if (this.#packet) this.#packet.listingChanged = true;
+    else this.onListingChanged?.();
+  }
 
   /** Derive task rosters, foreign helper rollups and archives once per publication packet. */
   publicationPacket(apply: () => void): void {
@@ -1375,20 +1414,22 @@ export class EntityStates {
       apply();
       return;
     }
-    const { tasks, projects, archives } = this.#packet = {
+    const packet = this.#packet = {
       tasks: new Set<string>(),
       projects: new Set<string>(),
       archives: new Set<string>(),
+      listingChanged: false,
     };
     try {
       apply();
     } finally {
       this.#packet = undefined;
       const upserts: EntityState[] = [], removals: string[] = [];
-      this.#refreshTasks(tasks, upserts, removals);
-      this.#refreshHelperProjects(projects, upserts);
-      this.#refreshArchives(archives, upserts);
+      this.#refreshTasks(packet.tasks, upserts, removals);
+      this.#refreshProjects(packet.projects, upserts);
+      this.#refreshArchives(packet.archives, upserts);
       if (upserts.length || removals.length) this.publish(upserts, removals);
+      if (packet.listingChanged) this.onListingChanged?.();
     }
   }
 
@@ -1408,7 +1449,7 @@ export class EntityStates {
         this.#members.delete(id);
         if (this.#states.delete(key)) {
           removals.push(key);
-          if (discovered) this.#listingRevision++;
+          if (discovered) this.#bumpListingRevision();
         }
         this.#taskTallies.delete(id);
         this.#taskRosters.delete(id);
@@ -1426,7 +1467,7 @@ export class EntityStates {
             members: this.#members.get(id)!.size,
             roster,
           };
-          if (!this.#states.has(key)) this.#listingRevision++;
+          if (!this.#states.has(key)) this.#bumpListingRevision();
         } else {
           value.helpers = this.#taskRosters.get(id)?.result() ??
             emptyTaskHelpers;
@@ -1682,7 +1723,7 @@ export class EntityStates {
     else tasks.delete(task);
     if (tasks.size) this.#listed.set(checkout, tasks);
     else this.#listed.delete(checkout);
-    if (!!before !== !!count) this.#listingRevision++;
+    if (!!before !== !!count) this.#bumpListingRevision();
   }
   #checkout(directory: string, upserts: EntityState[]): void {
     const value = this.#aggregate(
@@ -1753,7 +1794,7 @@ export class EntityStates {
       projects.add(active);
     }
   }
-  #refreshHelperProjects(projects: Set<string>, upserts: EntityState[]): void {
+  #refreshProjects(projects: Iterable<string>, upserts: EntityState[]): void {
     for (const directory of projects) {
       if (this.#packet) this.#packet.projects.add(directory);
       else if (this.#leaves.has(directory)) this.#project(directory, upserts);
@@ -1790,7 +1831,7 @@ export class EntityStates {
     return false;
   }
   #project(directory: string, upserts: EntityState[]): void {
-    const leaves = this.#leaves.get(directory) ?? [directory];
+    const leaves = this.projectLeaves(directory);
     const { members, forms, operation, dependencies } = this.#locations(leaves);
     this.#addForeignHelperWork(directory, leaves, members);
     const value = this.#aggregate(
@@ -1837,7 +1878,7 @@ export class EntityStates {
   #program(id: string, upserts: EntityState[]): void {
     const leaves = new Set(
       this.#programProjects.get(id)!.flatMap((directory) =>
-        this.#leaves.get(directory) ?? [directory]
+        this.projectLeaves(directory)
       ),
     );
     const { members, forms, operation, dependencies } = this.#locations(leaves);
@@ -1853,21 +1894,21 @@ export class EntityStates {
   }
   /** C3 placement is shared unchanged with the client. A checkout state change
    * revisits only its old/new archive, never the session population. */
-  #placeArchive(directory: string, upserts: EntityState[]): void {
+  #placeArchive(directory: string, upserts: EntityState[]): boolean {
     const facts = this.#placement.get(directory),
       before = this.#archiveOf.get(directory);
     const state = this.#states.get(entityKey("checkout", directory));
     const next = facts &&
-        projectPlacement({
-            lifecycle: facts,
-            status: state?.state ?? "none",
-            dependencies: state?.dependencies,
-            liveWork: state?.liveWork,
-            inactive: false,
-            hasSessions: false,
-          }).section === "archived"
+        isCheckoutArchived({
+          lifecycle: facts,
+          status: state?.state ?? "none",
+          dependencies: state?.dependencies,
+          liveWork: state?.liveWork,
+        })
       ? archiveEntityID(facts)
       : undefined;
+    const changed = before !== next;
+    if (changed) this.#bumpListingRevision();
     if (before && before !== next) {
       const leaves = this.#archiveLeaves.get(before);
       leaves?.delete(directory);
@@ -1883,12 +1924,13 @@ export class EntityStates {
     if (this.#packet) {
       if (before) this.#packet.archives.add(before);
       if (next) this.#packet.archives.add(next);
-      return;
+      return changed;
     }
     const affected = new Set<string>();
     if (before) affected.add(before);
     if (next) affected.add(next);
     this.#refreshArchives(affected, upserts);
+    return changed;
   }
   #refreshArchives(archives: Iterable<string>, upserts: EntityState[]): void {
     for (const id of archives) {

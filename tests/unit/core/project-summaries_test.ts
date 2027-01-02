@@ -880,6 +880,82 @@ Deno.test("a removed self-claimed checkout is summarized under its repository's 
   assertEquals(owner.values.has("otk:unknown-repository"), false);
 });
 
+Deno.test("active leaves and scopes exclude archived finishes without changing repository population", () => {
+  const owner = new ProjectSummaries(() => ({ seen: 0, finish: 0 }), () => {});
+  owner.seed(
+    ["/wakaba", "/wakaba.goodies-look", "/wakaba.home-domains-look"].map((
+      directory,
+    ) => ({
+      directory,
+      hasSessions: true,
+      sessionCount: 2,
+      lastActivity: 1,
+      authority: "current" as const,
+      identities: [{
+        source: "native",
+        repoID: directory,
+        canonicalRoot: directory,
+        recordedRoot: directory,
+        inventory: [{ directory, kind: "checkout" as const }],
+        repository: {
+          checkout: directory,
+          root: "/wakaba",
+          present: directory !== "/wakaba.home-domains-look",
+          evidence: directory === "/wakaba.home-domains-look"
+            ? "name" as const
+            : "git" as const,
+        },
+      }],
+    })),
+  );
+  const acknowledged = {
+    repos: new Set<string>(),
+    directories: new Set<string>(),
+  };
+  owner.entry({
+    ...entry("live"),
+    projectID: "/wakaba.goodies-look",
+    directory: "/wakaba.goodies-look/src",
+    activity: { terminal: 10 },
+  }, acknowledged);
+  owner.entry({
+    ...entry("old"),
+    projectID: "/wakaba.home-domains-look",
+    directory: "/wakaba.home-domains-look",
+    activity: { terminal: 10 },
+  }, acknowledged);
+  assertEquals([...owner.activeLeaves("/wakaba")].sort(), [
+    "/wakaba",
+    "/wakaba.goodies-look",
+  ]);
+  assertEquals(owner.activeScopes("/wakaba"), [
+    "/wakaba",
+    "/wakaba.goodies-look",
+    "/wakaba.goodies-look/src",
+  ]);
+  assertEquals(owner.activeLeaves("/wakaba.home-domains-look"), [
+    "/wakaba.home-domains-look",
+  ]);
+  assertEquals([...owner.leaves("/wakaba")].sort(), [
+    "/wakaba",
+    "/wakaba.goodies-look",
+    "/wakaba.home-domains-look",
+  ]);
+  assertEquals(owner.values.get("/wakaba")?.sessionCount, 6);
+  assertEquals(owner.values.get("/wakaba")?.status, "finished");
+  assertEquals(owner.values.get("/wakaba")?.unseenCount, 1);
+  assertEquals(
+    owner.states.get(entityKey("project", "/wakaba"))?.counts.unseen,
+    1,
+  );
+  assertEquals(
+    [...owner.states.values().values()].filter((state) =>
+      state.kind === "archive"
+    ).reduce((sum, state) => sum + state.counts.unseen, 0),
+    1,
+  );
+});
+
 Deno.test("canYieldProjectionRetry bounds sliced retries before atomic fallback", function boundsProjectionRetries() {
   assertEquals(canYieldProjectionRetry(0), true);
   assertEquals(

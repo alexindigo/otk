@@ -2,7 +2,9 @@
 import { assertEquals } from "@std/assert";
 import type { ProjectStatus } from "../inbox.ts";
 import {
+  contributingProjectLeaves,
   effectiveProjectInactive,
+  isCheckoutArchived,
   projectPlacement,
 } from "../project-placement.ts";
 
@@ -20,6 +22,55 @@ const groupedClone = {
   parentDirectory: "/repo",
   group: "github.com/org/repo",
 };
+
+Deno.test("isCheckoutArchived shares placement rules, including live work and unknown repositories", () => {
+  const lifecycle = {
+    archived: true,
+    availability: "removed" as const,
+    topology: worktree,
+  };
+  assertEquals(
+    isCheckoutArchived({ lifecycle: { ...lifecycle, archived: false } }),
+    false,
+  );
+  for (const status of ["none", "finished"] as const) {
+    assertEquals(isCheckoutArchived({ lifecycle, status }), true);
+  }
+  for (const status of ["working", "blocked", "dependencies"] as const) {
+    assertEquals(isCheckoutArchived({ lifecycle, status }), false);
+  }
+  assertEquals(isCheckoutArchived({ lifecycle, dependencies: 1 }), false);
+  assertEquals(isCheckoutArchived({ lifecycle, liveWork: true }), false);
+  assertEquals(
+    isCheckoutArchived({
+      lifecycle: {
+        ...lifecycle,
+        topology: { ...worktree, canonicalRoot: "otk:unknown-repository" },
+      },
+      status: "working",
+    }),
+    true,
+  );
+});
+
+Deno.test("contributingProjectLeaves preserves self, filters children, deduplicates and falls back only for an empty inventory", () => {
+  const archived = (leaf: string) => leaf === "/old";
+  assertEquals(contributingProjectLeaves("/repo", [], archived), ["/repo"]);
+  assertEquals(
+    contributingProjectLeaves(
+      "/repo",
+      ["/repo", "/live", "/old", "/live"],
+      archived,
+    ),
+    ["/repo", "/live"],
+  );
+  assertEquals(contributingProjectLeaves("/old", ["/old"], archived), ["/old"]);
+  assertEquals(
+    contributingProjectLeaves("/repo", ["/live", "/old"], archived),
+    ["/live"],
+  );
+  assertEquals(contributingProjectLeaves("/repo", ["/old"], archived), []);
+});
 
 Deno.test("effectiveProjectInactive resolves root, worktree, and remote-grouped clone policies", () => {
   // Root owns its own inactive flag.

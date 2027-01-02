@@ -100,6 +100,7 @@ export class InboxPublisher {
   #shared?: InboxShared;
   #complete?: InboxBaseline;
   #building?: Promise<InboxBaseline>;
+  #listingDirty = false;
   settlement(id: string, value?: SessionSettlement) {
     const before = this.#settlements.get(id);
     if (JSON.stringify(before) === JSON.stringify(value)) return;
@@ -137,6 +138,7 @@ export class InboxPublisher {
     this.entityRevision = 0;
     this.#pending.clear();
     this.#entityPending.clear();
+    this.#listingDirty = false;
     this.#openedEchoes = [];
     this.#summaryPending.clear();
     this.#settlements.clear();
@@ -352,6 +354,10 @@ export class InboxPublisher {
     this.#entityPending.set(change.key, change);
     this.#schedule();
   }
+  listingChanged(): void {
+    this.#listingDirty = true;
+    this.#schedule();
+  }
   opened(echo: OpenedEcho): void {
     this.#openedEchoes.push(echo);
     this.#schedule();
@@ -386,11 +392,14 @@ export class InboxPublisher {
       this.#publish(frame);
     }
     if (this.o.closed()) return;
-    if (!this.#pending.size && !this.#entityPending.size) {
+    if (
+      !this.#pending.size && !this.#entityPending.size && !this.#listingDirty
+    ) {
       this.#flushSettlements();
       this.#flushOpened();
       return;
     }
+    this.#listingDirty = false;
     const changes = [...this.#pending.values()],
       bulkOps = changes.map((change) => change.value);
     this.#pending.clear();

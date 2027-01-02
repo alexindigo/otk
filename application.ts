@@ -571,9 +571,7 @@ export async function startApplication(
           if (!repository || summary?.topology?.canonicalRoot !== directory) {
             return summary?.scopes ?? [directory];
           }
-          return [...inbox.summaries.values.values()].filter((row) =>
-            row.topology?.canonicalRoot === directory
-          ).flatMap((row) => row.scopes ?? [row.directory]);
+          return inbox.summaries.activeScopes(directory);
         },
         entries: (directory) => index.catalog(directory),
         status: (id) => inbox.navigationStatus(id),

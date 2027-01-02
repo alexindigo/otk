@@ -274,7 +274,10 @@ test("one publication packet derives and publishes one final Discovered roster",
   }]);
 });
 
-function owner(openedByUser?: (id: string) => number | undefined) {
+function owner(
+  openedByUser?: (id: string) => number | undefined,
+  onListingChanged?: () => void,
+) {
   const clock = new ManualClock();
   const mature = () => clock.runNext();
   const entries = new Map<string, IndexMetadata>();
@@ -326,6 +329,11 @@ function owner(openedByUser?: (id: string) => number | undefined) {
         }
         : { kind: "unassigned", rootID };
     },
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    onListingChanged,
   );
   const put = (entry: IndexMetadata, seen = 0) => {
     entries.set(entry.id, entry);
@@ -1650,6 +1658,116 @@ test("D78: a working checkout operation keeps a yellow leaf out of Archived", ()
   assertEquals(archive()?.state, "none");
   states.checkoutOperation("/p");
   assertEquals(archive()?.state, "finished");
+});
+
+function contributingRollupFixture() {
+  let listings = 0;
+  const o = owner(undefined, () => listings++);
+  const root = "/wakaba",
+    live = "/wakaba.goodies-look",
+    archived = "/wakaba.home-domains-look";
+  const placement = (directory: string, isArchived: boolean) =>
+    o.states.placement({
+      directory,
+      archived: isArchived,
+      availability: isArchived ? "removed" : "present",
+      topology: {
+        repoID: "wakaba",
+        canonicalRoot: root,
+        leafDirectory: directory,
+      },
+    });
+  for (const directory of [root, live, archived]) {
+    placement(directory, directory === archived);
+    o.states.project(directory, [directory]);
+  }
+  o.states.project(root, [root, live, archived]);
+  o.states.programs(new Map([["program", [root]]]));
+  for (const [directory, count] of [[live, 3], [archived, 1]] as const) {
+    for (let i = 0; i < count; i++) {
+      const id = `${directory}-${i}`;
+      o.states.member(id, directory);
+      o.put({ ...base, id, directory, activity: { terminal: 10 } });
+    }
+  }
+  const unseen = (kind: "project" | "program" | "archive", id: string) =>
+    o.states.get(entityKey(kind, id))?.counts.unseen;
+  return {
+    ...o,
+    root,
+    live,
+    archived,
+    placement,
+    unseen,
+    listings: () => listings,
+  };
+}
+
+test("projectLeaves keeps archived finishes exclusively in archive rollups and lifts live work immediately", () => {
+  const o = contributingRollupFixture();
+  assertEquals(o.states.projectLeaves(o.root), [o.root, o.live]);
+  assertEquals(o.states.projectLeaves(o.archived), [o.archived]);
+  assertEquals(o.unseen("project", o.root), 3);
+  assertEquals(o.unseen("program", "program"), 3);
+  assertEquals(o.unseen("project", o.archived), 1);
+  assertEquals(o.unseen("archive", "wakaba"), 1);
+  const revision = o.states.listingRevision, listings = o.listings();
+  o.states.checkoutOperation(o.archived, "working");
+  assertEquals(o.states.projectLeaves(o.root), [o.root, o.live, o.archived]);
+  assertEquals(o.unseen("project", o.root), 4);
+  assertEquals(o.unseen("program", "program"), 4);
+  assertEquals(o.unseen("archive", "wakaba"), 0);
+  assertEquals(o.states.listingRevision > revision, true);
+  assertEquals(o.listings() > listings, true);
+  o.states.checkoutOperation(o.archived);
+  assertEquals(o.unseen("project", o.root), 3);
+  assertEquals(o.unseen("archive", "wakaba"), 1);
+});
+
+for (const packet of [false, true]) {
+  test(`placement and drop detach before archive refresh (packet: ${packet})`, () => {
+    const o = contributingRollupFixture();
+    const apply = (action: () => void) =>
+      packet ? o.states.publicationPacket(action) : action();
+    const listings = o.listings();
+    apply(() => o.placement(o.live, true));
+    assertEquals(o.unseen("project", o.root), 0);
+    assertEquals(o.unseen("archive", "wakaba"), 4);
+    assertEquals(o.listings() > listings, true);
+    const revision = o.states.listingRevision;
+    apply(() => o.states.drop(o.archived));
+    assertEquals(o.states.projectLeaves(o.root), [o.root]);
+    assertEquals(o.unseen("project", o.root), 0);
+    assertEquals(o.unseen("program", "program"), 0);
+    assertEquals(o.unseen("archive", "wakaba"), 3);
+    assertEquals(o.states.listingRevision > revision, true);
+    // Subsequent checkout updates cannot reattach a dropped child.
+    o.states.checkout(o.archived, 0);
+    assertEquals(o.unseen("project", o.root), 0);
+  });
+  test(`drop live child refreshes parent and listing (packet: ${packet})`, () => {
+    const o = contributingRollupFixture();
+    const revision = o.states.listingRevision, listings = o.listings();
+    const drop = () => o.states.drop(o.live);
+    if (packet) o.states.publicationPacket(drop);
+    else drop();
+    assertEquals(o.states.projectLeaves(o.root), [o.root]);
+    assertEquals(o.unseen("project", o.root), 0);
+    assertEquals(o.unseen("program", "program"), 0);
+    assertEquals(o.states.listingRevision > revision, true);
+    assertEquals(o.listings() > listings, true);
+  });
+}
+
+test("idle archive placement notifies listing even without entity upserts", () => {
+  const o = contributingRollupFixture();
+  o.states.checkout("/idle", 0);
+  o.states.project(o.root, [o.root, o.live, o.archived, "/idle"]);
+  o.published.length = 0;
+  const listings = o.listings();
+  o.states.publicationPacket(() => o.placement("/idle", true));
+  assertEquals(o.published, []);
+  assertEquals(o.listings(), listings + 1);
 });
 
 test("a deleted member stops counting toward its project's unseen finishes", () => {
