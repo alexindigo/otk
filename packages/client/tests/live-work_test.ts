@@ -65,6 +65,126 @@ Deno.test("helper clock selects one timestamp for the published disposition", ()
   assertEquals(work.helperClock(entity("needsYou"), now), undefined);
 });
 
+function shellHelper(
+  items: NonNullable<EntityState["shells"]>["items"],
+): EntityState {
+  return {
+    kind: "session",
+    id: "helper",
+    state: "working",
+    previous: "none",
+    counts,
+    shells: { state: "working", count: items.length, items },
+    evidence: {
+      helper: "running",
+      work: true,
+      permissions: 0,
+      questions: 0,
+      descendants: counts,
+    },
+  };
+}
+
+Deno.test("helper shell summary shares oldest clocks and command previews across its fresh shell inventory", () => {
+  assertEquals(work.helperShellSummary(undefined), undefined);
+  assertEquals(work.helperShellSummary(shellHelper([])), undefined);
+  const shell = {
+    id: "a",
+    label: "Shell",
+    title: "A",
+    command: "python3 a.py",
+    startedAt: 60_000,
+    stalledSince: 100_000,
+  };
+  const entity = shellHelper([
+    {
+      ...shell,
+      id: "b",
+      command: "python3 b.py",
+      startedAt: 90_000,
+      stalledSince: 120_000,
+    },
+    shell,
+    { ...shell, id: "duplicate", startedAt: NaN, stalledSince: NaN },
+  ]);
+  assertEquals(work.helperShellSummary(entity), {
+    startedAt: 60_000,
+    command: "python3 b.py\npython3 a.py",
+    stalledSince: 100_000,
+  });
+  assertEquals(
+    work.helperShellSummary(
+      shellHelper([{ id: "unknown", label: "Shell", title: "Unknown" }]),
+    ),
+    {
+      startedAt: undefined,
+      command: undefined,
+      stalledSince: undefined,
+    },
+  );
+});
+
+Deno.test("shell-only running helpers report real elapsed time, falling back to aggregate start evidence", () => {
+  const entity = shellHelper([{
+    id: "a",
+    label: "Shell",
+    title: "A",
+    command: "python3 a.py",
+    startedAt: 60_000,
+    stalledSince: 90_000,
+  }]);
+  assertEquals(work.helperClock(entity, 240_000)?.time.text, "3m");
+  assertEquals(work.helperClock(entity, 240_000)?.ago, false);
+  assertEquals(
+    work.helperClock(
+      { ...entity, shells: undefined, runStartedAt: 120_000 },
+      240_000,
+    )?.time.text,
+    "2m",
+  );
+  assertEquals(
+    work.helperClock({
+      ...entity,
+      evidence: { ...entity.evidence!, run: { startedAt: 180_000 } },
+    }, 240_000)?.time.text,
+    "1m",
+  );
+  assertEquals(work.helperClock(shellHelper([]), 240_000), undefined);
+});
+
+Deno.test("shell clocks never replace the published waiting or finished helper disposition", () => {
+  const entity = shellHelper([{
+    id: "a",
+    label: "Shell",
+    title: "A",
+    startedAt: 60_000,
+  }]);
+  const waiting = {
+    ...entity,
+    evidence: {
+      ...entity.evidence!,
+      helper: "needsYou" as const,
+      waitingSince: 210_000,
+    },
+  };
+  assertEquals(work.helperClock(waiting, 240_000)?.time.text, "30s");
+  assertEquals(
+    work.helperClock({
+      ...waiting,
+      evidence: { ...waiting.evidence, waitingSince: undefined },
+    }, 240_000),
+    undefined,
+  );
+  assertEquals(
+    work.helperClock({
+      ...entity,
+      terminal: 180_000,
+      evidence: { ...entity.evidence!, helper: "finished" },
+    }, 240_000)?.time.spoken,
+    "1 minute ago",
+  );
+});
+
 Deno.test("live-work helper counts omit zero and agree with their verbs", () => {
   assertEquals(
     work.helperCountsLabel({ running: 4, needsYou: 3, finished: 221 }),

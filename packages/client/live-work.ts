@@ -130,6 +130,30 @@ export function helperRoster(
   });
 }
 
+/** Shell-only helpers use the same fresh inventory as their visible shell rows. */
+export function helperShellSummary(
+  entity: EntityState | undefined,
+): { startedAt?: number; command?: string; stalledSince?: number } | undefined {
+  const items = entity?.shells?.items;
+  if (!items?.length) return;
+  const starts = items.flatMap(({ startedAt }) =>
+    startedAt !== undefined && Number.isFinite(startedAt) ? [startedAt] : []
+  );
+  const stalls = items.flatMap(({ stalledSince }) =>
+    stalledSince !== undefined && Number.isFinite(stalledSince)
+      ? [stalledSince]
+      : []
+  );
+  const commands = [
+    ...new Set(items.flatMap(({ command }) => command ? [command] : [])),
+  ];
+  return {
+    startedAt: starts.length ? Math.min(...starts) : undefined,
+    command: commands.length ? commands.join("\n") : undefined,
+    stalledSince: stalls.length ? Math.min(...stalls) : undefined,
+  };
+}
+
 /** One clock per published disposition; an earlier run cannot date a wait. */
 export function helperClock(
   entity: EntityState | undefined,
@@ -144,6 +168,11 @@ export function helperClock(
           time: elapsed((run.endedAt ?? now) - run.startedAt),
           ago: false,
         };
+      }
+      const startedAt = helperShellSummary(entity)?.startedAt ??
+        entity?.runStartedAt;
+      if (startedAt !== undefined && Number.isFinite(startedAt)) {
+        return { time: elapsed(now - startedAt), ago: false };
       }
       break;
     }
