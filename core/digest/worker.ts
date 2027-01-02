@@ -17,6 +17,16 @@ import {
 import { selectDigestProvider, type WorkerDigestSink } from "./providers.ts";
 import { helperObservation } from "./helper-observation.ts";
 import {
+  admitPendingSession,
+  canAdmitScopedWork,
+  collectActiveScopedSessions,
+  filterStillScopedSessions,
+  resolveDirtyUpdated,
+  selectScopedPendingRows,
+  shouldAdmitScopedSession,
+  shouldContinueScopedDrain,
+} from "./scope-admission.ts";
+import {
   persistedProjectIdentities,
   reconcileProjectEvidence,
 } from "@otk/harness";
@@ -94,7 +104,11 @@ let policy: Extract<ToWorker, { t: "start" }>["policy"];
 let contractReader: ReaderExecution | undefined;
 let startReaderInventory: ((readyEdge?: boolean) => void) | undefined;
 let readerInventoryLifetime: AbortController | undefined;
+let managedReader = false;
 let readerReady = false;
+const activeScopedSessions = new Map<string, readonly string[]>();
+const pendingScopedSessions = new Set<string>();
+let scopedAdmissionRunning = false;
 let readerInitialRetryTimer: ReturnType<typeof setTimeout> | undefined;
 function clearReaderInitialRetry(): void {
   if (readerInitialRetryTimer !== undefined) {
@@ -210,10 +224,87 @@ function requestTranscriptCoverage(
     updated: row?.time_updated ?? 0,
     ...(priority === "attention" ? { backfill: "high" as const } : {}),
   };
-  if (!scheduler!.promote(identity, priority)) {
-    scheduler!.enqueue(identity, priority);
-  }
+  admitPendingSession(scheduler!, identity, priority, false);
   kick();
+}
+function drainScopedPending(): void {
+  if (
+    scopedAdmissionRunning || !pendingScopedSessions.size ||
+    !canAdmitScopedWork(managedReader, readerReady) ||
+    !scheduler || !store || !sink || lifetime.signal.aborted
+  ) return;
+  scopedAdmissionRunning = true;
+  let failed = false;
+  void scheduler.execute(
+    (signal, turn) =>
+      execution.run({ signal, turn }, () =>
+        sqliteRetry(
+          async () => {
+            while (pendingScopedSessions.size) {
+              signal.throwIfAborted();
+              if (!canAdmitScopedWork(managedReader, readerReady)) {
+                pendingScopedSessions.clear();
+                return;
+              }
+              const chunk = [...pendingScopedSessions].slice(0, policy.batch);
+              const activeChunk = filterStillScopedSessions(
+                chunk,
+                activeScopedSessions,
+              );
+              const toAdmit = activeChunk.length
+                ? selectScopedPendingRows(
+                  store!.summary(activeChunk),
+                  (id) => sink!.pending(id),
+                )
+                : [];
+              // Delete only after SQLite reads succeed so SQLITE_BUSY retries re-read chunk.
+              for (const id of chunk) pendingScopedSessions.delete(id);
+              for (const row of toAdmit) {
+                admitPendingSession(
+                  scheduler!,
+                  {
+                    provider: sink!.identity,
+                    sessionID: row.id,
+                    directory: row.directory,
+                    updated: row.time_updated,
+                  },
+                  "background",
+                  false,
+                );
+              }
+              if (pendingScopedSessions.size) await yieldChunk(signal);
+            }
+          },
+          signal,
+          policy,
+          wait,
+        )),
+    lifetime.signal,
+    "attention",
+  ).catch((error) => {
+    failed = true;
+    if (!lifetime.signal.aborted && !isCancellation(error)) {
+      post({
+        t: "error",
+        run: run!,
+        id: 0,
+        scope: "worker",
+        message: errorMessage(error),
+      });
+    }
+  }).finally(() => {
+    scopedAdmissionRunning = false;
+    if (
+      shouldContinueScopedDrain(
+        failed,
+        pendingScopedSessions.size,
+        canAdmitScopedWork(managedReader, readerReady),
+        lifetime.signal.aborted,
+      )
+    ) {
+      drainScopedPending();
+    }
+  });
 }
 function sleep(ms: number, signal: AbortSignal): Promise<void> {
   if (signal.aborted) return Promise.reject(signal.reason);
@@ -651,12 +742,17 @@ async function admitCatalog(
       });
     }
     for (const entry of pending) {
-      scheduler!.enqueue({
-        provider: sink!.identity,
-        sessionID: entry.id,
-        directory: entry.directory,
-        updated: entry.timeUpdated,
-      }, "background");
+      admitPendingSession(
+        scheduler!,
+        {
+          provider: sink!.identity,
+          sessionID: entry.id,
+          directory: entry.directory,
+          updated: entry.timeUpdated,
+        },
+        "background",
+        options.invalidate,
+      );
     }
     for (const entry of chunk) {
       if (!entry.parentID || saved.get(entry.id)?.deleted_at) continue;
@@ -664,14 +760,19 @@ async function admitCatalog(
       // A hint may finish before this identity is discovered. Catalog admission
       // owns resuming its persisted dirty intent, without restarting ready work.
       else if (!sink!.requestHelper(entry.id, false)) continue;
-      scheduler!.enqueue({
-        provider: sink!.identity,
-        sessionID: entry.id,
-        directory: entry.directory,
-        updated: entry.timeUpdated,
-        projection: "helper",
-        interruptible: true,
-      }, "background");
+      admitPendingSession(
+        scheduler!,
+        {
+          provider: sink!.identity,
+          sessionID: entry.id,
+          directory: entry.directory,
+          updated: entry.timeUpdated,
+          projection: "helper",
+          interruptible: true,
+        },
+        "background",
+        options.helpers,
+      );
     }
     await yieldChunk(signal);
   }
@@ -727,6 +828,7 @@ async function start(
 ): Promise<void> {
   if (run) throw new Error("Digest worker already started");
   run = message.run;
+  managedReader = !!message.managedReader;
   policy = message.policy;
   diagnostics = !!message.diagnostics;
   progress = new DigestProgress(`${message.run}:0`);
@@ -1420,6 +1522,8 @@ async function stop(message: ToWorker): Promise<void> {
   stopStorage?.();
   clearInterval(progressTimer);
   lifetime.abort();
+  activeScopedSessions.clear();
+  pendingScopedSessions.clear();
   for (const id of servingReads.keys()) releaseServing(id);
   kick();
   replenishCredit(publicationCredit, 0);
@@ -1477,12 +1581,19 @@ function handle(message: ToWorker): void {
   if (message.t === "reader.ready") {
     readerReady = true;
     startReaderInventory?.(true);
+    const scoped = collectActiveScopedSessions(activeScopedSessions);
+    if (scoped.length) {
+      for (const id of scoped) pendingScopedSessions.add(id);
+      drainScopedPending();
+      kick();
+    }
     return;
   }
   if (
     message.t === "reader.disconnected" || message.t === "reader.connecting"
   ) {
     readerReady = false;
+    pendingScopedSessions.clear();
     clearReaderInitialRetry();
     readerInventoryLifetime?.abort();
     if (message.t === "reader.connecting" && message.connection > connection) {
@@ -1559,8 +1670,23 @@ function handle(message: ToWorker): void {
   }
   if (message.t === "scope") {
     if (message.released) {
+      activeScopedSessions.delete(message.owner);
       scheduler.release(message.owner);
-    } else scheduler.setScope(message.owner, message);
+    } else {
+      if (message.sessions.length) {
+        activeScopedSessions.set(message.owner, [...message.sessions]);
+      } else {
+        activeScopedSessions.delete(message.owner);
+      }
+      scheduler.setScope(message.owner, message);
+      if (
+        message.sessions.length &&
+        canAdmitScopedWork(managedReader, readerReady)
+      ) {
+        for (const id of message.sessions) pendingScopedSessions.add(id);
+        drainScopedPending();
+      }
+    }
     kick();
     return;
   }
@@ -1651,21 +1777,18 @@ function handle(message: ToWorker): void {
                       const identity = {
                         provider: sink!.identity,
                         sessionID: dirty.sessionID,
-                        directory: row?.directory,
-                        updated: row?.time_updated ?? Date.now(),
+                        directory: row?.directory ?? dirty.metadata?.directory,
+                        updated: resolveDirtyUpdated(row, dirty),
                         projection: "helper" as const,
                         interruptible: true,
                       };
-                      if (
-                        helper === "changed" ||
-                        !scheduler!.promote(identity, "visible")
-                      ) {
-                        scheduler!.enqueue(
-                          identity,
-                          "visible",
-                          helper === "changed" ? dirty : undefined,
-                        );
-                      }
+                      admitPendingSession(
+                        scheduler!,
+                        identity,
+                        "visible",
+                        helper === "changed",
+                        helper === "changed" ? dirty : undefined,
+                      );
                     }
                   }
                   if (
@@ -1678,12 +1801,17 @@ function handle(message: ToWorker): void {
                     const identity = {
                       provider: sink!.identity,
                       sessionID: dirty.sessionID,
-                      directory: row?.directory,
-                      updated: row?.time_updated ?? Date.now(),
+                      directory: row?.directory ?? dirty.metadata?.directory,
+                      updated: resolveDirtyUpdated(row, dirty),
                     };
                     if (
-                      !scheduler!.promote(identity, "attention") && row &&
-                      !row.deleted_at && row.state !== "ready"
+                      !scheduler!.promote(identity, "attention") &&
+                      shouldAdmitScopedSession(
+                        row,
+                        () =>
+                          canAdmitScopedWork(managedReader, readerReady) &&
+                          sink!.pending(dirty.sessionID),
+                      )
                     ) scheduler!.enqueue(identity, "attention");
                     continue;
                   }
@@ -1698,14 +1826,16 @@ function handle(message: ToWorker): void {
                     dirty.revision,
                     dirty.messages,
                   );
-                  scheduler!.enqueue(
+                  admitPendingSession(
+                    scheduler!,
                     {
                       provider: sink!.identity,
                       sessionID: dirty.sessionID,
-                      directory: row?.directory,
-                      updated: row?.time_updated ?? Date.now(),
+                      directory: row?.directory ?? dirty.metadata?.directory,
+                      updated: resolveDirtyUpdated(row, dirty),
                     },
                     "background",
+                    true,
                     dirty,
                   );
                 }

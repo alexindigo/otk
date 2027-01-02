@@ -786,3 +786,161 @@ Deno.test("V2 a covered terminal turn becomes final before unrelated historical 
     await f.close();
   }
 });
+
+Deno.test("2.479: broadly invalidated 250+ message V2 session covers newest turn on Slice 1 and converges alongside continuously updated newer sessions", async () => {
+  const f = await fixture(true);
+  const hotNativeID = "ses_hot";
+  const hotID = `opcv2-${hotNativeID}`;
+  const policy = {
+    ...cfg().digest,
+    batch: 50,
+    parallel: 1,
+    cpu: 1,
+    background: true,
+    idlems: 0,
+  };
+  const scheduler = fixtureDigestScheduler(policy);
+  let bigSlices = 0;
+  let hotSlices = 0;
+  let slice1NewestCovered = false;
+  const turnCount = 84; // 84 x 3 = 252 messages -> 6 bounded slices at batch=50
+  const newestTurnID = `u_${turnCount}`;
+
+  scheduler.register({
+    identity: f.sink.identity,
+    catalog: f.sink.catalog.bind(f.sink),
+    detail: f.sink.detail.bind(f.sink),
+    close() {},
+    async step(job, budget, signal, execution) {
+      const cursor = await f.sink.step(job, budget, signal, execution);
+      if (job.sessionID === id) {
+        bigSlices++;
+        if (bigSlices === 1) {
+          const newest = f.turns[newestTurnID];
+          slice1NewestCovered = newest?.state === "known" && newest.final;
+        }
+      } else if (job.sessionID === hotID) {
+        hotSlices++;
+      }
+      return cursor;
+    },
+  });
+
+  try {
+    // Seed 252 messages (84 complete turns) in ses_one and a small newer session ses_hot.
+    f.db.exec("BEGIN");
+    f.db.prepare("INSERT INTO session_v2 VALUES(?,'p','/repo',NULL,1,500)").run(
+      hotNativeID,
+    );
+    for (let t = 1; t <= turnCount; t++) {
+      const base = (t - 1) * 3;
+      f.seed(`u_${t}`, base + 1, "user");
+      f.seed(`a_${t}`, base + 2, "assistant", { cost: 1, tokens: zero });
+      f.seed(`i_${t}`, base + 3, "idle", { outcome: "succeeded" });
+    }
+    for (
+      const [type, seq] of [["user", 1], ["assistant", 2], ["idle", 3]] as const
+    ) {
+      f.db.prepare("INSERT INTO session_message VALUES(?,?,?,?,?,?)").run(
+        `hot_${type}_${seq}`,
+        hotNativeID,
+        type,
+        seq,
+        seq,
+        JSON.stringify({
+          time: { created: seq, completed: seq + 1 },
+          model: { providerID: "p", id: "m" },
+          ...(type === "assistant" ? { cost: 1, tokens: zero } : {}),
+          ...(type === "idle" ? { outcome: "succeeded" } : {}),
+        }),
+      );
+    }
+    f.db.exec("COMMIT");
+
+    // Broadly invalidate id (complete=0, exhausted=0, source=NULL, after_seq=NULL, targeted=0).
+    f.sink.invalidate(id, 1);
+    const scanBefore = f.sql.prepare(
+      "SELECT complete, exhausted, source, after_seq, targeted FROM opcv2_transcript_scan WHERE session_id=?",
+    ).get(id) as {
+      complete: number;
+      exhausted: number;
+      source: string | null;
+      after_seq: number | null;
+      targeted: number;
+    };
+    assertEquals(scanBefore, {
+      complete: 0,
+      exhausted: 0,
+      source: null,
+      after_seq: null,
+      targeted: 0,
+    });
+
+    scheduler.enqueue(
+      {
+        provider: f.sink.identity,
+        sessionID: id,
+        directory: "/repo",
+        updated: 100,
+      },
+      "background",
+    );
+    scheduler.enqueue(
+      {
+        provider: f.sink.identity,
+        sessionID: hotID,
+        directory: "/repo",
+        updated: 500,
+      },
+      "background",
+    );
+
+    // Continuously invalidate and re-enqueue the newer session while id drains across bounded slices.
+    let hotRequeues = 0;
+    const maxHotRequeues = 8;
+    let lastHotSlices = 0;
+    while (scheduler.queued || scheduler.executing) {
+      if (!await scheduler.tick()) await new Promise((r) => setTimeout(r, 0));
+      if (
+        hotSlices > lastHotSlices &&
+        hotRequeues < maxHotRequeues &&
+        f.sink.pending(id)
+      ) {
+        lastHotSlices = hotSlices;
+        hotRequeues++;
+        f.sink.invalidate(hotID, 1 + hotRequeues);
+        scheduler.enqueue(
+          {
+            provider: f.sink.identity,
+            sessionID: hotID,
+            directory: "/repo",
+            updated: 500 + hotRequeues,
+          },
+          "background",
+        );
+      }
+    }
+
+    assertEquals(slice1NewestCovered, true);
+    assert(
+      bigSlices >= 5,
+      `expected >= 5 bounded slices for 252 messages at batch=50, got ${bigSlices}`,
+    );
+    assert(
+      hotRequeues >= 4,
+      `expected hot session to interleave repeatedly while big session drained, got ${hotRequeues}`,
+    );
+    assertEquals(f.sink.pending(id), false);
+    const scanAfter = f.sql.prepare(
+      "SELECT complete, exhausted FROM opcv2_transcript_scan WHERE session_id=?",
+    ).get(id) as { complete: number; exhausted: number };
+    assertEquals(scanAfter, { complete: 1, exhausted: 1 });
+    assertEquals(f.records.get(id)?.summary.state, "ready");
+    assertEquals(f.records.get(id)?.summary.messageCount, turnCount * 3);
+    assertEquals(derivedValue(f.turns[newestTurnID])?.calls, 1);
+    assertEquals(derivedValue(f.turns.u_1)?.calls, 1);
+  } finally {
+    await scheduler.stop();
+    await f.close();
+  }
+});

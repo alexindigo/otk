@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
+  compareDigestJobOrder,
+  type DigestJobOrderKey,
   type DigestPolicy,
   digestRowFloor,
   DigestScheduler,
@@ -950,4 +952,525 @@ test("no-viewer pause drains the current slice, parks cursors and admits essenti
   while (await scheduler.tick()) { /* resume retained cursor */ }
   assertEquals(seen, ["chunk", "page", "chunk", "settled", "resume"]);
   await scheduler.stop();
+});
+
+test("compareDigestJobOrder enforces all 6 ordering levels strictly", () => {
+  const base: DigestJobOrderKey = {
+    optional: true,
+    membership: 1,
+    priority: 3,
+    readyAt: 10,
+    updated: 500,
+    order: 5,
+  };
+  // 1. optional: false before true
+  assertEquals(
+    compareDigestJobOrder({ ...base, optional: false, membership: 1 }, base),
+    true,
+  );
+  assertEquals(
+    compareDigestJobOrder(base, { ...base, optional: false }),
+    false,
+  );
+  // 2. membership: 0 before 1
+  assertEquals(
+    compareDigestJobOrder({ ...base, membership: 0, priority: 3 }, base),
+    true,
+  );
+  assertEquals(
+    compareDigestJobOrder(base, { ...base, membership: 0 }),
+    false,
+  );
+  // 3. priority: smaller rank first
+  assertEquals(
+    compareDigestJobOrder({ ...base, priority: 1, readyAt: 999 }, base),
+    true,
+  );
+  assertEquals(
+    compareDigestJobOrder(base, { ...base, priority: 1 }),
+    false,
+  );
+  // 4. readyAt: smaller dispatch epoch first (anti-starvation)
+  assertEquals(
+    compareDigestJobOrder({ ...base, readyAt: 9, updated: 1 }, base),
+    true,
+  );
+  assertEquals(
+    compareDigestJobOrder(base, { ...base, readyAt: 9, updated: 1 }),
+    false,
+  );
+  // 5. updated: newer first within same dispatch epoch
+  assertEquals(
+    compareDigestJobOrder({ ...base, updated: 600, order: 99 }, base),
+    true,
+  );
+  assertEquals(
+    compareDigestJobOrder(base, { ...base, updated: 600, order: 99 }),
+    false,
+  );
+  // 6. order: earlier insertion order first
+  assertEquals(
+    compareDigestJobOrder({ ...base, order: 4 }, base),
+    true,
+  );
+  assertEquals(
+    compareDigestJobOrder(base, { ...base, order: 4 }),
+    false,
+  );
+  // Reflexivity (strict weak ordering: compare(x, x) === false)
+  assertEquals(compareDigestJobOrder(base, base), false);
+});
+
+test("equal-tier multi-slice jobs interleave slices round-robin without starving older sessions", async () => {
+  const seen: string[] = [];
+  const remaining = new Map<string, number>([["newer", 5], ["older", 5]]);
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 1, parallel: 1, idlems: 0 },
+    {
+      now: () => 100,
+      freeMemory: () => 1000,
+      sleep: () => Promise.resolve(),
+    },
+  );
+  scheduler.register({
+    identity: "test-provider",
+    catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+    detail: () => Promise.reject(new Error("unused")),
+    close() {},
+    step(job) {
+      seen.push(job.sessionID);
+      const left = (remaining.get(job.sessionID) ?? 1) - 1;
+      remaining.set(job.sessionID, left);
+      return Promise.resolve(left > 0 ? `c-${left}` : undefined);
+    },
+  });
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "older", updated: 100 },
+    "background",
+  );
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "newer", updated: 200 },
+    "background",
+  );
+  try {
+    while (scheduler.queued || scheduler.executing) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(seen, [
+      "newer",
+      "older",
+      "newer",
+      "older",
+      "newer",
+      "older",
+      "newer",
+      "older",
+      "newer",
+      "older",
+    ]);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+test("older session finishes in bounded steps despite continuous hot re-enqueue of a newer session", async () => {
+  const seen: string[] = [];
+  let olderLeft = 4;
+  let hotCount = 0;
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 1, parallel: 1, idlems: 0 },
+    {
+      now: () => 100,
+      freeMemory: () => 1000,
+      sleep: () => Promise.resolve(),
+    },
+  );
+  scheduler.register({
+    identity: "test-provider",
+    catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+    detail: () => Promise.reject(new Error("unused")),
+    close() {},
+    step(job) {
+      seen.push(job.sessionID);
+      if (job.sessionID === "older") {
+        olderLeft--;
+        return Promise.resolve(olderLeft > 0 ? `o-${olderLeft}` : undefined);
+      }
+      hotCount++;
+      return Promise.resolve(undefined);
+    },
+  });
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "older", updated: 100 },
+    "background",
+  );
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "hot", updated: 200 },
+    "background",
+  );
+  try {
+    let steps = 0;
+    while (olderLeft > 0 && steps < 30) {
+      const beforeHot = hotCount;
+      if (!await scheduler.tick()) {
+        await Promise.resolve();
+        continue;
+      }
+      steps++;
+      if (hotCount > beforeHot && olderLeft > 0) {
+        scheduler.enqueue(
+          {
+            provider: "test-provider",
+            sessionID: "hot",
+            updated: 200 + hotCount,
+          },
+          "background",
+        );
+      }
+    }
+    assertEquals(olderLeft, 0);
+    assertEquals(seen.length <= 12, true);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+test("older session finishes in bounded steps despite a stream of brand-new newer sessions", async () => {
+  const seen: string[] = [];
+  let olderLeft = 3;
+  let freshIndex = 0;
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 1, parallel: 1, idlems: 0 },
+    {
+      now: () => 100,
+      freeMemory: () => 1000,
+      sleep: () => Promise.resolve(),
+    },
+  );
+  scheduler.register({
+    identity: "test-provider",
+    catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+    detail: () => Promise.reject(new Error("unused")),
+    close() {},
+    step(job) {
+      seen.push(job.sessionID);
+      if (job.sessionID === "older") {
+        olderLeft--;
+        return Promise.resolve(olderLeft > 0 ? `o-${olderLeft}` : undefined);
+      }
+      return Promise.resolve(undefined);
+    },
+  });
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "older", updated: 100 },
+    "background",
+  );
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "fresh-0", updated: 200 },
+    "background",
+  );
+  try {
+    let guard = 0;
+    while (olderLeft > 0 && guard < 40) {
+      const prevSeen = seen.length;
+      if (!await scheduler.tick()) {
+        await Promise.resolve();
+        continue;
+      }
+      guard++;
+      if (seen.length > prevSeen && olderLeft > 0) {
+        freshIndex++;
+        scheduler.enqueue(
+          {
+            provider: "test-provider",
+            sessionID: `fresh-${freshIndex}`,
+            updated: 200 + freshIndex,
+          },
+          "background",
+        );
+      }
+    }
+    assertEquals(olderLeft, 0);
+    assertEquals(seen.length <= 12, true);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+test("selected session outranks directory-visible and non-selected attention, and demotes on scope switch", async () => {
+  const seen: string[] = [];
+  const remaining = new Map<string, number>([
+    ["selected-old", 3],
+    ["dir-newer", 2],
+    ["attn-newer", 1],
+    ["bg-newer", 1],
+  ]);
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 1, parallel: 1, idlems: 0 },
+    {
+      now: () => 100,
+      freeMemory: () => 1000,
+      sleep: () => Promise.resolve(),
+    },
+  );
+  scheduler.register({
+    identity: "test-provider",
+    catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+    detail: () => Promise.reject(new Error("unused")),
+    close() {},
+    step(job) {
+      seen.push(job.sessionID);
+      const left = (remaining.get(job.sessionID) ?? 1) - 1;
+      remaining.set(job.sessionID, left);
+      return Promise.resolve(left > 0 ? `c-${left}` : undefined);
+    },
+  });
+  scheduler.enqueue(
+    {
+      provider: "test-provider",
+      sessionID: "selected-old",
+      directory: "/proj",
+      updated: 10,
+    },
+    "background",
+  );
+  scheduler.enqueue(
+    {
+      provider: "test-provider",
+      sessionID: "dir-newer",
+      directory: "/proj",
+      updated: 500,
+    },
+    "background",
+  );
+  scheduler.enqueue(
+    {
+      provider: "test-provider",
+      sessionID: "attn-newer",
+      directory: "/other",
+      updated: 900,
+    },
+    "attention",
+  );
+  scheduler.enqueue(
+    {
+      provider: "test-provider",
+      sessionID: "bg-newer",
+      directory: "/other",
+      updated: 950,
+    },
+    "background",
+  );
+  scheduler.setScope("viewer", {
+    directory: "/proj",
+    sessions: ["selected-old"],
+  });
+  try {
+    // First two slices go to selected-old even though attn-newer and dir-newer are newer.
+    while (seen.length < 2) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(seen, ["selected-old", "selected-old"]);
+    // Switch selected session to dir-newer: selected-old demotes immediately, dir-newer runs next.
+    scheduler.setScope("viewer", {
+      directory: "/proj",
+      sessions: ["dir-newer"],
+    });
+    while (scheduler.queued || scheduler.executing) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(seen, [
+      "selected-old",
+      "selected-old",
+      "dir-newer",
+      "dir-newer",
+      "attn-newer",
+      "selected-old",
+      "bg-newer",
+    ]);
+  } finally {
+    await scheduler.stop();
+  }
+});
+
+test("failing job backoff does not block healthy peers and rotates behind them; interactive with high backfill is never demoted", async () => {
+  const seen: string[] = [];
+  const backoffSleep = Promise.withResolvers<void>();
+  let failOnce = true;
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 1, parallel: 1, idlems: 0, retryms: 50 },
+    {
+      now: () => 100,
+      freeMemory: () => 1000,
+      sleep: (_ms, signal) => {
+        signal.addEventListener("abort", () => backoffSleep.resolve(), {
+          once: true,
+        });
+        return backoffSleep.promise;
+      },
+    },
+  );
+  scheduler.register({
+    identity: "test-provider",
+    catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+    detail: () => Promise.reject(new Error("unused")),
+    close() {},
+    step(job) {
+      seen.push(job.sessionID);
+      if (job.sessionID === "flaky" && failOnce) {
+        failOnce = false;
+        return Promise.reject(new Error("transient failure"));
+      }
+      return Promise.resolve(undefined);
+    },
+  });
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "flaky", updated: 500 },
+    "background",
+  );
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "peer-a", updated: 100 },
+    "background",
+  );
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "peer-b", updated: 90 },
+    "background",
+  );
+  try {
+    // 1. flaky runs first and fails, entering backoff.
+    await scheduler.tick();
+    await Promise.resolve();
+    let caught = false;
+    try {
+      await scheduler.tick();
+    } catch {
+      caught = true;
+    }
+    assertEquals(caught, true);
+    // 2. While flaky is in backoff, peer-a runs unblocked.
+    while (seen.length < 2) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(seen, ["flaky", "peer-a"]);
+    // 3. Release flaky backoff: flaky's readyAt rotated behind peer-b, so peer-b runs before flaky retry.
+    backoffSleep.resolve();
+    await Promise.resolve();
+    await Promise.resolve();
+    while (scheduler.queued || scheduler.executing) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(seen, ["flaky", "peer-a", "peer-b", "flaky"]);
+
+    // 4. interactive + backfill: "high" must outrank attention + backfill: "high".
+    const order: string[] = [];
+    scheduler.register({
+      identity: "prio-provider",
+      catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+      detail: () => Promise.reject(new Error("unused")),
+      close() {},
+      step(job) {
+        order.push(job.sessionID);
+        return Promise.resolve(undefined);
+      },
+    });
+    scheduler.enqueue(
+      {
+        provider: "prio-provider",
+        sessionID: "attn-high",
+        updated: 999,
+        backfill: "high",
+      },
+      "attention",
+    );
+    scheduler.enqueue(
+      {
+        provider: "prio-provider",
+        sessionID: "interactive-high",
+        updated: 1,
+        backfill: "high",
+      },
+      "interactive",
+    );
+    while (scheduler.queued || scheduler.executing) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(order, ["interactive-high", "attn-high"]);
+  } finally {
+    backoffSleep.resolve();
+    await scheduler.stop();
+  }
+});
+
+test("promote updates directory and max updated without clobbering targeted messages or active changed state", async () => {
+  const seen: {
+    sessionID: string;
+    directory?: string;
+    updated: number;
+    messages?: string[];
+  }[] = [];
+  const scheduler = new DigestScheduler(
+    { ...policy, cpu: 1, parallel: 1, idlems: 0, maxpending: 16 },
+    {
+      now: () => 100,
+      freeMemory: () => 1000,
+      sleep: () => Promise.resolve(),
+    },
+  );
+  scheduler.register({
+    identity: "test-provider",
+    catalog: () => Promise.resolve({ entries: [], authoritative: true }),
+    detail: () => Promise.reject(new Error("unused")),
+    close() {},
+    step(job) {
+      seen.push({
+        sessionID: job.sessionID,
+        directory: job.directory,
+        updated: job.updated,
+        messages: job.messages,
+      });
+      return Promise.resolve(undefined);
+    },
+  });
+  scheduler.enqueue(
+    { provider: "test-provider", sessionID: "s1", updated: 50 },
+    "background",
+    {
+      sessionID: "s1",
+      reason: "messages",
+      revision: 1,
+      messages: ["m1"],
+    },
+  );
+  assertEquals(
+    scheduler.promote(
+      {
+        provider: "test-provider",
+        sessionID: "s1",
+        directory: "/repo",
+        updated: 120,
+      },
+      "background",
+    ),
+    true,
+  );
+  assertEquals(
+    scheduler.promote(
+      { provider: "test-provider", sessionID: "s1", updated: 10 },
+      "background",
+    ),
+    true,
+  );
+  try {
+    while (scheduler.queued || scheduler.executing) {
+      if (!await scheduler.tick()) await Promise.resolve();
+    }
+    assertEquals(seen, [{
+      sessionID: "s1",
+      directory: "/repo",
+      updated: 120,
+      messages: ["m1"],
+    }]);
+  } finally {
+    await scheduler.stop();
+  }
 });
