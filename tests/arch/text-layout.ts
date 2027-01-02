@@ -23,7 +23,7 @@ const unitAlias = new RegExp(`^${cssVar}$`);
 const semanticLengths: Record<string, RegExp> = {
   "packages/ui/theme.css":
     /^--(?:space-\d+|(?:lane|overlay|popover)-gutter|(?:lane|rail)-width|(?:form-control|control|send-button)-size|control-inner-size|icon-compact|avatar-compact|row-(?:compact|project))$/,
-  "packages/ui/components/CodeBlock.css": /^--control-size$/,
+  "packages/ui/components/MessageActions.css": /^--control-size$/,
   "packages/ui/components/ControlValue.css": /^--control-inner-size$/,
   "packages/ui/components/Tree.css":
     /^--(?:tree-indent|tree-box-size|selection-mark)$/,
@@ -36,10 +36,6 @@ const semanticLengths: Record<string, RegExp> = {
 // Individual artwork dimensions, not layout exceptions. Match the declaration
 // as well as the owner so that adding another fixed width there still fails.
 const artWidths: Record<string, Record<string, string>> = {
-  "packages/ui/components/EdgeTriangle.css": {
-    ".otk-edge-triangle svg: inline-size: calc(16*var(--otk-unit))":
-      "Edge-navigation glyph inside its independent hit target.",
-  },
   "packages/ui/components/ProjectChip.css": {
     ".otk-project-avatar: width: calc(18*var(--otk-unit))": "Avatar artwork.",
   },

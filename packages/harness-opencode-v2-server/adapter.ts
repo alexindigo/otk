@@ -16,6 +16,7 @@ import {
   V2SessionLists,
 } from "./session-lists.ts";
 import {
+  isCorePromptPreflightCode,
   publicFailureReason,
   V2NativeError as HarnessError,
   V2OperationFailure as OperationFailure,
@@ -1688,7 +1689,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
       // deliberately performed no effect. It is not a native failure record.
       if (
         kind === "prompt" && cause instanceof OperationFailure &&
-        cause.code === "prompt.branch-held"
+        isCorePromptPreflightCode(cause.code)
       ) throw cause;
       let error =
         cause instanceof HarnessError && cause.code === "authentication"

@@ -60,8 +60,3 @@ button.otk-subagents-clear {
   font-size: var(--text-meta);
   line-height: var(--icon-compact);
 }
-.otk-subagents-clear > svg {
-  flex: none;
-  inline-size: var(--icon-compact);
-  block-size: var(--icon-compact);
-}

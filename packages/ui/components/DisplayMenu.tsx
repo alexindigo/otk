@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import "./DisplayMenu.css" with { type: "text" };
 import PreferenceControls, {
   type PreferenceControlsProps,
 } from "./PreferenceControls.tsx";
@@ -12,7 +11,7 @@ export default function DisplayMenu(
   return (
     <Popover
       class="otk-display-menu"
-      triggerClass="otk-display-trigger"
+      triggerClass="otk-icon-button otk-display-trigger"
       label="Display options"
       tooltip="Display preferences - open appearance and layout options."
       title="Display preferences"

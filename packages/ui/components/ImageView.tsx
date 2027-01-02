@@ -7,6 +7,7 @@ import ImageAction, { ImageSegment } from "./ImageAction.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import { imageFactsLine, type ImageRead } from "@otk/client";
 import ImageThumbnail from "./ImageThumbnail.tsx";
+import { ZoomInIcon, ZoomOutIcon } from "./ChromeIcons.tsx";
 import {
   createImagePreview,
   useImagePreviewObservation,
@@ -62,10 +63,7 @@ export default function ImageView(
           enabled={zoom.ready}
           run={() => zoom.scaleBy(0.8)}
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="6.5" cy="6.5" r="4" />
-            <path d="M5 6.5h3m1.5 3 4 4" />
-          </svg>
+          <ZoomOutIcon />
         </ImageAction>
         <ImageAction
           class="otk-image-zoom-button otk-icon-button"
@@ -74,10 +72,7 @@ export default function ImageView(
           enabled={zoom.ready}
           run={() => zoom.scaleBy(1.25)}
         >
-          <svg viewBox="0 0 16 16" aria-hidden="true">
-            <circle cx="6.5" cy="6.5" r="4" />
-            <path d="M5 6.5h3m-1.5-1.5v3m3 1.5 4 4" />
-          </svg>
+          <ZoomInIcon />
         </ImageAction>
         <ImageSegment
           class="otk-image-zoom-button"

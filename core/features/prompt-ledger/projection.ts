@@ -17,6 +17,11 @@ export const nativePromptAbsent =
   "The prompt was not found in the native session.";
 
 type Row = LedgerRow<LedgerState>;
+export function isNonHumanPrompt(
+  row: Pick<Row, "automation" | "origin">,
+): boolean {
+  return !!row.automation || row.origin !== undefined;
+}
 /** Session facts the affordances depend on, sampled by the ledger. */
 export interface ProjectionFacts {
   idle: boolean;
@@ -121,11 +126,11 @@ export function ledgerItem(
         }
         : part
     ),
-    ...(!row.automation && ledgerRecallable(row.state, facts)
+    ...(!isNonHumanPrompt(row) && ledgerRecallable(row.state, facts)
       ? { recallable: true }
       : {}),
     ...(ledgerCheckable(row.state, facts) ? { checkable: true } : {}),
-    ...(!row.automation && ledgerResendable(row.state, facts, resentAs)
+    ...(!isNonHumanPrompt(row) && ledgerResendable(row.state, facts, resentAs)
       ? { resendable: true }
       : {}),
     ...(row.blockedBoundary ? { consentBoundary: row.blockedBoundary } : {}),

@@ -211,11 +211,15 @@ Deno.test("owner indicator sizes normal controls without changing the compact va
     styles,
     /\.otk-owner-indicator:not\(\.is-small\) \{\s*justify-content: center;\s*min-inline-size: var\(--control-size\);\s*block-size: var\(--control-size\);\s*padding: 0 var\(--space-1\);\s*\}/,
   );
-  assert(!styles.includes(".otk-owner-artwork > svg"));
-  assertMatch(
-    styles,
-    /\.otk-owner-artwork\[data-small\] > svg \{\s*inline-size: auto;\s*block-size: var\(--text-prose\);\s*\}/,
-  );
+  assert(!/>\s*svg\b/.test(styles));
+  for (const icon of ["ServerIcon", "ContainerIcon"]) {
+    assertMatch(
+      source,
+      new RegExp(
+        `<${icon}\\s+size=\\{props\\.small \\? "compact" : "chrome"\\}`,
+      ),
+    );
+  }
 });
 
 Deno.test("baby artwork uses the attributed Tabler baby-carriage paths", async () => {

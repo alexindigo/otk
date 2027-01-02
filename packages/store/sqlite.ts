@@ -5,10 +5,12 @@ import { transaction } from "./transaction.ts";
 import {
   type CheckpointConfig,
   type CheckpointDrainResult,
+  type CheckpointLease,
   type CheckpointWorkerError,
   DEFAULT_JOURNAL_SIZE_LIMIT_BYTES,
+  sharedCheckpoints,
   shouldSpawnCheckpointWorker,
-  WalCheckpointController,
+  type WalCheckpointController,
 } from "./wal-checkpoint.ts";
 import {
   processStorage,
@@ -30,13 +32,14 @@ export interface SqliteOptions {
   /** The application owns diagnostic level and transport; stdout is a protocol. */
   diagnostic?: (message: string) => void;
   availability?: StorageAvailability;
-  /** Off-thread WAL checkpoint worker (disables inline wal_autocheckpoint). */
+  /** Off-thread WAL checkpoint worker with a writer autocheckpoint backstop. */
   backgroundCheckpoint?: boolean;
   /** Optional threshold overrides for the background WAL checkpoint worker. */
   checkpoint?: Partial<CheckpointConfig>;
 }
 
 export const FALLBACK_WAL_AUTOCHECKPOINT = 1000;
+export const WRITER_AUTOCHECKPOINT_BACKSTOP = 20_000;
 
 export type SqliteFileSizes =
   | { state: "available"; databaseBytes: number; walBytes: number }
@@ -234,6 +237,7 @@ export class SqliteDb {
   readonly #probeWrite: () => void;
   readonly #storage: StorageConnection;
   readonly #checkpointer?: WalCheckpointController;
+  readonly #checkpointLease?: CheckpointLease;
   readonly #path: string;
   #closed = false;
   #closing?: Promise<void>;
@@ -335,6 +339,7 @@ export class SqliteDb {
           : value;
       },
     });
+    let storage: StorageConnection | undefined;
     try {
       guard("permissions", () => Deno.chmodSync(path, 0o600));
       // Install the lock wait before WAL selection (concurrent first open).
@@ -354,8 +359,8 @@ export class SqliteDb {
           options.backgroundCheckpoint,
         )
       ) {
-        db.exec("PRAGMA wal_autocheckpoint=0");
-        this.#checkpointer = new WalCheckpointController(
+        db.exec(`PRAGMA wal_autocheckpoint=${WRITER_AUTOCHECKPOINT_BACKSTOP}`);
+        this.#checkpointLease = sharedCheckpoints.acquire(
           resolve(path),
           options.checkpoint,
           options.diagnostic,
@@ -369,6 +374,7 @@ export class SqliteDb {
               observerError: this.observerError,
             }),
         );
+        this.#checkpointer = this.#checkpointLease.controller;
       }
       // A real committed page, not SELECT/free-space estimates, proves recovery.
       this.#probeWrite = () =>
@@ -381,17 +387,16 @@ export class SqliteDb {
           );
         });
       logSettings(db, options.diagnostic);
-      this.#storage = owner.register(path, this.#probeWrite);
+      this.#storage = storage = owner.register(path, this.#probeWrite);
     } catch (error) {
       // Checkpoint workers are lazy: no work is admitted during construction.
       try {
         db.close();
-      } catch (cleanup) {
-        throw new AggregateError(
-          [error, cleanup],
-          "SQLite startup and cleanup failed",
-          { cause: error },
-        );
+      } catch {
+        // Preserve the original construction failure.
+      } finally {
+        void this.#checkpointLease?.release().catch(() => {});
+        storage?.close();
       }
       throw error;
     }
@@ -418,7 +423,7 @@ export class SqliteDb {
   }
   /** Flush pending WAL checkpoints and shut down the background worker cleanly. */
   drainCheckpoints(): Promise<CheckpointDrainResult | undefined> {
-    return this.#checkpointer?.drain() ?? Promise.resolve(undefined);
+    return this.#checkpointLease?.release() ?? Promise.resolve(undefined);
   }
   /** Refuse new work immediately and join release of every owned connection. */
   close(): Promise<void> {

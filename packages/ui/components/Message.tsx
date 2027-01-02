@@ -1074,7 +1074,9 @@ export default function Message(
                           completion={props.completion}
                           leading={
                             <Show when={agents().leading}>
-                              {replySource}
+                              {(source) => (
+                                <MetaItem>{replySource(source)}</MetaItem>
+                              )}
                             </Show>
                           }
                           ref={sourceRegion(() =>
@@ -1089,10 +1091,12 @@ export default function Message(
                               when={presentation().time?.timing ||
                                 presentation().time?.fallback}
                             >
-                              <TimeValue
-                                class="otk-turn-time"
-                                value={messageTimeValue(presentation().time)}
-                              />
+                              <MetaItem>
+                                <TimeValue
+                                  class="otk-turn-time"
+                                  value={messageTimeValue(presentation().time)}
+                                />
+                              </MetaItem>
                             </Show>
                           }
                           work={
@@ -1118,7 +1122,11 @@ export default function Message(
                           <Show
                             when={formatAssistantModelLabel(message().model)}
                           >
-                            {(label) => <span>{label()}</span>}
+                            {(label) => (
+                              <MetaItem>
+                                <span>{label()}</span>
+                              </MetaItem>
+                            )}
                           </Show>
                           <Show when={presentation().usage}>
                             {(usage) => (
@@ -1142,28 +1150,36 @@ export default function Message(
                           </Show>
                           <For each={presentation().facts} keyed={false}>
                             {(fact) => (
-                              <Show
-                                when={metaTextToken(fact())}
-                                fallback={<span>{metaTextString(fact())}</span>}
-                              >
-                                {(count) => (
-                                  <UsageTokenCount
-                                    count={count()}
-                                    reserveLabelSpace
-                                  />
-                                )}
-                              </Show>
+                              <MetaItem>
+                                <Show
+                                  when={metaTextToken(fact())}
+                                  fallback={
+                                    <span>{metaTextString(fact())}</span>
+                                  }
+                                >
+                                  {(count) => (
+                                    <UsageTokenCount
+                                      count={count()}
+                                      reserveLabelSpace
+                                    />
+                                  )}
+                                </Show>
+                              </MetaItem>
                             )}
                           </For>
                           <Show when={message().interrupted}>
-                            <span>interrupted</span>
+                            <MetaItem>
+                              <span>interrupted</span>
+                            </MetaItem>
                           </Show>
                           {/* Fit turn-level metadata before the other agent facts. */}
                           <For
                             each={agents().additional}
                             keyed={(source) => source.agent}
                           >
-                            {replySource}
+                            {(source) => (
+                              <MetaItem>{replySource(source)}</MetaItem>
+                            )}
                           </For>
                         </MessageFooter>
                       </TurnPathRow>

@@ -7,6 +7,7 @@ import { ChevronIcon } from "../ChromeIcons.tsx";
 import ControlValue, { ControlIcon } from "../ControlValue.tsx";
 import { focusControl } from "../../keyboard/focus.ts";
 import Menu from "./Menu.tsx";
+import { useMenuItem } from "./menu-registry.ts";
 import "./MenuItem.css" with { type: "text" };
 
 export interface MenuItemFocus {
@@ -105,11 +106,16 @@ export default function MenuItem(props: MenuItemProps): Element {
       </Menu>
     );
   }
+  const item = useMenuItem({
+    label: () => props.label,
+    available: () => props.action.availability().available,
+  });
   if (props.kind === "action") {
     return (
       <ActionButton
         class="otk-menu-item-action"
         action={props.action}
+        menuItem={item}
         tooltip={props.tooltip}
         title={props.title}
       >
@@ -139,6 +145,7 @@ export default function MenuItem(props: MenuItemProps): Element {
       >
         <ActionButton
           action={command.action}
+          menuItem={item}
           hitAction={command.hitAction}
           menu={{ kind: "command", busy: command.showStatus }}
           tooltip={command.tooltip}
@@ -163,6 +170,7 @@ export default function MenuItem(props: MenuItemProps): Element {
   return (
     <ActionButton
       action={props.action}
+      menuItem={item}
       menu={{ kind: "row" }}
       tooltip={props.tooltip}
       label={props.kind === "plain" ? props.ariaLabel : undefined}

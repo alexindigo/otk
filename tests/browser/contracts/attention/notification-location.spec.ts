@@ -160,16 +160,17 @@ test("attention.notifications-name-the-background-project-and-task", {
   for (const { name, task, title, session } of running) {
     const card = page.locator(toast(session.id));
     await expect(card, `${name} completion`).toContainText("Session done");
-    await expect(card.locator(".otk-toast-project-name")).toHaveText(name);
-    await expect(card.locator(".otk-project-avatar")).toBeVisible();
+    await expect(card.locator(".otk-toast-project-name:visible"))
+      .toHaveText(name);
+    await expect(card.locator(".otk-project-avatar:visible")).toBeVisible();
     await expect(card.locator(".otk-toast-task")).toBeVisible();
-    await expect(card.locator(".otk-toast-task")).toHaveText(task);
+    await expect(card.locator(".otk-toast-task-name:visible")).toHaveText(task);
     await expect(card.getByRole("button", { name: title, exact: true }))
       .toBeVisible();
   }
   await expect(cards).toHaveCount(2);
   await expect(page).toHaveURL(new RegExp(`${current.id}$`));
-  const project = background.locator(".otk-toast-project");
+  const project = background.locator(".otk-toast-project:visible");
   const task = background.locator(".otk-toast-task");
   const session = background.locator(".otk-toast-session");
   const [projectBox, taskBox, sessionBox] = await Promise.all([

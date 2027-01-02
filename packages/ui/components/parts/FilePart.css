@@ -43,14 +43,6 @@
   border-radius: var(--radius-row);
   white-space: nowrap;
 }
-.otk-image-dialog-step svg {
-  display: block;
-  inline-size: 1em;
-  block-size: 1em;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.3;
-}
 .otk-image-dialog-footer-tools {
   display: flex;
   flex-wrap: wrap;

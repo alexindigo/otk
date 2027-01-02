@@ -23,7 +23,7 @@ Deno.test("ActionButton binds unsettled paint and busy semantics to its native f
   assert(source.includes("pending() || !!props.busy || !!props.unsettled"));
   assertMatch(
     source,
-    /class:\s*\[\s*props\.location\?\.class \?\? props\.selection\?\.class \?\? props\.class,\s*unsettledPaint\(\)\?\.class,?\s*\]\.filter\(Boolean\)\.join\(" "\) \|\| undefined/,
+    /class:\s*\[\s*props\.location\?\.class \?\? props\.selection\?\.class \?\? props\.class,\s*props\.menuItem\?\.class,\s*unsettledPaint\(\)\?\.class,?\s*\]\.filter\(Boolean\)\.join\(" "\) \|\| undefined/,
   );
   assert(source.includes("style: unsettledPaint()?.style"));
   const face = await Deno.readTextFile(

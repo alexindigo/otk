@@ -24,6 +24,7 @@ import AddImageToPrompt from "../AddImageToPrompt.tsx";
 import { FilePathServices } from "../PathLink.tsx";
 import { imageRead } from "../../features/image-reads.ts";
 import ImageThumbnail from "../ImageThumbnail.tsx";
+import { ChevronIcon, ChevronLeftIcon } from "../ChromeIcons.tsx";
 
 export interface ImageDialogInput {
   name: string;
@@ -149,9 +150,7 @@ function ImageDialogActions(props: { input: ImageDialogInput; close(): void }) {
             enabled={position().index > 1}
             run={() => props.input.step?.(-1)}
           >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="m10 3-5 5 5 5" />
-            </svg>
+            <ChevronLeftIcon />
           </ImageAction>
           <span aria-live="polite">
             {position().index} of {position().total}
@@ -163,9 +162,7 @@ function ImageDialogActions(props: { input: ImageDialogInput; close(): void }) {
             enabled={position().index < position().total}
             run={() => props.input.step?.(1)}
           >
-            <svg viewBox="0 0 16 16" aria-hidden="true">
-              <path d="m6 3 5 5-5 5" />
-            </svg>
+            <ChevronIcon />
           </ImageAction>
           <div class="otk-image-dialog-footer-tools">
             <Show when={props.input.addToPrompt?.(props.close)}>

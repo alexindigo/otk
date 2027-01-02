@@ -34,8 +34,6 @@
   font: inherit;
 }
 .otk-code-block-actions {
-  --control-size: calc(24 * var(--otk-unit));
-  --message-action-gap: calc(2 * var(--otk-unit));
   display: grid;
   grid-template-rows: var(--line-ui);
   align-items: center;

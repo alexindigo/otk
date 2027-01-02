@@ -42,9 +42,19 @@ const DisclosuresContext = createContext<Disclosures | null>(null);
 const DisclosureFocusContext = createContext<(() => boolean) | null>(null);
 export const DisclosureFocusHome = createContext<(() => void) | null>(null);
 /** Containers can supply placement for the native trigger. */
-export const TreeTriggerContext = createContext<string | null>(null);
+export interface DisclosureTriggerSlots {
+  readonly triggerClass: string;
+  readonly glyphSlotClass: string;
+  readonly leadSlotClass: string;
+  readonly captionSlotClass: string;
+  readonly compactGlyphSlotClass?: string;
+  readonly compactMetaSlotClass?: string;
+}
+export const TreeTriggerContext = createContext<
+  DisclosureTriggerSlots | null
+>(null);
 
-export function treeTriggerClass(): string | undefined {
+export function treeTriggerSlots(): DisclosureTriggerSlots | undefined {
   return useContext(TreeTriggerContext) ?? undefined;
 }
 
@@ -120,6 +130,7 @@ export function useDisclosureOwner() {
 
 function DisclosureIcon(
   props: {
+    class?: string;
     open?: boolean;
     continuation?: boolean;
     chevron?: boolean;
@@ -128,7 +139,7 @@ function DisclosureIcon(
 ): Element {
   return (
     <span
-      class={["otk-disclosure-icon", {
+      class={["otk-disclosure-icon", props.class, {
         "has-continuation": props.continuation,
         "is-box": !props.chevron && !props.card,
         "is-card-lead": !!props.card,
@@ -166,10 +177,11 @@ export type DisclosureCause = "pointer" | "keyboard" | "arrow";
 type PopupFace =
   & Pick<
     ComponentProps<"button">,
-    "name" | "aria-invalid" | "aria-describedby" | "style"
+    "name" | "aria-invalid" | "aria-describedby" | "style" | "tabindex"
   >
   & {
     target: string;
+    role?: "menuitem";
     applied: boolean;
     busy?: boolean;
     preview?: boolean;
@@ -230,6 +242,8 @@ export function DisclosureButton(props: {
       aria-expanded={props.expanded ? "true" : "false"}
       aria-controls={props.controls}
       aria-label={props.label}
+      role={props.popup?.role}
+      tabindex={props.popup?.tabindex}
       disabled={props.disabled}
       aria-disabled={props.pending ? "true" : undefined}
       aria-busy={props.popup || props.pending !== undefined
@@ -512,10 +526,14 @@ export function BoundDisclosure(
       {includeMeta ? props.meta?.() : undefined}
     </>
   );
-  const caption = (slot?: string) => (
-    <Show when={slot} fallback={<>{props.lead?.()}{label()}</>}>
-      <span class="otk-disclosure-lead">{props.lead?.()}</span>
-      <span class="otk-disclosure-caption">{label()}</span>
+  const caption = (slots?: DisclosureTriggerSlots) => (
+    <Show when={slots} fallback={<>{props.lead?.()}{label()}</>}>
+      <span class={["otk-disclosure-lead", slots?.leadSlotClass]}>
+        {props.lead?.()}
+      </span>
+      <span class={["otk-disclosure-caption", slots?.captionSlotClass]}>
+        {label()}
+      </span>
     </Show>
   );
   const change = (value: boolean, event: MouseEvent | KeyboardEvent) => {
@@ -573,19 +591,19 @@ export function BoundDisclosure(
     );
   }
   function Trigger() {
-    const slot = treeTriggerClass();
+    const slots = treeTriggerSlots();
     const inCompactTrack = () =>
-      slot === "otk-tree-trigger" &&
+      !!slots?.compactMetaSlotClass &&
       props.variant === "compact" && !!props.compactMeta;
     onCleanup(() => returnFocus(trigger));
     return (
       <DisclosureButton
         fold
         recordKind={props.recordKind}
-        noReorder={!!slot}
+        noReorder={!!slots}
         data={props.data}
-        class={[props.class, slot, {
-          "is-outgoing": !slot && props.outgoing,
+        class={[props.class, slots?.triggerClass, {
+          "is-outgoing": !slots && props.outgoing,
           "is-track-aligned": props.trackAligned,
           "is-meta": props.variant === "meta",
           "is-framed": props.framed,
@@ -616,15 +634,23 @@ export function BoundDisclosure(
           fallback={
             <>
               <DisclosureIcon
+                class={inCompactTrack()
+                  ? slots?.compactGlyphSlotClass
+                  : slots?.glyphSlotClass}
                 open={visible()}
                 chevron={props.indicator === "chevron"}
-                continuation={!slot && (props.kind === "activity" ||
+                continuation={!slots && (props.kind === "activity" ||
                   props.kind === "silent" || props.kind === "recordKinds" ||
                   props.kind === "failureDetails")}
               />
-              <Show when={props.variant !== "compact"}>{caption(slot)}</Show>
+              <Show when={props.variant !== "compact"}>{caption(slots)}</Show>
               <Show when={inCompactTrack()} fallback={props.compactMeta?.()}>
-                <span class="otk-disclosure-compact-meta">
+                <span
+                  class={[
+                    "otk-disclosure-compact-meta",
+                    slots?.compactMetaSlotClass,
+                  ]}
+                >
                   {props.compactMeta?.()}
                 </span>
               </Show>
@@ -637,15 +663,15 @@ export function BoundDisclosure(
     );
   }
   function Leaf() {
-    const slot = treeTriggerClass();
+    const slots = treeTriggerSlots();
     return (
       <span
-        class={["otk-disclosure-leaf", props.class, slot, {
+        class={["otk-disclosure-leaf", props.class, slots?.triggerClass, {
           "is-danger": props.tone === "danger",
         }]}
       >
-        <span />
-        {caption(slot)}
+        <span class={slots?.glyphSlotClass} />
+        {caption(slots)}
       </span>
     );
   }

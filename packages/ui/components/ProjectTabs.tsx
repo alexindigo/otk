@@ -644,18 +644,22 @@ export default function ProjectTabs(props: {
                 },
               },
               previous: (visible, page) => (
-                <EdgeTriangle
-                  direction="previous"
-                  visible={visible()}
-                  onClick={page}
-                />
+                <span class="otk-edge-slot">
+                  <EdgeTriangle
+                    direction="previous"
+                    visible={visible()}
+                    onClick={page}
+                  />
+                </span>
               ),
               next: (visible, page) => (
-                <EdgeTriangle
-                  direction="next"
-                  visible={visible()}
-                  onClick={page}
-                />
+                <span class="otk-edge-slot">
+                  <EdgeTriangle
+                    direction="next"
+                    visible={visible()}
+                    onClick={page}
+                  />
+                </span>
               ),
             }}
           >

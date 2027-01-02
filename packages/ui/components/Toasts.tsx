@@ -274,6 +274,29 @@ export default function Toasts(
                 {(loc) => {
                   const project = () => loc().project;
                   const sessionLabel = () => meta().session;
+                  const projectLabel = (compact = false) => (
+                    <span class="otk-toast-project">
+                      <ProjectAvatar {...project()} size="compact" />
+                      <span
+                        class={[
+                          "otk-toast-project-name otk-control-label",
+                          { "is-compact": compact },
+                        ]}
+                      >
+                        {project().name}
+                      </span>
+                    </span>
+                  );
+                  const taskLabel = (task: () => string, compact = false) => (
+                    <span
+                      class={[
+                        "otk-toast-task-name otk-control-label",
+                        { "is-compact": compact },
+                      ]}
+                    >
+                      {task()}
+                    </span>
+                  );
                   return (
                     <MetaRow
                       whole={!meta().href}
@@ -297,14 +320,9 @@ export default function Toasts(
                         required
                         class="otk-toast-project-item"
                         title={project().name}
-                        compactInPlace
+                        compact={projectLabel(true)}
                       >
-                        <span class="otk-toast-project">
-                          <ProjectAvatar {...project()} size="compact" />
-                          <span class="otk-toast-project-name otk-control-label">
-                            {project().name}
-                          </span>
-                        </span>
+                        {projectLabel()}
                       </MetaItem>
                       <Show when={loc().task}>
                         {(task) => (
@@ -313,14 +331,12 @@ export default function Toasts(
                             required={!sessionLabel() && !!meta().href}
                             class="otk-toast-task"
                             title={task()}
-                            compactInPlace={!!sessionLabel()}
+                            compact={sessionLabel()
+                              ? taskLabel(task, true)
+                              : undefined}
                           >
                             {sessionLabel()
-                              ? (
-                                <span class="otk-toast-task-name otk-control-label">
-                                  {task()}
-                                </span>
-                              )
+                              ? taskLabel(task)
                               : targetLabel(task)}
                           </MetaItem>
                         )}

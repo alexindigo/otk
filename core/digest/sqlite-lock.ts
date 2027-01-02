@@ -1,9 +1,21 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-/** Deno's pinned node:sqlite exposes the SQLite busy message and generic code. */
+import { sqliteBusyError } from "@otk/store";
+
 export function sqliteBusy(error: unknown): boolean {
-  return error instanceof Error &&
-    Reflect.get(error, "code") === "ERR_SQLITE_ERROR" &&
-    error.message === "database is locked";
+  return sqliteBusyError(error);
+}
+
+export function sqliteRetryDelayMs(
+  attempt: number,
+  retryms: number,
+  remaining: number,
+  random: () => number = Math.random,
+): number {
+  if (remaining <= 0) return 0;
+  const base = Math.max(1, retryms);
+  const cap = Math.min(Math.max(base, 500), base * 2 ** Math.min(attempt, 5));
+  const sample = Math.min(1, Math.max(0, random()));
+  return Math.min(remaining, Math.max(1, Math.ceil(sample * cap)));
 }
 
 /** Retry fail-fast lock admission through the caller's cooperative wait port. */
@@ -12,8 +24,10 @@ export async function sqliteRetry<T>(
   signal: AbortSignal,
   policy: { busyms: number; retryms: number },
   wait: <U>(readiness: Promise<U>) => Promise<U>,
+  random?: () => number,
 ): Promise<T> {
   let first: number | undefined;
+  let attempt = 0;
   for (;;) {
     signal.throwIfAborted();
     try {
@@ -30,7 +44,10 @@ export async function sqliteRetry<T>(
             signal.removeEventListener("abort", abort);
             resolve();
           };
-          const timer = setTimeout(finish, Math.min(policy.retryms, remaining));
+          const timer = setTimeout(
+            finish,
+            sqliteRetryDelayMs(attempt++, policy.retryms, remaining, random),
+          );
           const abort = () => {
             clearTimeout(timer);
             reject(signal.reason);

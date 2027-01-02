@@ -12,6 +12,9 @@
   max-height: 100%;
   box-sizing: border-box;
 }
+.otk-inline-takeover-slot {
+  margin-block-end: var(--message-gap, var(--space-6));
+}
 /* The dock supplies the gutters and constrains each row to one shared lane. */
 .otk-composer-dock > * {
   inline-size: min(100%, var(--lane-width));

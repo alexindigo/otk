@@ -162,7 +162,6 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/ChoiceFrame.tsx": 2,
   "packages/ui/components/NoticeFrame.tsx": 1,
   "packages/ui/components/DeletedSession.tsx": 2,
-  "packages/ui/components/EdgeTriangle.tsx": 1,
   "packages/ui/components/FailureContent.tsx": 2,
   "packages/ui/components/FeedbackStatus.tsx": 1,
   "packages/ui/components/FittedActions.tsx": 1,
@@ -188,7 +187,7 @@ const PENDING: Record<string, number> = {
   "packages/ui/components/SessionView.tsx": 1,
   "packages/ui/components/ServerIdentity.tsx": 1,
   "packages/ui/components/Settings.tsx": 2,
-  "packages/ui/components/Sidebar.tsx": 4,
+  "packages/ui/components/Sidebar.tsx": 3,
   "packages/ui/components/SidebarRow.tsx": 2, // Includes the existing project lamp action.
   "packages/ui/components/Tabs.tsx": 1,
   "packages/ui/components/ThemePicker.tsx": 1,

@@ -101,3 +101,25 @@ export {
   frecencyOptions,
   register as registerFrecency,
 } from "./features/frecency.ts";
+export {
+  assertToolSessionInScope,
+  HarnessToolDemand,
+  resolveSessionToolLocation,
+  toolScopeKey,
+} from "./tools/demand.ts";
+export {
+  escapePeerEnvelopeAttribute,
+  escapePeerEnvelopeText,
+  formatPeerMessageText,
+  formatPeerOriginLabel,
+  peerMessageIdempotencyFingerprint,
+  PeerMessagingFeature,
+  peerSentReceipt,
+  peerSessionToolDefinitions,
+  peerToolError,
+  peerToolResult,
+  resolvePeerTargetSessionID,
+  stripSessionQualifier,
+  validatePeerListInput,
+  validatePeerSendInput,
+} from "./features/peer-messaging.ts";

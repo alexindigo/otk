@@ -1,19 +1,8 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
-.otk-edge-slot {
-  flex: none;
-  display: grid;
-  place-items: center;
-  inline-size: var(--control-size);
-  block-size: var(--control-size);
-}
 .otk-edge-triangle {
   display: grid;
   place-items: center;
   inline-size: 100%;
   block-size: 100%;
   padding: 0;
-}
-.otk-edge-triangle svg {
-  inline-size: calc(16 * var(--otk-unit));
-  block-size: calc(16 * var(--otk-unit));
 }

@@ -7,14 +7,17 @@ export {
   type SqliteFileSizes,
   type SqliteStorageStats,
   writeExistingDatabase,
+  WRITER_AUTOCHECKPOINT_BACKSTOP,
 } from "./sqlite.ts";
 export {
   type CheckpointConfig,
   type CheckpointDrainResult,
+  type CheckpointLease,
   type CheckpointReadyInfo,
   type CheckpointResult,
   type CheckpointStats,
   type CheckpointWorkerError,
+  SharedCheckpointRegistry,
   WalCheckpointController,
 } from "./wal-checkpoint.ts";
 export {
@@ -24,11 +27,13 @@ export {
 export {
   type LedgerInput,
   type LedgerRow,
+  type PeerPromptOrigin,
   type PluginPromptAutomation,
   type PluginPromptOrigin,
   promptLedgerMigrations,
   PromptLedgerStore,
   type StoredLedgerState,
+  type StoredPromptOrigin,
 } from "./features/prompt-ledger.ts";
 export { PromptLedgerFiles } from "./features/prompt-ledger-files.ts";
 export {
@@ -39,6 +44,8 @@ export {
 } from "./features/saved-branches.ts";
 export {
   processStorage,
+  sqliteBusyError,
+  sqlitePrimaryCode,
   StorageAvailability,
   StorageFailure,
   storageProblem,
@@ -128,6 +135,15 @@ export {
   type PersistedDeliveryReceipt,
 } from "./features/finishes.ts";
 export {
+  DEFAULT_PERMISSION_ACTIVITY_KEEP_LATEST,
+  DEFAULT_PERMISSION_ACTIVITY_MAX_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_MIN_COUNT_AGE_MS,
+  DEFAULT_PERMISSION_ACTIVITY_PRUNE_BATCH,
+  isPrunableSettledActivity,
+  type PermissionActivityPruneCandidate,
+  type PermissionActivityPruneOptions,
+  type PermissionActivityPruneResult,
+  type PermissionActivityRetentionPolicy,
   type PermissionChange,
   type PermissionJournalState,
   permissionMigrations,

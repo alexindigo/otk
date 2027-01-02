@@ -39,6 +39,8 @@ let truncateStmt: StatementSync | undefined;
 let idleTimer: ReturnType<typeof setTimeout> | undefined;
 let idleRetries = 0;
 let prevCheckpointed = 0;
+let lastAttemptedLog = -1;
+let lastAttemptedCheckpointed = -1;
 const stats = createCheckpointStats();
 
 function readWalBytes(): number {
@@ -128,7 +130,24 @@ function runCheck(
   let state = observeWal();
   const plan = evaluateCheckpointAction(state, config, supportsNoop, force);
   if (plan.backpressure) stats.backpressureCount++;
-  if (plan.runPassive) state = runPassive();
+  const unchangedPinned = !force && supportsNoop &&
+    !config.allowOnlineTruncate &&
+    state.log === lastAttemptedLog &&
+    state.checkpointed === lastAttemptedCheckpointed &&
+    state.checkpointed < state.log;
+  if (plan.runPassive && !unchangedPinned) {
+    const beforeCheckpointed = state.checkpointed;
+    state = runPassive();
+    if (
+      state.checkpointed >= state.log || state.checkpointed > beforeCheckpointed
+    ) {
+      lastAttemptedLog = -1;
+      lastAttemptedCheckpointed = -1;
+    } else {
+      lastAttemptedLog = state.log;
+      lastAttemptedCheckpointed = state.checkpointed;
+    }
+  }
   if (shouldTruncateWal(state, config, isIdle)) state = runTruncate(state);
 
   stats.lastLogFrames = state.log;

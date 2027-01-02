@@ -23,11 +23,13 @@ import {
   type OutboxInput,
   type OutboxPrompt,
   type OutboxStatus,
+  type PeerPromptOrigin,
   type PromptBlocked,
   promptBranchBoundary,
   type PromptDeliveryCapability,
   type PromptEvidence,
   type PromptReceipt,
+  type PromptSelection,
   type PublicFailure,
   requestFingerprint,
   type ServerFrame,
@@ -62,7 +64,11 @@ import {
 } from "../../requests/policies.ts";
 import type { FrameSource } from "../../ws/connections.ts";
 import { object, sessionID, text } from "../../ws/params.ts";
-import type { RpcRegistry, SessionTarget } from "../../ws/registry.ts";
+import type {
+  RpcContext,
+  RpcRegistry,
+  SessionTarget,
+} from "../../ws/registry.ts";
 import { promptParts, selectionEdits } from "../prompt-parts.ts";
 import { capability } from "../session-capability.ts";
 import type { PreservePromptBranch } from "../saved-branches.ts";
@@ -89,6 +95,7 @@ import {
 import { commandInput } from "../commands.ts";
 import { shellInput } from "../shell.ts";
 import {
+  isNonHumanPrompt,
   ledgerItem,
   ledgerNativeCancellable,
   ledgerRecallable,
@@ -103,15 +110,30 @@ import {
   automationEvidenceValid,
   type AutomationHooks,
   automationMatches,
-  automationReleasesPayload,
   type AutomationSettlement,
   automationSettlementState,
+  nonHumanReleasesPayload,
   type PluginPrompt,
   type PluginPromptAdmission,
   pluginPromptPayload,
 } from "./automation.ts";
 
 type Row = LedgerRow<LedgerState>;
+export interface PeerPrompt {
+  sessionID: string;
+  messageID: string;
+  text: string;
+  delivery: "queue" | "steer";
+  fingerprint: string;
+  origin: PeerPromptOrigin;
+  selection: PromptSelection;
+}
+export interface PeerPromptReceipt {
+  targetSessionID: string;
+  messageID: string;
+  state: LedgerState;
+  deduplicated?: true;
+}
 type LedgerChanges = Pick<OutboxFrame, "settled" | "rejection">;
 
 export interface HandoffTimings {
@@ -537,10 +559,10 @@ export function nativeWithdrawalFact(
  * retain their draft for Edit/Recall, while accepted automation retires as
  * natively cancelled and never becomes a user draft. */
 export function observedAbsenceFact(
-  row: Pick<Row, "state" | "automation">,
+  row: Pick<Row, "state" | "automation" | "origin">,
 ): LedgerFact | undefined {
   if (row.state.phase === "accepted") {
-    return row.automation
+    return isNonHumanPrompt(row)
       ? { type: "withdrawn", by: "native-cancel" }
       : { type: "absent", reason: nativePromptAbsent };
   }
@@ -593,9 +615,9 @@ export function reconcileCheckedEvidence(
 /** Human Stop keeps human drafts for durable Recall; automation retires as
  * natively cancelled and is never reclassified as a user draft. */
 export function stopCancelledFact(
-  row: Pick<Row, "automation">,
+  row: Pick<Row, "automation" | "origin">,
 ): LedgerFact {
-  return row.automation
+  return isNonHumanPrompt(row)
     ? { type: "withdrawn", by: "native-cancel" }
     : { type: "stopped", reason: stoppedBeforeStart };
 }
@@ -700,6 +722,172 @@ export class PromptLedger implements FrameSource {
 
   isAutomationPrompt(sessionID: string, messageID: string): boolean {
     return !!this.#store.get(sessionID, messageID)?.automation;
+  }
+
+  async #admitTarget(
+    ctx: RpcContext,
+    id: string,
+    kind: "prompt" | "command" | "shell" = "prompt",
+    signal?: AbortSignal,
+  ): Promise<SessionTarget> {
+    const target = ctx.sessionTarget(id);
+    capability(
+      target,
+      kind === "command" ? "commands" : kind === "shell" ? "shell" : "prompt",
+    );
+    // Cold singleton targets can be proven from persistent evidence before
+    // native inventory is ready. Both enqueue and peer sends use this fence.
+    if (target.sessionAdmission && !target.sessionAdmission.owns(id)) {
+      const verdict = admitKnownLedgerSession({
+        sessionID: id,
+        admission: target.sessionAdmission,
+        metadata: this.index.getMetadata(id) ?? ctx.sessionMetadata?.(id),
+        directory: ctx.sessionReads.directory,
+        inLedger: this.#sessions.has(id) || this.#store.live(id).length > 0,
+        db: this.#store.db,
+      });
+      assertPublicationActive(target.sessionAdmission, id);
+      if (verdict === "rejected") {
+        throw new HarnessError("session", "That session is not available.");
+      }
+      if (verdict === "unknown") {
+        const reading = ctx.sessionReads.for(target).identities(
+          [id],
+          signal ?? ctx.execution?.signal,
+        );
+        const rows = await (ctx.execution?.wait?.(reading) ?? reading);
+        assertPublicationActive(target.sessionAdmission, id);
+        const row = rows.find((row) => row.id === id);
+        if (!row) {
+          throw new HarnessError("session", "That session is not available.");
+        }
+        assertSessionClaimed(target.sessionAdmission, row.id, row.parentID);
+      }
+    }
+    return target;
+  }
+
+  async preparePeerTarget(
+    sessionID: string,
+    ctx: RpcContext = this.rpc.context,
+    signal?: AbortSignal,
+  ): Promise<PromptSelection> {
+    const target = await this.#admitTarget(ctx, sessionID, "prompt", signal);
+    const reading = ctx.sessionReads.for(target).getSession(
+      sessionID,
+      signal ?? ctx.execution?.signal ?? this.#stop.signal,
+      "send",
+    );
+    const session = await (ctx.execution?.wait?.(reading) ?? reading);
+    return session.selection ?? {};
+  }
+
+  /** The caller hashes and resolves native selection BEFORE entering StoreWrite. */
+  admitPeerPromptInTx(input: PeerPrompt, tx: StoreWrite): PeerPromptReceipt {
+    const existing =
+      (input.origin.idempotencyKey
+        ? this.#store.findPeerByIdempotency(
+          input.sessionID,
+          input.origin.senderSessionID,
+          input.origin.idempotencyKey,
+        )
+        : undefined) ?? this.#store.get(input.sessionID, input.messageID);
+    if (existing) {
+      if (
+        existing.origin?.kind !== "peer" || existing.kind !== "prompt" ||
+        existing.origin.senderSessionID !== input.origin.senderSessionID ||
+        existing.fingerprint !== input.fingerprint ||
+        existing.origin.messageKind !== input.origin.messageKind
+      ) {
+        throw new HarnessError(
+          "request.conflict",
+          "That peer message identity already has different input.",
+        );
+      }
+      return {
+        targetSessionID: input.sessionID,
+        messageID: existing.messageID,
+        state: existing.state,
+        deduplicated: true,
+      };
+    }
+    const body: OutboxPrompt = {
+      sessionID: input.sessionID,
+      messageID: input.messageID,
+      mode: "normal",
+      delivery: input.delivery,
+      parts: [{ kind: "text", text: input.text }],
+      ...input.selection,
+      selectionEdits: [],
+    };
+    let state = this.#store.admit({
+      sessionID: input.sessionID,
+      messageID: input.messageID,
+      intent: input.delivery,
+      kind: "prompt",
+      createdAt: Date.now(),
+      fingerprint: input.fingerprint,
+      payload: canonicalRequest(body),
+      origin: input.origin,
+    }, tx);
+    if (!state) {
+      throw new HarnessError(
+        "request.conflict",
+        "Peer message identity conflict.",
+      );
+    }
+    const fenced = this.#consumeFencedPending(input.sessionID, input.messageID);
+    let settled: OutboxFrame["settled"];
+    if ((this.#stopping.has(input.sessionID) || fenced) && ledgerLocal(state)) {
+      const row = this.#store.get(input.sessionID, input.messageID)!;
+      const fact = stopCancelledFact(row);
+      this.#write(row, fact, tx);
+      state = ledgerTransition(state, fact);
+      settled = [{ messageID: input.messageID, state }];
+    }
+    this.#after(tx, input.sessionID, settled);
+    return {
+      targetSessionID: input.sessionID,
+      messageID: input.messageID,
+      state,
+    };
+  }
+
+  peerMessageStatus(
+    targetSessionID: string,
+    messageID: string,
+    senderSessionID?: string,
+  ): PeerPromptReceipt | null {
+    const row = this.#store.get(targetSessionID, messageID);
+    if (
+      row?.origin?.kind !== "peer" ||
+      senderSessionID !== undefined &&
+        row.origin.senderSessionID !== senderSessionID
+    ) return null;
+    return { targetSessionID, messageID, state: row.state };
+  }
+
+  async checkPeerMessage(
+    targetSessionID: string,
+    messageID: string,
+    senderSessionID: string | undefined,
+    signal: AbortSignal,
+    wait: <T>(read: Promise<T>) => Promise<T> = (read) => read,
+  ): Promise<PeerPromptReceipt | null> {
+    const status = this.peerMessageStatus(
+      targetSessionID,
+      messageID,
+      senderSessionID,
+    );
+    if (!status) return null;
+    if (checkSubmissionEligibility(status.state) === "check") {
+      await this.#checkSubmission(
+        { sessionID: targetSessionID, messageID },
+        signal,
+        wait,
+      );
+    }
+    return this.peerMessageStatus(targetSessionID, messageID, senderSessionID);
   }
 
   /** The plugin feature supplies authoritative synchronous evidence, never a
@@ -1200,54 +1388,8 @@ export class PromptLedger implements FrameSource {
       execution: localExecution(scope, enqueued),
       params: ledgerInput,
       handler: async (ctx, input) => {
-        const target = ctx.sessionTarget(input.sessionID);
         const kind = ledgerKind(input);
-        capability(
-          target,
-          kind === "command"
-            ? "commands"
-            : kind === "shell"
-            ? "shell"
-            : "prompt",
-        );
-        // Session IDs are globally owner-qualified. On a cold singleton, admit
-        // sessions already proven in OTK's persistent index/directory/store
-        // without blocking on native `identities()` while the harness connects.
-        if (
-          target.sessionAdmission &&
-          !target.sessionAdmission.owns(input.sessionID)
-        ) {
-          const verdict = admitKnownLedgerSession({
-            sessionID: input.sessionID,
-            admission: target.sessionAdmission,
-            metadata: this.index.getMetadata(input.sessionID) ??
-              ctx.sessionMetadata?.(input.sessionID),
-            directory: ctx.sessionReads.directory,
-            inLedger: this.#sessions.has(input.sessionID) ||
-              this.#store.live(input.sessionID).length > 0,
-            db,
-          });
-          assertPublicationActive(target.sessionAdmission, input.sessionID);
-          if (verdict === "rejected") {
-            throw new HarnessError("session", "That session is not available.");
-          }
-          if (verdict === "unknown") {
-            const reading = ctx.sessionReads.for(target).identities(
-              [input.sessionID],
-              ctx.execution?.signal,
-            );
-            const rows = await (ctx.execution?.wait?.(reading) ?? reading);
-            assertPublicationActive(target.sessionAdmission, input.sessionID);
-            const row = rows.find((row) => row.id === input.sessionID);
-            if (!row) {
-              throw new HarnessError(
-                "session",
-                "That session is not available.",
-              );
-            }
-            assertSessionClaimed(target.sessionAdmission, row.id, row.parentID);
-          }
-        }
+        await this.#admitTarget(ctx, input.sessionID, kind);
         const { afterRecall, ...rest } = input;
         const { branchScope, branchConsent, ...body } = rest as OutboxPrompt;
         const payload = canonicalRequest(body);
@@ -1319,7 +1461,7 @@ export class PromptLedger implements FrameSource {
       handler: (ctx, target) =>
         localWrite(ctx, (tx) => {
           const row = this.#store.get(target.sessionID, target.messageID);
-          const queued = !!row &&
+          const queued = !!row && !isNonHumanPrompt(row) &&
             row.blockedBoundary === target.boundary &&
             this.#write(row, { type: "requeue" }, tx, {
               expect: target.boundary,
@@ -1362,9 +1504,9 @@ export class PromptLedger implements FrameSource {
       execution: readExecution(({ sessionID }) => ({ sessionID })),
       handler: (_, { sessionID }) =>
         this.#store.live(sessionID)
-          .filter(({ automation, state }) =>
-            !automation && state.phase === "settled" &&
-            state.reason === stoppedBeforeStart
+          .filter((row) =>
+            !isNonHumanPrompt(row) && row.state.phase === "settled" &&
+            row.state.reason === stoppedBeforeStart
           )
           .map(({ messageID }) => messageID),
     });
@@ -1393,7 +1535,10 @@ export class PromptLedger implements FrameSource {
         const recalledAlready = (row: Row) =>
           row.state.phase === "withdrawn" && row.state.by !== "discard";
         let current = rows();
-        if (current.length !== target.messages.length) {
+        if (
+          current.length !== target.messages.length ||
+          current.some(isNonHumanPrompt)
+        ) {
           return { recalled: false };
         }
         // A replayed Recall finds its own completed withdrawal.
@@ -1544,18 +1689,22 @@ export class PromptLedger implements FrameSource {
   }
 
   #stopLocal(id: string): void {
-    const stop = { type: "stopped", reason: stoppedBeforeStart } as const;
     this.#store.db.write((tx) => {
+      const settled: { messageID: string; state: LedgerState }[] = [];
       for (const row of this.#store.live(id)) {
         if (ledgerLocal(row.state)) {
-          this.#write(
-            row,
-            row.automation ? { type: "withdrawn", by: "expired" } : stop,
-            tx,
-          );
+          const fact: LedgerFact = row.automation
+            ? { type: "withdrawn", by: "expired" }
+            : stopCancelledFact(row);
+          if (this.#write(row, fact, tx) && fact.type === "withdrawn") {
+            settled.push({
+              messageID: row.messageID,
+              state: ledgerTransition(row.state, fact),
+            });
+          }
         }
       }
-      this.#after(tx, id);
+      this.#after(tx, id, settled.length ? settled : undefined);
     });
   }
 
@@ -1642,14 +1791,14 @@ export class PromptLedger implements FrameSource {
   /** An explicit Send again is offered only where delivery stays unknown
    * without an exact native check, and only once. */
   #resendable(row: Row): boolean {
-    return !row.automation && ledgerResendable(
+    return !isNonHumanPrompt(row) && ledgerResendable(
       row.state,
       this.#facts(row.sessionID),
       this.#store.successor(row.sessionID, row.messageID),
     );
   }
   #recallable(row: Row): boolean {
-    return !row.automation &&
+    return !isNonHumanPrompt(row) &&
       ledgerRecallable(row.state, this.#facts(row.sessionID));
   }
 
@@ -1714,7 +1863,7 @@ export class PromptLedger implements FrameSource {
         // Native acceptance never reacquires an automation payload released
         // during uncertainty; its attribution and receipt remain durable.
         release: row.payloadRef === null || ledgerFinal(next) ||
-          !!row.automation && automationReleasesPayload(next),
+          isNonHumanPrompt(row) && nonHumanReleasesPayload(next),
         ...boundary,
       }, scope);
       if (
@@ -1746,7 +1895,8 @@ export class PromptLedger implements FrameSource {
       this.#started.set(row.sessionID, shown);
     }
     const settled = next.phase === "withdrawn" ||
-        next.phase === "settled" && next.result === "ok"
+        next.phase === "settled" &&
+          (next.result === "ok" || isNonHumanPrompt(row))
       ? [{ messageID: row.messageID, state: next }]
       : undefined;
     this.#publish(
@@ -2212,7 +2362,7 @@ export class PromptLedger implements FrameSource {
         else if (
           this.#handoffReason.get(id) === "stop" || this.#stopping.has(id)
         ) {
-          this.#apply(local, { type: "stopped", reason: stoppedBeforeStart });
+          this.#apply(local, stopCancelledFact(local));
         }
       }
       settled = true;
@@ -2276,6 +2426,25 @@ export class PromptLedger implements FrameSource {
           }
           const before = this.#store.get(id, row.messageID);
           if (!before || !sameBranchAdmission(row, before)) return;
+          const peerPrompt = before.origin?.kind === "peer";
+          const readPeerBranch = async (
+            reads: ReturnType<RpcRegistry["context"]["sessionReads"]["for"]>,
+            snapshot?: ContentSession,
+          ): Promise<
+            { boundary: null; refused?: undefined } | { refused: string }
+          > => {
+            const session = snapshot ??
+              await reads.getSession(id, signal, "send");
+            if (session.archived) {
+              return { refused: "The target session is archived." };
+            }
+            if (session.revert !== undefined) {
+              return {
+                refused: "The target session has a staged conversation branch.",
+              };
+            }
+            return { boundary: null };
+          };
           const readAutomationBranch = async (
             reads: ReturnType<RpcRegistry["context"]["sessionReads"]["for"]>,
             snapshot?: ContentSession,
@@ -2287,10 +2456,27 @@ export class PromptLedger implements FrameSource {
               ? undefined
               : { boundary: null };
           };
-          const deferredPreflight = !before.automation &&
+          const deferredPreflight = !before.automation && !peerPrompt &&
             before.kind === "prompt" &&
             capability(resolved.target, "prompt").fencedPreflight === true;
-          let checked = before.automation
+          const peerCheck = peerPrompt
+            ? await wait(readPeerBranch(resolved.reads))
+            : undefined;
+          if (peerPrompt) {
+            signal.throwIfAborted();
+            const latest = this.#store.get(id, row.messageID);
+            if (!sameBranchAdmission(before, latest)) return;
+            if (peerCheck?.refused) {
+              this.#apply(latest!, {
+                type: "refused",
+                reason: peerCheck.refused,
+              });
+              return;
+            }
+          }
+          let checked = peerPrompt
+            ? { boundary: null }
+            : before.automation
             ? await wait(readAutomationBranch(resolved.reads))
             : before.kind === "prompt" && !deferredPreflight
             ? await this.#checkBranch(before, resolved.target, wait, signal)
@@ -2386,6 +2572,20 @@ export class PromptLedger implements FrameSource {
                 markHanded();
                 return;
               }
+              if (peerPrompt) {
+                const peerCheck = await readPeerBranch(reads, snapshot);
+                signal.throwIfAborted();
+                if (peerCheck.refused) {
+                  throw new OperationFailure(
+                    "rejected",
+                    "peer.branch-refused",
+                    undefined,
+                    { reason: peerCheck.refused },
+                  );
+                }
+                markHanded();
+                return;
+              }
               if (!checked) {
                 checked = await this.#checkBranch(
                   before,
@@ -2432,7 +2632,7 @@ export class PromptLedger implements FrameSource {
                   key: row.messageID,
                   clientID: "outbox",
                   window: "outbox",
-                  origin: "composer",
+                  origin: row.origin?.kind === "peer" ? "api" : "composer",
                 },
                 progress: observePrompt,
                 handoffTiming(stage, ms) {
@@ -2478,8 +2678,16 @@ export class PromptLedger implements FrameSource {
               cause.code === "prompt.branch-held"
             ) return;
             if (!handed) markHanded();
-            fact = row.automation && cause instanceof OperationFailure &&
-                cause.code === "automation.expired"
+            fact = peerPrompt && cause instanceof OperationFailure &&
+                cause.code === "peer.branch-refused"
+              ? {
+                type: "refused",
+                reason: typeof cause.facts?.reason === "string"
+                  ? cause.facts.reason
+                  : "The peer target branch changed.",
+              }
+              : row.automation && cause instanceof OperationFailure &&
+                  cause.code === "automation.expired"
               ? { type: "deferred", reason: "session-operation" }
               : failureFact(cause, attempted, delivery);
             if (fact.type === "refused" && cause instanceof OperationFailure) {

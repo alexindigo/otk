@@ -4,6 +4,7 @@ import { ShieldCheckIcon } from "../../components/ChromeIcons.tsx";
 import SelectionContent from "../../components/SelectionContent.tsx";
 import { selection } from "../../components/selection.ts";
 import Menu from "../../components/surface/Menu.tsx";
+import { useMenuItem } from "../../components/surface/menu-registry.ts";
 import { tooltip } from "../../components/tooltip.ts";
 import { approvalPaint } from "../../components/Unsettled.tsx";
 export { approvalPaint } from "../../components/Unsettled.tsx";
@@ -60,26 +61,40 @@ export default function PermissionsToggle(props: {
       ].join(" ")}
     >
       <For each={choices}>
-        {(choice) => (
-          <button
-            type="button"
-            disabled={props.readOnly}
-            data-otk-selection="vertical"
-            {...tooltip(`${choice.label} - ${choice.help}`)}
-            {...selection({
-              kind: "pressed",
-              selected:
-                (props.requested ? props.requested.choice : props.selected) ===
+        {(choice) => {
+          const item = useMenuItem({
+            label: () => choice.label,
+            available: () => !props.readOnly,
+          });
+          return (
+            <button
+              type="button"
+              ref={item?.ref}
+              role={item?.role}
+              tabindex={item?.tabIndex()}
+              disabled={props.readOnly}
+              data-otk-selection="vertical"
+              {...tooltip(`${choice.label} - ${choice.help}`)}
+              {...selection({
+                class: item?.class,
+                kind: "pressed",
+                selected: (props.requested
+                  ? props.requested.choice
+                  : props.selected) ===
                   choice.enabled,
-            })}
-            aria-busy={props.requested?.choice === choice.enabled
-              ? "true"
-              : undefined}
-            onClick={() => props.onChoose(choice.enabled)}
-          >
-            <SelectionContent>{choice.label}</SelectionContent>
-          </button>
-        )}
+              })}
+              aria-busy={props.requested?.choice === choice.enabled
+                ? "true"
+                : undefined}
+              onClick={(event) => {
+                props.onChoose(choice.enabled);
+                item?.onActivate(event);
+              }}
+            >
+              <SelectionContent>{choice.label}</SelectionContent>
+            </button>
+          );
+        }}
       </For>
     </Menu>
   );

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { tooltip } from "./tooltip.ts";
 import PaneState from "./PaneState.tsx";
+import ButtonFace from "./ButtonFace.tsx";
+import { PlusIcon } from "./ChromeIcons.tsx";
 import "./Sidebar.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
 import { selection } from "./selection.ts";
@@ -117,12 +119,10 @@ export default function Sidebar(
                       <h3 title={group().directory}>
                         {shortDirectory(group().directory)}
                       </h3>
-                      <button
-                        {...tooltip(
-                          "New session - start a conversation in this directory.",
-                        )}
+                      <ButtonFace
+                        help="New session - start a conversation in this directory."
                         type="button"
-                        class="otk-legacy-new-session"
+                        class="otk-icon-button otk-legacy-new-session"
                         aria-label={`New session in ${group().directory}`}
                         disabled={sidecar().status !== "connected"}
                         onClick={() =>
@@ -131,8 +131,8 @@ export default function Sidebar(
                             directory: group().directory,
                           })}
                       >
-                        +
-                      </button>
+                        <PlusIcon />
+                      </ButtonFace>
                     </div>
                     <For
                       each={group().entries}

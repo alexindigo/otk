@@ -173,6 +173,9 @@ export default function Popover(props: {
   trigger?: Element;
   /** Caller-owned style on the trigger, without selecting its internal wrapper. */
   triggerClass?: string;
+  triggerRole?: "menuitem";
+  triggerTabIndex?: number;
+  triggerRef?(element: HTMLButtonElement): void;
   triggerOn?: boolean;
   triggerUnsettled?: UnsettledPaint;
   triggerAttributes?:
@@ -191,7 +194,6 @@ export default function Popover(props: {
   density?: "menu";
   scroll?: SurfaceScroll;
   class?: string;
-  dismissOnAction?: boolean;
   /** Non-modal detail previews, available on hover and keyboard focus. */
   preview?: boolean;
   /** A preview can describe a real navigation link instead of a button. */
@@ -595,8 +597,11 @@ export default function Popover(props: {
               ref={(element) => {
                 trigger = element;
                 triggerFacts.ref(element);
+                props.triggerRef?.(element);
               }}
               face={{
+                role: props.triggerRole,
+                tabindex: props.triggerTabIndex,
                 name: props.triggerAttributes?.name,
                 "aria-invalid": props.triggerAttributes?.["aria-invalid"],
                 "aria-describedby": props.preview
@@ -715,12 +720,6 @@ export default function Popover(props: {
             onToggle={() => {
               // Reconcile native settlement without notifying consumers twice.
               setOpen(panel.matches(":popover-open"));
-            }}
-            onClick={(event) => {
-              const button = (event.target as HTMLElement).closest("button");
-              if (props.dismissOnAction && button && !button.disabled) {
-                dismiss(undefined, event.detail ? "pointer" : "keyboard");
-              }
             }}
           >
             <Surface

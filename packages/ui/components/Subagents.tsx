@@ -37,6 +37,7 @@ import EntityPill from "./EntityPill.tsx";
 import TimeValue from "./TimeValue.tsx";
 import TimeText from "./TimeText.tsx";
 import Menu from "./surface/Menu.tsx";
+import { useMenuItem } from "./surface/menu-registry.ts";
 import ProgressStatus from "./ProgressStatus.tsx";
 import type { PopoverControl } from "./surface/Popover.tsx";
 import { selection } from "./selection.ts";
@@ -120,7 +121,7 @@ export default function Subagents(
       pendingLabel="Clearing..."
       status="slot"
     >
-      <CheckAllIcon />
+      <CheckAllIcon size="compact" />
       <span class="otk-control-label">Clear finished</span>
     </ActionButton>
   );
@@ -189,6 +190,11 @@ export default function Subagents(
                     // The key is the immutable identity for this row's lifetime.
                     const id = item();
                     const key = entityKey("session", id);
+                    const menuItem = useMenuItem({
+                      label: () => props.title(id),
+                      available: () =>
+                        props.openAction(id).availability().available,
+                    });
                     const evidence = () => {
                       const store = entities();
                       return store && !store.isStale
@@ -203,6 +209,7 @@ export default function Subagents(
                         <div class="otk-subagent-navigation">
                           <ActionButton
                             action={props.openAction(id)}
+                            menuItem={menuItem}
                             selection={selection({
                               class: "otk-subagent-name",
                               kind: "current",
@@ -273,6 +280,7 @@ export default function Subagents(
                         <div class="otk-subagent-terminate">
                           <Show when={group().kind === "running"}>
                             <TerminateButton
+                              menuItem
                               action={termination.action(id, props.title(id))}
                               name={props.title(id)}
                               busy={termination.busy(id)}

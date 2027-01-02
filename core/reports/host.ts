@@ -40,6 +40,7 @@ import {
   type AgentColor,
   compareTranscriptVersion,
   type ContentSession,
+  isCancellation,
   isProgressCode,
   isSessionID,
   type MessagePage,
@@ -112,7 +113,10 @@ import { catalogAgentColor, hostedCatalogs } from "./hosted-catalogs.ts";
 import { legacyRecordStorage } from "./legacy-record-storage.ts";
 import { hostedCatalogSnapshots } from "./catalog-snapshots.ts";
 import { publicReadFailure } from "./read-failure.ts";
-import { importInstanceRecords } from "./instance-storage.ts";
+import {
+  importInstanceRecords,
+  retireLegacyInstanceRecords,
+} from "./instance-storage.ts";
 
 type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
 
@@ -712,6 +716,7 @@ export function hostContractAdapter(
   let bridgeSink: HarnessSink | undefined;
   let readsView: ReportedReads | undefined;
   let started = false;
+  let legacyRetirement: Promise<void> | undefined;
   let digestConnected = false, replaceDigestSetup = false;
   let reader: ReaderGenerations | undefined;
   let sink = options.sink;
@@ -1009,6 +1014,7 @@ export function hostContractAdapter(
   async function detach() {
     publication.ownerLost();
     life.abort();
+    const pendingRetirement = legacyRetirement;
     readerHistory.reset();
     if (options.startDigest && digestConnected) {
       options.digest?.readerStatus?.(false);
@@ -1036,6 +1042,7 @@ export function hostContractAdapter(
         ));
       }
     } finally {
+      await pendingRetirement;
       started = false;
       nativeHolds.clear();
       placed = undefined;
@@ -1538,6 +1545,29 @@ export function hostContractAdapter(
         // Startup includes installing the project seeds it reported.
         await bridge.projectsSettled();
         started = true;
+        if (
+          storage && options.adapterStorage &&
+          !life.signal.aborted && !legacyRetirement
+        ) {
+          const legacyStorage = storage;
+          const targetStorage = options.adapterStorage();
+          const retirementSignal = life.signal;
+          const retirement = retireLegacyInstanceRecords(
+            legacyStorage,
+            targetStorage,
+            call(retirementSignal),
+          ).then(() => undefined).catch((error) => {
+            if (!retirementSignal.aborted && !isCancellation(error)) {
+              bridgeDeps.diagnostic({
+                report: "legacy-record-retirement",
+                error,
+              });
+            }
+          }).finally(() => {
+            if (legacyRetirement === retirement) legacyRetirement = undefined;
+          });
+          legacyRetirement = retirement;
+        }
       } catch (error) {
         const stopped = startupSignal.aborted &&
           error instanceof DOMException && error.name === "AbortError";

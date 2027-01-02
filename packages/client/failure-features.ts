@@ -540,7 +540,7 @@ function presentFailureNote(failure: PublicFailure, isolate = false): Note {
   const { occurrence: _occurrence, ...value } = feedback.failure!;
   const target = failure.facts?.target;
   return {
-    id: failure.code.startsWith("storage.")
+    id: failure.code === "storage.full" || failure.code === "storage.io"
       ? `storage/${target?.sidecarId ?? "local"}`
       : `failure/${feedback.identity}`,
     kind: feedback.kind === "error" ? "error" : "info",
