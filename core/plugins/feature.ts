@@ -871,12 +871,11 @@ export class PluginFeature implements FrameSource {
       ...(taskID ? { taskID } : {}),
       ...(task?.name ? { taskName: task.name } : {}),
       directory: location.directory,
-      projectKey: task?.directory ??
-        this.options.index.hierarchy.project(
-          location.directory,
-          entry?.projectID,
-          sessionID,
-        ),
+      projectKey: this.options.index.hierarchy.project(
+        task?.directory ?? location.directory,
+        entry?.projectID,
+        sessionID,
+      ),
       instanceID: location.instanceID,
     };
   }

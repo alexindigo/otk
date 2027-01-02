@@ -594,6 +594,12 @@ recovery keeps the attachment stable; tool calls return
 reloads reconnect automatically. Harnesses without tool-host support do not
 receive agent tools; their panels and storage still work.
 
+Opening or subscribing to a session attaches plugin tools proactively. A first
+prompt sent directly to an idle, unsubscribed directory can start before the
+asynchronous Client-MCP handshake finishes: OpenCode exposes no
+client-attachment readiness signal. Subsequent turns and subscribed sessions
+have tools attached.
+
 OpenCode exposes the server as a Code Mode namespace, for example
 `tools["otk-ticketing"].ticket_create(...)`. Native direct tool naming preserves
 the hyphen in `otk-ticketing_ticket_create`; callers should use the tool names

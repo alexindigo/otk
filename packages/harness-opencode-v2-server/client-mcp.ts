@@ -28,6 +28,18 @@ export interface ClientMcpOptions {
 function object(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
+export function sameToolEndpoint(
+  a: Endpoint | undefined,
+  b: Endpoint,
+): boolean {
+  if (!a || a.url !== b.url) return false;
+  const headers = [a, b].map((endpoint) =>
+    Object.entries(serviceHeaders(endpoint)).sort(([a], [b]) =>
+      a.localeCompare(b)
+    )
+  );
+  return JSON.stringify(headers[0]) === JSON.stringify(headers[1]);
+}
 /** The native client is the MCP client; OTK answers server requests on this socket. */
 export class V2ClientMcpPeer implements ToolHostHandle {
   #endpoint?: Endpoint;
@@ -76,6 +88,10 @@ export class V2ClientMcpPeer implements ToolHostHandle {
   }
   reconnect(endpoint: Endpoint): void {
     if (this.#closed) return;
+    if (
+      this.#socket && this.#socket.readyState < 2 &&
+      sameToolEndpoint(this.#endpoint, endpoint)
+    ) return;
     this.#endpoint = endpoint;
     this.#clearRetry();
     this.#disconnect();

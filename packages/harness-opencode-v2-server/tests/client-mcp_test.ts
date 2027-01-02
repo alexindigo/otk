@@ -4,7 +4,7 @@ import type {
   ToolHostAttachmentInput,
   ToolHostCallContext,
 } from "@otk/contract";
-import { V2ClientMcpPeer } from "../client-mcp.ts";
+import { sameToolEndpoint, V2ClientMcpPeer } from "../client-mcp.ts";
 import { opencodeV2SessionID as ids } from "../ids.ts";
 
 class Socket extends EventTarget {
@@ -35,6 +35,30 @@ const tool = {
   inputSchema: { type: "object" },
   readOnlyHint: true,
 };
+const endpoint = {
+  url: "https://native.test",
+  auth: { type: "basic" as const, username: "opencode", password: "private" },
+};
+Deno.test("tool endpoints compare URL and effective service headers by value", () => {
+  assert(sameToolEndpoint(endpoint, structuredClone(endpoint)));
+  assert(sameToolEndpoint({ url: endpoint.url }, {
+    url: endpoint.url,
+    auth: undefined,
+  }));
+  assertEquals(sameToolEndpoint(undefined, endpoint), false);
+  assertEquals(
+    sameToolEndpoint(endpoint, { ...endpoint, url: "https://other.test" }),
+    false,
+  );
+  assertEquals(
+    sameToolEndpoint(endpoint, {
+      ...endpoint,
+      auth: { ...endpoint.auth, password: "changed" },
+    }),
+    false,
+  );
+  assertEquals(sameToolEndpoint(endpoint, { url: endpoint.url }), false);
+});
 function fixture(
   call: ToolHostAttachmentInput["call"] = () =>
     Promise.resolve({ content: [{ type: "text", text: "created" }] }),
@@ -44,33 +68,34 @@ function fixture(
   const timers = new Map<number, () => void>();
   const delays: number[] = [];
   let sequence = 0;
-  const peer = new V2ClientMcpPeer({
-    directory: "/project with space",
-    serverName: "otk-ticketing",
-    serverVersion: "1.0",
-    instructions: "Read ticketing first",
-    tools: [tool],
-    call,
-  }, {
-    url: "https://native.test",
-    auth: { type: "basic", username: "opencode", password: "private" },
-  }, {
-    webSocketFactory(url, headers) {
-      targets.push({ url, headers });
-      const socket = new Socket();
-      sockets.push(socket);
-      return socket;
+  const peer = new V2ClientMcpPeer(
+    {
+      directory: "/project with space",
+      serverName: "otk-ticketing",
+      serverVersion: "1.0",
+      instructions: "Read ticketing first",
+      tools: [tool],
+      call,
     },
-    setTimeout(fn, ms) {
-      const id = ++sequence;
-      timers.set(id, fn);
-      delays.push(ms);
-      return id;
+    endpoint,
+    {
+      webSocketFactory(url, headers) {
+        targets.push({ url, headers });
+        const socket = new Socket();
+        sockets.push(socket);
+        return socket;
+      },
+      setTimeout(fn, ms) {
+        const id = ++sequence;
+        timers.set(id, fn);
+        delays.push(ms);
+        return id;
+      },
+      clearTimeout(id) {
+        timers.delete(id);
+      },
     },
-    clearTimeout(id) {
-      timers.delete(id);
-    },
-  });
+  );
   function retry(): void {
     const [id, fn] = timers.entries().next().value!;
     timers.delete(id);
@@ -78,6 +103,93 @@ function fixture(
   }
   return { peer, sockets, targets, timers, delays, retry };
 }
+Deno.test("client MCP unchanged endpoint preserves open and connecting sockets and in-flight calls", async () => {
+  for (const readyState of [0, 1]) {
+    let signal: AbortSignal | undefined;
+    const pending = Promise.withResolvers<{ content: [] }>();
+    const f = fixture((_name, _args, _context, active) => {
+      signal = active;
+      return pending.promise;
+    });
+    try {
+      const socket = f.sockets[0];
+      socket.request(1, "tools/call", { name: "create" });
+      socket.readyState = readyState;
+      f.peer.reconnect({
+        url: endpoint.url,
+        auth: { ...endpoint.auth },
+      });
+      assertEquals(f.sockets.length, 1);
+      assertEquals(socket.readyState, readyState);
+      assertEquals(signal?.aborted, false);
+      socket.readyState = 1;
+      pending.resolve({ content: [] });
+      await Promise.resolve();
+      assertEquals(socket.frames, [{
+        jsonrpc: "2.0",
+        id: 1,
+        result: { content: [] },
+      }]);
+    } finally {
+      pending.resolve({ content: [] });
+      f.peer.close();
+    }
+  }
+});
+Deno.test("client MCP changed URL or service headers reconnects and cancels old calls", () => {
+  for (
+    const next of [
+      { ...endpoint, url: "https://replacement.test" },
+      { ...endpoint, auth: { ...endpoint.auth, password: "changed" } },
+      { ...endpoint, auth: { ...endpoint.auth, username: "changed" } },
+      { ...endpoint, auth: undefined },
+    ]
+  ) {
+    let signal: AbortSignal | undefined;
+    const f = fixture((_name, _args, _context, active) => {
+      signal = active;
+      return Promise.resolve({ content: [] });
+    });
+    try {
+      const socket = f.sockets[0];
+      socket.request(1, "tools/call", { name: "create" });
+      f.peer.reconnect(next);
+      assertEquals(f.sockets.length, 2);
+      assertEquals(socket.readyState, 3);
+      assertEquals(signal?.aborted, true);
+      assertEquals(f.targets[1].url.origin, next.url.replace("https:", "wss:"));
+      assertEquals(
+        f.targets[1].headers.authorization,
+        next.auth
+          ? `Basic ${btoa(`${next.auth.username}:${next.auth.password}`)}`
+          : undefined,
+      );
+    } finally {
+      f.peer.close();
+    }
+  }
+});
+Deno.test("client MCP unchanged endpoint reconnects closing, closed and absent sockets", () => {
+  for (const readyState of [2, 3, undefined]) {
+    const f = fixture();
+    try {
+      const socket = f.sockets[0];
+      if (readyState === undefined) socket.end(1000);
+      else socket.readyState = readyState;
+      f.peer.reconnect(endpoint);
+      assertEquals(f.sockets.length, 2);
+      assertEquals(f.timers.size, 0);
+      f.sockets[1].request(1, "ping");
+      assertEquals(f.sockets[1].frames, [{
+        jsonrpc: "2.0",
+        id: 1,
+        result: {},
+      }]);
+    } finally {
+      f.peer.close();
+    }
+  }
+});
 Deno.test("client MCP answers initialize, ping and tool discovery with instructions and annotations", () => {
   const f = fixture();
   try {

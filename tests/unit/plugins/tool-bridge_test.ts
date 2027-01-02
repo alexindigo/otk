@@ -18,6 +18,53 @@ import {
 } from "../../../core/plugins/tool-bridge.ts";
 import type { PluginHost, PluginStatus } from "../../../core/plugins/host.ts";
 import type { PluginToolContext } from "../../../core/plugins/rpc.ts";
+import { ProjectIdentity } from "../../../core/index/project-identity.ts";
+import { test } from "../../support/resources.ts";
+import { babysitterFixture, metadata, parentID } from "./babysitter-fixture.ts";
+
+test("worktree tool context uses the panel project key and preserves task identity", async () => {
+  const task = {
+    id: "worktree-task",
+    name: "Worktree tickets",
+    directory: "/repo.worktree",
+    order: 0,
+    sessions: [parentID],
+  };
+  const f = await babysitterFixture({
+    initial: [metadata({ directory: task.directory })],
+    startLedger: false,
+  });
+  try {
+    const identity = new ProjectIdentity(undefined, "host");
+    identity.learn([{
+      directory: task.directory,
+      sessionCount: 1,
+      lastActivity: 1,
+      authority: "current",
+      topology: {
+        repoID: "p",
+        canonicalRoot: "/repo",
+        leafDirectory: "/repo",
+      },
+    }]);
+    f.index.hierarchy.configure(identity, () => [task], () => false);
+    f.feature.options.task = (id) => id === task.id ? task : undefined;
+    const context = f.feature.toolContext({
+      instanceID: "host",
+      directory: task.directory,
+    }, parentID);
+    assertEquals(context, {
+      sessionID: parentID,
+      taskID: task.id,
+      taskName: task.name,
+      directory: task.directory,
+      projectKey: "/repo",
+      instanceID: "host",
+    });
+  } finally {
+    await f.close();
+  }
+});
 
 function installation(
   source: "builtin" | "user" = "builtin",
