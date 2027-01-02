@@ -166,10 +166,11 @@ export type DisclosureCause = "pointer" | "keyboard" | "arrow";
 type PopupFace =
   & Pick<
     ComponentProps<"button">,
-    "name" | "aria-invalid" | "aria-describedby" | "style"
+    "name" | "aria-invalid" | "aria-describedby" | "style" | "tabindex"
   >
   & {
     target: string;
+    role?: "menuitem";
     applied: boolean;
     busy?: boolean;
     preview?: boolean;
@@ -230,6 +231,8 @@ export function DisclosureButton(props: {
       aria-expanded={props.expanded ? "true" : "false"}
       aria-controls={props.controls}
       aria-label={props.label}
+      role={props.popup?.role}
+      tabindex={props.popup?.tabindex}
       disabled={props.disabled}
       aria-disabled={props.pending ? "true" : undefined}
       aria-busy={props.popup || props.pending !== undefined
