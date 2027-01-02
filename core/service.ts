@@ -56,6 +56,36 @@ import { heldOperation, rawHeldContent } from "./held-transcript-input.ts";
 
 export const PRE_READY_UNSEEN_LIMIT = 256;
 
+/** Single connection-edge publisher: per-instance state, stale project
+ * authority, default projection, and native-ready milestone stay in lockstep. */
+export function publishInstanceConnection(
+  index: Pick<IndexStore, "defaultInstance" | "projectAuthority">,
+  connections:
+    & Pick<Connections, "connection">
+    & Partial<Pick<Connections, "instanceConnection">>,
+  instanceID: string,
+  state: HarnessState,
+  phase?: StartupPhase,
+): void {
+  connections.instanceConnection?.(instanceID, state);
+  if (state !== "connected") index.projectAuthority("stale", instanceID);
+  if (index.defaultInstance === instanceID) connections.connection(state);
+  if (state === "connected" && index.defaultInstance === instanceID) {
+    phase?.("native-ready");
+  }
+}
+
+/** Isolate a default-instance startup failure when secondary instances are
+ * present and service shutdown was not requested, keeping the already-listening
+ * HTTP server and healthy secondary instances serving. */
+export function shouldIsolateDefaultStartupFailure(
+  instanceCount: number,
+  stopping: boolean,
+  signalAborted: boolean,
+): boolean {
+  return instanceCount > 1 && !stopping && !signalAborted;
+}
+
 /** Run a settle callback at most once while its connection edge is still current. */
 export function createEdgeSettler(
   current: () => boolean,
@@ -155,7 +185,9 @@ export function startInstance(
   sources: readonly FrameSource[] = [],
   allowUnownedRetained = false,
   requestHandles?: RequestHandles,
-  requests?: Pick<RequestCoordinator, "wake" | "wakeReadable">,
+  requests?:
+    & Pick<RequestCoordinator, "wake" | "wakeReadable">
+    & Partial<Pick<RequestCoordinator, "settleNativeUnavailable">>,
   held?: HeldTranscriptWindow,
   phase?: StartupPhase,
   originsByMessageIDs?: CoreOptions["originsByMessageIDs"],
@@ -272,12 +304,7 @@ export function startInstance(
   let connectionEdge = 0;
   /** Browsers, startup phases and the per-instance state see the edge. */
   function publishConnection(state: HarnessState): void {
-    connections.instanceConnection?.(instanceID, state);
-    if (state !== "connected") index.projectAuthority("stale", instanceID);
-    if (index.defaultInstance === instanceID) connections.connection(state);
-    if (state === "connected" && index.defaultInstance === instanceID) {
-      phase?.("native-ready");
-    }
+    publishInstanceConnection(index, connections, instanceID, state, phase);
   }
   let authoritySupplied = false;
   const wakeWhenReadable = () => {
@@ -335,6 +362,9 @@ export function startInstance(
       if (state !== "connected") {
         unseenRestored = false;
         publishConnection(state);
+        if (state === "unavailable") {
+          requests?.settleNativeUnavailable?.(instanceID);
+        }
       } else {
         // Retained unseen summaries are part of the ready cut: their native
         // restoration reads join before readiness is published, not after.
@@ -625,14 +655,55 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       },
     );
     sources.push({ listen: () => () => {}, close: stopTransfer });
-    const readiness: Pick<RequestCoordinator, "wake" | "wakeReadable"> = {
-      wakeReadable(harnessID, generation) {
-        coordinator.wakeReadable(harnessID, generation);
-      },
-      wake(harnessID, generation) {
-        coordinator.wake(harnessID, generation);
-        options.wakeRequestEffects?.(harnessID, generation);
-      },
+    const readiness:
+      & Pick<RequestCoordinator, "wake" | "wakeReadable">
+      & Partial<Pick<RequestCoordinator, "settleNativeUnavailable">> = {
+        wakeReadable(harnessID, generation) {
+          coordinator.wakeReadable(harnessID, generation);
+        },
+        wake(harnessID, generation) {
+          coordinator.wake(harnessID, generation);
+          options.wakeRequestEffects?.(harnessID, generation);
+        },
+        settleNativeUnavailable(harnessID) {
+          coordinator.settleNativeUnavailable(harnessID);
+        },
+      };
+    const retireFailedInstance = async (
+      owner: InstanceRuntime,
+      cause: unknown,
+      operation: "instance.attach" | "instance.start",
+      actionLabel: string,
+    ): Promise<void> => {
+      const id = owner.descriptor.id;
+      const failure = publicFailure(
+        cause,
+        (key, error) => operationDiagnostic(diagnostic, operation, key, error),
+        { actionLabel },
+      );
+      if (owner.container) {
+        owner.container = { ...owner.container, status: "error", failure };
+      }
+      owner.connectionProblem = {
+        code: failure.code,
+        text: failure.facts?.reason ??
+          "The execution instance failed to start.",
+      };
+      owner.retirePublications();
+      transport.retireInstanceSubscriptions(owner);
+      if (instances.get(id) === owner) {
+        publishInstanceConnection(index, transport, id, "unavailable");
+        coordinator.settleNativeUnavailable(id);
+      }
+      await owner.stop().catch((error) =>
+        operationDiagnostic(
+          diagnostic,
+          "instance.detach",
+          crypto.randomUUID(),
+          error,
+        )
+      );
+      transport.publishRoster();
     };
     const attach = (owner: InstanceRuntime): Promise<void> => {
       const existing = starts.get(owner);
@@ -641,13 +712,17 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         return Promise.reject(new StoppedError("Instance admission stopped"));
       }
       const id = owner.descriptor.id;
-      if (instances.default === owner) transport.connection("connecting");
+      if (instances.default === owner) {
+        publishInstanceConnection(index, transport, id, "connecting");
+      }
       transport.publishRoster();
       const starting = Promise.resolve().then(async () => {
         if (stopping || owner.publicationSignal.aborted) return;
         await options.prepareInstance?.(owner);
         if (stopping || owner.publicationSignal.aborted) return;
-        transport.instanceConnection(id, "connecting");
+        if (instances.default !== owner) {
+          publishInstanceConnection(index, transport, id, "connecting");
+        }
         return startInstance(
           owner,
           index,
@@ -663,25 +738,11 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         );
       }).catch(async (cause) => {
         if (stopping || owner.publicationSignal.aborted) return;
-        const failure = publicFailure(
+        await retireFailedInstance(
+          owner,
           cause,
-          (key, error) =>
-            operationDiagnostic(diagnostic, "instance.attach", key, error),
-          { actionLabel: "Attaching execution instance" },
-        );
-        if (owner.container) {
-          owner.container = { ...owner.container, status: "error", failure };
-        }
-        coordinator.settleNativeUnavailable(id);
-        transport.instanceConnection(id, "reconnecting");
-        if (instances.default === owner) transport.connection("reconnecting");
-        await owner.stop().catch((error) =>
-          operationDiagnostic(
-            diagnostic,
-            "instance.detach",
-            crypto.randomUUID(),
-            error,
-          )
+          "instance.attach",
+          "Attaching execution instance",
         );
       });
       starts.set(owner, starting);
@@ -692,8 +753,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       owner.retirePublications();
       transport.retireInstanceSubscriptions(owner);
       if (instances.get(id) === owner) {
-        transport.instanceConnection(id, "unavailable");
-        if (instances.default === owner) transport.connection("unavailable");
+        publishInstanceConnection(index, transport, id, "unavailable");
         coordinator.settleNativeUnavailable(id);
       }
       index.evictInstance((session) => ownership.get(session) === id, id);
@@ -797,21 +857,43 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         if (!stopping) options.phase?.("secondary-initial-attach-settled");
       }).catch((error) => diagnostic("warn", "Secondary attachment", error));
     }
-    await startInstance(
-      instance,
-      index,
-      ownership,
-      transport,
-      sources,
-      instances.size === 1,
-      options.requestHandles,
-      readiness,
-      options.heldTranscripts,
-      options.phase,
-      options.originsByMessageIDs,
-    );
+    let defaultStarted = false;
+    try {
+      await startInstance(
+        instance,
+        index,
+        ownership,
+        transport,
+        sources,
+        instances.size === 1,
+        options.requestHandles,
+        readiness,
+        options.heldTranscripts,
+        options.phase,
+        options.originsByMessageIDs,
+      );
+      defaultStarted = true;
+    } catch (cause) {
+      if (
+        !shouldIsolateDefaultStartupFailure(
+          instances.size,
+          Boolean(stopping),
+          Boolean(options.signal?.aborted),
+        )
+      ) {
+        throw cause;
+      }
+      await retireFailedInstance(
+        instance,
+        cause,
+        "instance.start",
+        "Starting default execution instance",
+      );
+    }
     check();
-    options.phase?.("default-adapter-started");
+    options.phase?.(
+      defaultStarted ? "default-adapter-started" : "default-adapter-failed",
+    );
     return {
       server,
       instances,

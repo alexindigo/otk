@@ -219,6 +219,9 @@ export class InstanceRuntime<D extends InstanceIdentity = InstanceIdentity> {
         "Container lifecycle is busy. No work was sent.",
       );
     }
+    if (this.connectionState === "unavailable") {
+      return this.#nativeRejection(this.connectionProblem?.text);
+    }
     const container = this.container;
     if (
       this.publicationSignal.aborted || container &&
