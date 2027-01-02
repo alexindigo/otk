@@ -46,8 +46,11 @@ export default function OwnerIndicator(props: {
           data-owner-kind={props.owner.kind}
           data-small={props.small || undefined}
         >
-          <Show when={!presentation().host} fallback={<ServerIcon />}>
-            <ContainerIcon />
+          <Show
+            when={!presentation().host}
+            fallback={<ServerIcon size={props.small ? "compact" : "chrome"} />}
+          >
+            <ContainerIcon size={props.small ? "compact" : "chrome"} />
             <Show when={presentation().led}>
               {(led) => <ExecutionLed tiny state={led()} />}
             </Show>

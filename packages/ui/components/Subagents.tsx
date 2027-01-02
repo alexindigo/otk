@@ -121,7 +121,7 @@ export default function Subagents(
       pendingLabel="Clearing..."
       status="slot"
     >
-      <CheckAllIcon />
+      <CheckAllIcon size="compact" />
       <span class="otk-control-label">Clear finished</span>
     </ActionButton>
   );
