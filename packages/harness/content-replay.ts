@@ -185,6 +185,9 @@ export class ContentReplay {
       }
     }
   }
+  clearSubscriptions(): void {
+    this.#subscribed.clear();
+  }
   since(id: string, from: TranscriptPosition): TranscriptDelta | undefined {
     const session = this.#sessions.get(id);
     if (

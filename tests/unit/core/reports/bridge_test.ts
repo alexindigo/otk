@@ -12,6 +12,8 @@ import {
   type ContentOp,
   type HelperSummary,
   knownDerived,
+  type Message,
+  reduceMessage,
   type SessionMetadata,
 } from "@otk/protocol";
 import {
@@ -26,12 +28,14 @@ import {
   sessionFactToMetadata,
   settledReplyFact,
   shouldRecordUnsubscribedReceipt,
+  shouldRepairMissingMessage,
   shouldShowToolFileUri,
   snapshotRange,
   snapshotRemovals,
   staleCheckpointParts,
   toolImageInlineSrc,
 } from "../../../../core/reports/bridge.ts";
+import { ManualClock } from "../../../support/manual-clock.ts";
 import { IndexStore } from "../../../../core/index/store.ts";
 import { buildMessagePage } from "../../../../core/reports/message-page.ts";
 import { TranscriptPublication } from "../../../../core/transcript-publication.ts";
@@ -3588,6 +3592,627 @@ Deno.test("retireDisconnected resets parent childPermissions/childQuestions to 0
     assertEquals(index.getMetadata(parentID)?.attention.childPermissions, 0);
     assertEquals(index.getMetadata(parentID)?.attention.childQuestions, 0);
   } finally {
+    publication.stop();
+  }
+});
+
+Deno.test("shouldRepairMissingMessage gates on subscription, current non-suspended stream, missing body, and open repair", () => {
+  const base = {
+    subscribed: true,
+    deleted: false,
+    suspended: false,
+    streamCurrent: true,
+    hasKnownBody: false,
+    hasOpenRepair: false,
+    hasRepairOwner: true,
+  };
+  assertEquals(shouldRepairMissingMessage(base), true);
+  assertEquals(
+    shouldRepairMissingMessage({ ...base, subscribed: false }),
+    false,
+  );
+  assertEquals(shouldRepairMissingMessage({ ...base, deleted: true }), false);
+  assertEquals(shouldRepairMissingMessage({ ...base, suspended: true }), false);
+  assertEquals(
+    shouldRepairMissingMessage({ ...base, streamCurrent: false }),
+    false,
+  );
+  assertEquals(
+    shouldRepairMissingMessage({ ...base, hasKnownBody: true }),
+    false,
+  );
+  assertEquals(
+    shouldRepairMissingMessage({ ...base, hasOpenRepair: true }),
+    false,
+  );
+  assertEquals(
+    shouldRepairMissingMessage({ ...base, hasRepairOwner: false }),
+    false,
+  );
+});
+
+Deno.test("missing-body ended activity records one gap receipt and repairs via message target", async () => {
+  const reads: string[] = [];
+  const replyID = "reply-missing";
+  const repaired: MessageFact = {
+    id: replyID,
+    role: "assistant",
+    time: { created: 1, completed: 2 },
+    terminal: true,
+    parts: [{ id: "p1", kind: "text", text: "Recovered answer" }],
+  };
+  const { bridge, publication, ops, stream } = liveFixture(
+    (_id, messageID) => {
+      reads.push(messageID);
+      return Promise.resolve(repaired);
+    },
+  );
+  const gapReceipts: {
+    operation: string;
+    state: string;
+    reason?: string;
+    messageID?: string;
+  }[] = [];
+  const origRecord = publication.replay.delivery.record.bind(
+    publication.replay.delivery,
+  );
+  publication.replay.delivery.record = (entry) => {
+    if (entry.state === "gap") gapReceipts.push(entry);
+    origRecord(entry);
+  };
+  publication.subscriptions(session, 1);
+  try {
+    bridge.sessions({
+      stream,
+      activity: [{ session, state: "ended", reply: replyID }],
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assertEquals(reads, [replyID]);
+    assertEquals(gapReceipts.length, 1);
+    assertEquals(gapReceipts[0].operation, "transcript.repair");
+    assertEquals(gapReceipts[0].reason, "missing-message-body");
+    assertEquals(gapReceipts[0].messageID, replyID);
+    const upserts = ops.filter((op) =>
+      op.op === "message.upsert" && op.message.id === replyID
+    );
+    assertEquals(upserts.length, 1);
+  } finally {
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("input.remove.messages supersedes a pending pure message repair before read admission", async () => {
+  let reads = 0;
+  const { bridge, publication, stream } = liveFixture(() => {
+    reads++;
+    return Promise.resolve(undefined);
+  });
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      stream,
+      session,
+      repair: [{ message: "m-removed", part: "" }],
+    });
+    bridge.transcript({
+      stream,
+      session,
+      remove: { messages: ["m-removed"] },
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assertEquals(reads, 0);
+  } finally {
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("reduceMessage handles unterminated buffered deltas across empty-parts message repair without stream-gap throws", async () => {
+  const timers = new ManualClock();
+  using _timers = timers.install();
+  const messageID = "reply-stream";
+  const partID = "reply-stream:text:0";
+  const repairGate = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, frames, stream } = liveFixture(() =>
+    repairGate.promise
+  );
+  publication.subscriptions(session, 1);
+  try {
+    // 1. Open text part with a complete line + unterminated line-buffered tail before header arrives.
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        parts: [{ message: messageID, part: { id: partID, kind: "text" } }],
+      },
+      append: [
+        { message: messageID, part: partID, offset: 0, text: "Hello\n" },
+        { message: messageID, part: partID, offset: 6, text: "Wor" },
+      ],
+      repair: [{ message: messageID, part: "" }],
+    });
+    // Flush microtask so repair starts, then resolve with an empty-parts non-terminal header.
+    await Promise.resolve();
+    repairGate.resolve({
+      id: messageID,
+      role: "assistant",
+      time: { created: 1 },
+      parts: [],
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    // 2. Continue streaming after repair and flush timers.
+    bridge.transcript({
+      stream,
+      session,
+      append: [{ message: messageID, part: partID, offset: 9, text: "ld\n" }],
+    });
+    while (timers.pending) timers.runNext();
+    bridge.transcript({
+      stream,
+      session,
+      ended: [{ message: messageID, part: partID }],
+    });
+
+    // Reduce every emitted ContentOp through reduceMessage: zero stream-gap throws and full text rendered.
+    const state = new Map<string, Message>();
+    for (const { op } of frames) {
+      if (op.op === "message.upsert") {
+        state.set(op.message.id, reduceMessage(state.get(op.message.id), op)!);
+      } else if (op.op === "part.upsert" || op.op === "part.blocks") {
+        const current = state.get(op.messageID);
+        if (!current) continue;
+        state.set(op.messageID, reduceMessage(current, op)!);
+      }
+    }
+    const reduced = state.get(messageID);
+    assert(reduced && reduced.role === "assistant");
+    const part = reduced.parts.find((p) => p.id === partID);
+    assert(part && part.kind === "text");
+    assertEquals(part.blocks, markdown("Hello\nWorld\n"));
+  } finally {
+    repairGate.resolve({
+      id: messageID,
+      role: "assistant",
+      time: { created: 1 },
+      parts: [],
+    });
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("reduceMessage preserves settled text part across empty-parts message repair and header-only terminal upsert", async () => {
+  const messageID = "reply-settled";
+  const partID = "reply-settled:text:0";
+  const repairGate = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, frames, stream } = liveFixture(() =>
+    repairGate.promise
+  );
+  publication.subscriptions(session, 1);
+  try {
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        parts: [{ message: messageID, part: { id: partID, kind: "text" } }],
+      },
+      append: [{ message: messageID, part: partID, offset: 0, text: "Hello" }],
+      ended: [{ message: messageID, part: partID }],
+      repair: [{ message: messageID, part: "" }],
+    });
+    await Promise.resolve();
+    repairGate.resolve({
+      id: messageID,
+      role: "assistant",
+      time: { created: 1 },
+      parts: [],
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+
+    // Header-only completed message.upsert arrives after the empty-parts repair.
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        messages: [{
+          id: messageID,
+          role: "assistant",
+          time: { created: 1, completed: 2 },
+          terminal: true,
+          parts: [],
+        }],
+      },
+    });
+
+    const state = new Map<string, Message>();
+    for (const { op } of frames) {
+      if (op.op === "message.upsert") {
+        state.set(op.message.id, reduceMessage(state.get(op.message.id), op)!);
+      } else if (op.op === "part.upsert" || op.op === "part.blocks") {
+        const current = state.get(op.messageID);
+        if (!current) continue;
+        state.set(op.messageID, reduceMessage(current, op)!);
+      }
+    }
+    const reduced = state.get(messageID);
+    assert(reduced && reduced.role === "assistant");
+    const part = reduced.parts.find((p) => p.id === partID);
+    assert(part && part.kind === "text");
+    assertEquals(part.blocks, markdown("Hello"));
+  } finally {
+    repairGate.resolve({
+      id: messageID,
+      role: "assistant",
+      time: { created: 1 },
+      parts: [],
+    });
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("terminal first message repair restores text settled before its header", async function testTerminalFirstHeader() {
+  const messageID = "reply-terminal-first";
+  const partID = "reply-terminal-first:text:0";
+  const repairGate = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, frames, stream } = liveFixture(() =>
+    repairGate.promise
+  );
+  publication.subscriptions(session, 1);
+  const fact: MessageFact = {
+    id: messageID,
+    role: "assistant",
+    time: { created: 1, completed: 2 },
+    terminal: true,
+    parts: [],
+  };
+  try {
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        parts: [{ message: messageID, part: { id: partID, kind: "text" } }],
+      },
+      final: [{
+        key: { message: messageID, part: partID },
+        kind: "text",
+        text: "Hello",
+      }],
+      repair: [{ message: messageID, part: "" }],
+    });
+    await Promise.resolve();
+    repairGate.resolve(fact);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    const published = frames.findLast(({ op }) =>
+      op.op === "message.upsert" && op.message.id === messageID
+    )?.op;
+    assert(published?.op === "message.upsert");
+    const part = published.message.parts.find((part) => part.id === partID);
+    assert(part?.kind === "text");
+    assertEquals(part.blocks, markdown("Hello"));
+  } finally {
+    repairGate.resolve(fact);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("applyRepair aligns stream/suspension boundary with acquireViewer across close+open and zero-stream rejection", async () => {
+  const messageID = "reply-suspended";
+  const partID = "p-open";
+  const msgRead = Promise.withResolvers<MessageFact>();
+  const partRead = Promise.withResolvers<MessageFact>();
+  let callIndex = 0;
+  const { bridge, publication, ops, stream: s1 } = liveFixture(
+    (_id, msg) => {
+      callIndex++;
+      if (msg === "m-suspended-msg") return msgRead.promise;
+      return partRead.promise;
+    },
+  );
+  publication.subscriptions(session, 1);
+  try {
+    // Open an active part and a pending message repair on s1.
+    bridge.transcript({
+      stream: s1,
+      session,
+      snapshot: {
+        messages: [{
+          id: messageID,
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: partID, kind: "text", text: "" }],
+        }],
+      },
+      append: [{ message: messageID, part: partID, offset: 0, text: "open\n" }],
+      repair: [{ message: "m-suspended-msg", part: "" }],
+    });
+    await Promise.resolve();
+    assertEquals(callIndex, 1);
+
+    // Close s1 -> streams.size === 0 -> suspended. In-flight message repair must be rejected (released on suspend).
+    bridge.close({ stream: s1 });
+    msgRead.resolve({
+      id: "m-suspended-msg",
+      role: "assistant",
+      time: { created: 1, completed: 2 },
+      terminal: true,
+      parts: [],
+    });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assertEquals(
+      ops.some((op) =>
+        op.op === "message.upsert" && op.message.id === "m-suspended-msg"
+      ),
+      false,
+    );
+
+    // Open s2 (before snapshot on s2): view is still suspended on s1, streams.size === 1.
+    // acquireViewer(session) triggers keyed part repair (target.kind === "parts") which MUST still apply.
+    const { stream: s2 } = bridge.open({});
+    bridge.acquireViewer(session);
+    partRead.resolve({
+      id: messageID,
+      role: "assistant",
+      time: { created: 1, completed: 2 },
+      terminal: true,
+      parts: [{ id: partID, kind: "text", text: "recovered on s2" }],
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(
+      ops.some((op) =>
+        op.op === "message.upsert" && op.message.id === messageID &&
+        op.message.parts.some((p) =>
+          p.id === partID && p.kind === "text" &&
+          JSON.stringify(p.blocks).includes("recovered on s2")
+        )
+      ),
+      "expected acquireViewer keyed part repair to apply while suspended with replacement stream s2 open",
+    );
+
+    // Meanwhile, a message-target repair request on suspended s2 must NOT be scheduled or applied.
+    const before = callIndex;
+    bridge.transcript({
+      stream: s2,
+      session,
+      repair: [{ message: "m-blocked-suspended", part: "" }],
+    });
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assertEquals(callIndex, before);
+
+    // And closing s2 (streams.size === 0) rejects all repairs.
+    const zeroRead = Promise.withResolvers<MessageFact>();
+    const { bridge: b2, publication: p2, ops: ops2, stream: z1 } = liveFixture(
+      () => zeroRead.promise,
+    );
+    p2.subscriptions(session, 1);
+    try {
+      b2.transcript({
+        stream: z1,
+        session,
+        snapshot: {
+          messages: [{
+            id: "m-zero",
+            role: "assistant",
+            time: { created: 1 },
+            parts: [{ id: "p0", kind: "text", text: "" }],
+          }],
+        },
+        append: [{ message: "m-zero", part: "p0", offset: 0, text: "line\n" }],
+      });
+      b2.close({ stream: z1 });
+      const z2 = b2.open({}).stream;
+      b2.acquireViewer(session);
+      b2.close({ stream: z2 });
+      const cut = ops2.length;
+      zeroRead.resolve({
+        id: "m-zero",
+        role: "assistant",
+        time: { created: 1, completed: 2 },
+        terminal: true,
+        parts: [{ id: "p0", kind: "text", text: "should not apply" }],
+      });
+      for (let i = 0; i < 4; i++) await Promise.resolve();
+      assertEquals(
+        ops2.slice(cut).some((op) => op.op === "message.upsert"),
+        false,
+      );
+    } finally {
+      await b2.stopTranscript();
+      p2.stop();
+    }
+  } finally {
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("non-terminal empty-parts message repair preserves existing blockedGaps and applyRepair only clears fact.id gaps", async () => {
+  // 1. Unrelated blocked gap on m-other survives keyed repair of m-one.
+  const reads: string[] = [];
+  const { bridge, publication, ops, stream } = liveFixture(
+    (_id, messageID) => {
+      reads.push(messageID);
+      if (messageID === "m-one") {
+        return Promise.resolve({
+          id: "m-one",
+          role: "assistant",
+          time: { created: 1, completed: 2 },
+          terminal: true,
+          parts: [{ id: "p-one", kind: "text", text: "one" }],
+        });
+      }
+      if (messageID === "m-header") {
+        return Promise.resolve({
+          id: "m-header",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [],
+        });
+      }
+      return Promise.resolve(undefined);
+    },
+  );
+  publication.subscriptions(session, 1);
+  try {
+    // Seed m-other with a live part, then invalidate view via unseeded append when view is already invalid,
+    // recording a blockedGap on m-other/p-other.
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        messages: [{
+          id: "m-other",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: "p-other", kind: "text", text: "" }],
+        }],
+      },
+      invalid: { from: "m-other" },
+    });
+    // Trigger an unseeded append on m-other while view.invalid is true -> blockedGaps has m-other/p-other.
+    // Note: transcriptAppend returns early when view.invalid is true, so trigger blockedGaps via keyed repair missing part.
+    const {
+      bridge: b,
+      publication: p,
+      stream: s,
+    } = liveFixture((_id, messageID) => {
+      if (messageID === "m-blocked") {
+        return Promise.resolve({
+          id: "m-blocked",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [],
+        });
+      }
+      if (messageID === "m-clean") {
+        return Promise.resolve({
+          id: "m-clean",
+          role: "assistant",
+          time: { created: 2, completed: 3 },
+          terminal: true,
+          parts: [{ id: "p-clean", kind: "text", text: "clean" }],
+        });
+      }
+      return Promise.resolve(undefined);
+    });
+    p.subscriptions(session, 1);
+    try {
+      // Seed m-blocked with an unseeded keyed part repair that returns empty parts -> marks blockedGaps on m-blocked/p-miss ("pending").
+      b.transcript({
+        stream: s,
+        session,
+        repair: [{ message: "m-blocked", part: "p-miss" }],
+      });
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      // Now request a non-terminal empty-parts message repair on m-blocked (should NOT clear blockedGaps on m-blocked/p-miss).
+      b.transcript({
+        stream: s,
+        session,
+        repair: [{ message: "m-blocked", part: "" }],
+      });
+      // And repair an unrelated message m-clean -> must NOT wipe m-blocked's blockedGaps!
+      b.transcript({
+        stream: s,
+        session,
+        repair: [{ message: "m-clean", part: "p-clean" }],
+      });
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      // m-blocked must still be recovering (pending its missing part), while m-clean is settled.
+      assertEquals(b.recovery(session), [{
+        messageID: "m-blocked",
+        partID: "p-miss",
+        generation: 1,
+        state: "recovering",
+      }]);
+    } finally {
+      await b.stopTranscript();
+      p.stop();
+    }
+
+    // Also verify non-terminal empty-parts message repair on m-header leaves view.invalid intact when unkeyedInvalid was set.
+    bridge.transcript({
+      stream,
+      session,
+      repair: [{ message: "m-header", part: "" }],
+    });
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert(reads.includes("m-header"));
+    // Because view.invalid was set by invalid: { from: "m-other" }, appending to m-header is still blocked until a snapshot or unkeyed repair resolves it.
+    const beforeOps = ops.length;
+    bridge.transcript({
+      stream,
+      session,
+      append: [{
+        message: "m-header",
+        part: "p-h",
+        offset: 0,
+        text: "blocked",
+      }],
+    });
+    assertEquals(ops.length, beforeOps);
+  } finally {
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
+Deno.test("acquireViewer and releaseViewer synchronizeStart across start generations", async () => {
+  let gen = 1;
+  let reads = 0;
+  const publication = new TranscriptPublication({
+    replayops: 32,
+    replaybytes: 16384,
+  });
+  const bridge = createReportBridge({
+    sink: {
+      invalidate() {},
+      connection() {},
+      indexReset() {},
+      indexUpsert() {},
+      indexRemove() {},
+      content() {},
+      bootstrapComplete() {},
+    },
+    readRepair: () => {
+      reads++;
+      return Promise.resolve(undefined);
+    },
+    recoveryPolicy: { recoveryconcurrency: 1, recoverypending: 4 },
+    publication,
+    now: () => 10,
+    startGeneration: () => gen,
+    diagnostic() {},
+  });
+  publication.subscriptions(session, 1);
+  try {
+    const { stream: s1 } = bridge.open({});
+    bridge.transcript({
+      stream: s1,
+      session,
+      snapshot: {
+        messages: [{
+          id: "m-gen1",
+          role: "assistant",
+          time: { created: 1 },
+          parts: [{ id: "p-gen1", kind: "text", text: "" }],
+        }],
+      },
+      append: [{ message: "m-gen1", part: "p-gen1", offset: 0, text: "old\n" }],
+    });
+    bridge.close({ stream: s1 });
+    // Advance start generation (simulating detach/reattach before adapter.start opens a new stream).
+    gen = 2;
+    // acquireViewer must synchronizeStart(), clearing stale gen-1 suspended state and issuing zero reads.
+    bridge.acquireViewer(session);
+    bridge.releaseViewer(session);
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assertEquals(reads, 0);
+    assertEquals(bridge.recovery(session), []);
+  } finally {
+    await bridge.stopTranscript();
     publication.stop();
   }
 });

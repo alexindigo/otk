@@ -39,8 +39,11 @@ import { IndexStore } from "../../../../core/index/store.ts";
 import {
   type ContractHostOptions,
   createReaderHistoryGate,
+  desiredLiveDemandFor,
   hostContractAdapter,
+  planHostDemandSync,
 } from "../../../../core/reports/host.ts";
+import { heldOperation } from "../../../../core/held-transcript-input.ts";
 import { usageReadFacts } from "../../../../core/reports/hosted-reads.ts";
 import { declaredMembers } from "../../../../core/reports/legacy-capabilities.ts";
 import { reportedReads } from "../../../../core/reports/reads.ts";
@@ -4010,7 +4013,7 @@ Deno.test("host converts the required reads and captures the publication during 
   const { harness, calls, sink } = fixture();
   const { core } = harness;
   const { signal } = new AbortController();
-  await core.start(sink);
+  await core.start({ ...sink, retainedSessions: [] });
   assertEquals(await core.identities([id, child], signal), [{
     id,
     directory: "/work",
@@ -5631,5 +5634,295 @@ Deno.test("core.hydrate routes default background through digest and interactive
     assertEquals(pulledQuestions, [feedSession]);
   } finally {
     await f.harness.core.stop();
+  }
+});
+
+Deno.test("desiredLiveDemandFor and planHostDemandSync derive publication subscriptions and native hold/release sets from distinct owners", () => {
+  const state = {
+    viewerSubscriptions: new Map<string, number>([
+      ["tstv1-viewer", 2],
+      ["tstv1-zero", 0],
+    ]),
+    retainedHolds: new Set<string>(["tstv1-retained", "tstv1-held"]),
+    childHolds: new Set<string>(["tstv1-child"]),
+    archiveHolds: new Set<string>(["tstv1-archive"]),
+    captures: new Map<string, unknown>([
+      ["tstv1-cap-held", {}],
+      ["tstv1-cap-released", {}],
+    ]),
+    nativeHolds: new Map<
+      string,
+      { status: "holding" | "held" | "releasing" }
+    >([
+      ["tstv1-held", { status: "held" }],
+      ["tstv1-cap-held", { status: "held" }],
+      ["tstv1-stale", { status: "held" }],
+      ["tstv1-releasing", { status: "releasing" }],
+    ]),
+  };
+  assertEquals(desiredLiveDemandFor("tstv1-viewer", state), true);
+  assertEquals(desiredLiveDemandFor("tstv1-retained", state), true);
+  assertEquals(desiredLiveDemandFor("tstv1-child", state), true);
+  assertEquals(desiredLiveDemandFor("tstv1-archive", state), true);
+  assertEquals(desiredLiveDemandFor("tstv1-cap-held", state), true);
+  assertEquals(desiredLiveDemandFor("tstv1-cap-released", state), false);
+  assertEquals(desiredLiveDemandFor("tstv1-stale", state), false);
+
+  const plan = planHostDemandSync(state);
+  assertEquals(plan.publicationSubscriptions, [
+    { id: "tstv1-viewer", count: 2 },
+  ]);
+  assertEquals(
+    plan.holdIDs.sort(),
+    ["tstv1-archive", "tstv1-child", "tstv1-retained", "tstv1-viewer"].sort(),
+  );
+  assertEquals(plan.releaseIDs, ["tstv1-stale"]);
+});
+
+Deno.test("pre-start core.subscriptions does not invoke sessions.live.hold before adapter.start", async () => {
+  const { harness, calls, sink } = fixture();
+  const { core } = harness;
+  try {
+    core.subscriptions(id, 1);
+    assertEquals(
+      calls.filter(([name]) => name === "hold"),
+      [],
+      "live.hold must not fire before adapter.start() completes",
+    );
+    await core.start({ ...sink, retainedSessions: [] });
+    assertEquals(
+      calls.filter(([name]) => name === "hold"),
+      [["hold", { ids: [id] }]],
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("retained session survives viewer unsubscribe and releases once retired from retainedSessions", async () => {
+  let retained: string[] = [id];
+  const { harness, calls, sink } = fixture();
+  const { core } = harness;
+  try {
+    await core.start({
+      ...sink,
+      get retainedSessions() {
+        return retained;
+      },
+    });
+    assertEquals(calls.filter(([name]) => name === "hold"), [
+      ["hold", { ids: [id] }],
+    ]);
+    core.subscriptions(id, 1);
+    core.subscriptions(id, 0);
+    // Still in retainedSessions -> must NOT release native hold on tab close.
+    assertEquals(calls.filter(([name]) => name === "release"), []);
+
+    // Retire from retainedSessions -> next unsubscribe releases native hold cleanly.
+    retained = [];
+    core.subscriptions(id, 1);
+    core.subscriptions(id, 0);
+    assertEquals(calls.filter(([name]) => name === "release"), [
+      ["release", { ids: [id] }],
+    ]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("detach clears childHolds so stale helper children are not re-held after placeChanged", async () => {
+  let place = { ...environment, epoch: 1 };
+  const f = fixture(undefined, true, () => place);
+  const { core } = f.harness;
+  try {
+    await core.start({ ...f.sink, retainedSessions: [] });
+    core.subscriptions(id, 1);
+    f.reporter.transcript({
+      stream: f.liveStream(),
+      session: id,
+      upsert: {
+        messages: [helperTask("m-parent", child)],
+      },
+    });
+    await Promise.resolve();
+    const holdsBefore = f.calls.filter(([name]) => name === "hold");
+    assert(
+      holdsBefore.some(([, input]) =>
+        (input as { ids: string[] }).ids.includes(child)
+      ),
+      "expected helper child to be held before placeChanged",
+    );
+
+    f.calls.length = 0;
+    place = { ...environment, epoch: 2 };
+    await f.harness.placeChanged();
+    const holdsAfter = f.calls.filter(([name]) => name === "hold");
+    assertEquals(holdsAfter, [["hold", { ids: [id] }]]);
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("placeChanged restores publication subscriptions so new message.upsert publishes to live fanout and held retention (existing=false)", async () => {
+  let place = { ...environment, epoch: 1 };
+  const f = fixture(undefined, true, () => place);
+  const { core } = f.harness;
+  const heldWrites: { id: string; op: ContentOp; existing: boolean }[] = [];
+  f.publication.bindRetention((sessionID, input, existing) => {
+    heldWrites.push({ id: sessionID, op: heldOperation(input), existing });
+  });
+  try {
+    await core.start({ ...f.sink, retainedSessions: [] });
+    core.subscriptions(id, 1);
+    assertEquals(f.publication.subscribed(id), true);
+
+    place = { ...environment, epoch: 2 };
+    await f.harness.placeChanged();
+    assertEquals(f.publication.subscribed(id), true);
+
+    f.calls.length = 0;
+    heldWrites.length = 0;
+    f.reporter.transcript({
+      stream: f.liveStream(),
+      session: id,
+      upsert: {
+        messages: [{
+          id: "m-after-reattach",
+          role: "assistant",
+          time: { created: 10, completed: 11 },
+          terminal: true,
+          parts: [{ id: "p-1", kind: "text", text: "Delivered live" }],
+        }],
+      },
+    });
+    const contentCalls = f.calls.filter(([name]) => name === "content");
+    assert(
+      contentCalls.some(([, sessionID, op]) =>
+        sessionID === id && (op as ContentOp).op === "message.upsert" &&
+        ((op as Extract<ContentOp, { op: "message.upsert" }>).message.id ===
+          "m-after-reattach")
+      ),
+      "expected live fanout message.upsert after placeChanged",
+    );
+    assert(
+      heldWrites.some((entry) =>
+        entry.id === id && entry.existing === false &&
+        entry.op.op === "message.upsert" &&
+        entry.op.message.id === "m-after-reattach"
+      ),
+      "expected held retention message.upsert with existing=false after placeChanged",
+    );
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("late sessions.live.hold capability declaration synchronizes viewer and retained demand", async () => {
+  const f = fixture();
+  const { core } = f.harness;
+  try {
+    await core.start({ ...f.sink, retainedSessions: [id] });
+    // First declare capabilities WITHOUT sessions.live.hold, then stop/restart
+    // or verify late enablement after capabilities exclude it.
+    await core.stop();
+    f.calls.length = 0;
+
+    let reportPort: ReportPort | undefined;
+    const heldIDs: string[][] = [];
+    const pub = new TranscriptPublication({
+      replayops: 20,
+      replaybytes: 20000,
+    });
+    const hosted = hostContractAdapter({
+      adapter(report) {
+        reportPort = report;
+        return {
+          start() {
+            report.open({});
+            report.status({ state: "connected", capabilities: [] });
+            return Promise.resolve({});
+          },
+          stop() {
+            return Promise.resolve({});
+          },
+          retire() {
+            return Promise.resolve({});
+          },
+          sessions: {
+            identities: () => Promise.resolve({ items: [] }),
+            get: () => Promise.resolve({ session }),
+            list: () => Promise.resolve({ items: [] }),
+            children: () => Promise.resolve({ items: [] }),
+          },
+          messages: { list: () => Promise.resolve({ items: [] }) },
+          capabilities: {
+            "sessions.live": {
+              hold(input) {
+                heldIDs.push([...input.ids]);
+                return Promise.resolve({});
+              },
+              release() {
+                return Promise.resolve({});
+              },
+            },
+          },
+        };
+      },
+      registration: {
+        kind: "fixture",
+        sessionCodes: { mint: "tstv1", accept: ["tstv1"] },
+      },
+      environment,
+      settings,
+      publication: pub,
+      bridgeDeps: { now: () => 1, diagnostic() {} },
+    });
+    try {
+      await hosted.core.start({ ...f.sink, retainedSessions: [id] });
+      hosted.core.subscriptions(child, 1);
+      assertEquals(heldIDs, []);
+      reportPort!.status({
+        capabilities: ["sessions.live.hold", "sessions.live.release"],
+      });
+      await Promise.resolve();
+      assertEquals(heldIDs.flat().sort(), [id, child].sort());
+    } finally {
+      await hosted.core.stop();
+    }
+  } finally {
+    await core.stop();
+  }
+});
+
+Deno.test("core.stop with active archive witness clears archiveCounts cleanly without NaN", async () => {
+  const f = fixture(undefined, true, environment, {
+    "messages.snapshot": {
+      snapshot() {
+        return Promise.resolve({ items: [] });
+      },
+    },
+  });
+  const { core } = f.harness;
+  try {
+    await core.start({ ...f.sink, retainedSessions: [] });
+    const witness = core.retainArchiveWitness!(id, ["m1"]);
+    await core.stop();
+    assertEquals(witness.signal.aborted, true);
+    // Calling release again after stop must be a safe no-op.
+    witness.release();
+
+    // Restart and retain/release another witness to prove archiveCounts was not corrupted with NaN.
+    f.calls.length = 0;
+    await core.start({ ...f.sink, retainedSessions: [] });
+    const second = core.retainArchiveWitness!(id, ["m2"]);
+    await Promise.resolve();
+    second.release();
+    await Promise.resolve();
+    assertEquals(
+      f.calls.filter(([name]) => name === "release"),
+      [["release", { ids: [id] }]],
+    );
+  } finally {
+    await core.stop();
   }
 });

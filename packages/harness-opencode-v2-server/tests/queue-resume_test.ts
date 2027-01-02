@@ -930,6 +930,7 @@ test("V2 #reviewActivity clears stale native-admission on idle transition and pr
   let controller: ReadableStreamDefaultController<Uint8Array> | undefined;
   let pressure: EventDispatchPressure | undefined;
   let active = true;
+  let reviewPolledInactive = false;
   let holdReviewGet: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   const enteredReviewGet = Promise.withResolvers<void>();
   let holdWait: ReturnType<typeof Promise.withResolvers<void>> | undefined;
@@ -951,6 +952,7 @@ test("V2 #reviewActivity clears stale native-admission on idle transition and pr
         return Response.json([{ directory: "/repo" }]);
       }
       if (path === "/api/session/active") {
+        if (!active) reviewPolledInactive = true;
         return Response.json({ data: active ? { ses_r: {} } : {} });
       }
       if (path === "/api/project") return Response.json([]);
@@ -965,7 +967,7 @@ test("V2 #reviewActivity clears stale native-admission on idle transition and pr
         path.endsWith("/inbox")
       ) return Response.json({ data: [] });
       if (path === "/api/session/ses_r") {
-        if (holdReviewGet) {
+        if (holdReviewGet && reviewPolledInactive) {
           enteredReviewGet?.resolve();
           await holdReviewGet.promise;
         }

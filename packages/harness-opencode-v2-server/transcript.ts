@@ -572,6 +572,105 @@ type NativeSnapshotScope = NonNullable<
 >;
 type FixtureSnapshotScope = NativeSnapshotScope & { validate?: boolean };
 
+export type MissingLiveAction = "none" | "request-message" | "terminal-message";
+
+export function classifyMissingLiveEvent(input: {
+  subscribed: boolean;
+  hasLive: boolean;
+  eventType: string;
+}): MissingLiveAction {
+  if (!input.subscribed || input.hasLive) return "none";
+  if (
+    input.eventType === "session.step.ended" ||
+    input.eventType === "session.step.failed"
+  ) return "terminal-message";
+  if (
+    input.eventType === "session.step.streamed" ||
+    input.eventType === "session.text.started" ||
+    input.eventType === "session.text.delta" ||
+    input.eventType === "session.text.ended" ||
+    input.eventType === "session.reasoning.started" ||
+    input.eventType === "session.reasoning.delta" ||
+    input.eventType === "session.reasoning.ended"
+  ) return "request-message";
+  return "none";
+}
+
+export type ReconnectBackfillPlan =
+  | { id: string; mode: "from"; start: string }
+  | { id: string; mode: "tail" };
+
+export const RECONNECT_TAIL_BACKFILL_LIMIT = 4;
+
+export function planReconnectBackfills(input: {
+  subscriptions: Iterable<string>;
+  live: Iterable<{
+    session: string;
+    raw: { id: string };
+    context: { order: number };
+  }>;
+  anchors: ReadonlyMap<string, string>;
+  activeSessionIDs?: ReadonlySet<string>;
+}): ReconnectBackfillPlan[] {
+  const liveBySession = new Map<string, { id: string; order: number }>();
+  for (const entry of input.live) {
+    const existing = liveBySession.get(entry.session);
+    if (!existing || entry.context.order < existing.order) {
+      liveBySession.set(entry.session, {
+        id: entry.raw.id,
+        order: entry.context.order,
+      });
+    }
+  }
+  const plans: ReconnectBackfillPlan[] = [];
+  for (const id of input.subscriptions) {
+    const earliest = liveBySession.get(id);
+    if (earliest) {
+      plans.push({ id, mode: "from", start: earliest.id });
+      continue;
+    }
+    const anchor = input.anchors.get(id);
+    if (anchor) {
+      plans.push({ id, mode: "from", start: anchor });
+      continue;
+    }
+    if (input.activeSessionIDs?.has(id)) {
+      plans.push({ id, mode: "tail" });
+    }
+  }
+  return plans;
+}
+
+export function isRecoverableBackfillError(error: unknown): boolean {
+  if (error instanceof V2MissingSession) return true;
+  if (errorTag(error) === "InvalidCursorError") return true;
+  if (
+    error instanceof HarnessError &&
+    (error.code === "message" || error.code === "session" ||
+      error.code === "unavailable" || error.code === "cursor-stale")
+  ) return true;
+  if (
+    error instanceof OperationFailure &&
+    (error.outcome === "unavailable" || error.code === "session" ||
+      error.code === "message" ||
+      errorTag(error.cause) === "InvalidCursorError" ||
+      (error.cause as { detail?: { kind?: string } } | undefined)?.detail
+          ?.kind === "InvalidCursorError")
+  ) return true;
+  return false;
+}
+
+export function shouldReconcileRootHold(input: {
+  isHelperChild: boolean;
+  active: boolean;
+  missedEvents: boolean;
+  hasLive: boolean;
+  snapshotted: boolean;
+}): boolean {
+  return !input.isHelperChild && !input.hasLive && !input.snapshotted &&
+    (input.active || input.missedEvents);
+}
+
 /** One demand-owned native transcript lifetime for pages, source and prefetch. */
 export class Transcript {
   readonly #reports?: V2TranscriptReports;
@@ -609,6 +708,11 @@ export class Transcript {
     }
   >();
   #subscriptions = new Set<string>();
+  #missingLiveNotified = new Set<string>();
+  #missedWhileUnsubscribed = new Set<string>();
+  #liveEventEpoch = new Map<string, number>();
+  #lastAnchor = new Map<string, string>();
+  #activeTailReads = new Map<string, AbortController>();
   #live = new Map<
     string,
     {
@@ -749,6 +853,7 @@ export class Transcript {
     }, this.options.policy.retryms);
   }
   #seedHistory(id: string, anchor?: string): void {
+    this.#rememberAnchor(id, anchor);
     if (!this.#subscriptions.has(id)) return;
     // Only a new native tail page moves the acquisition frontier. Live upserts
     // cannot certify the missing interval before them.
@@ -1201,7 +1306,11 @@ export class Transcript {
     }, signal);
     signal.throwIfAborted();
     const context = contexts[messageID];
-    return context && nativeMessageFact(mapMessage(point.message, id, context));
+    if (!context) return;
+    const mapped = this.#subscriptions.has(id)
+      ? this.#map(point.message, id, context, false, true)
+      : mapMessage(point.message, id, context);
+    return mapped && nativeMessageFact(mapped);
   }
 
   #sourcePart<T extends { text: string }>(
@@ -1386,6 +1495,7 @@ export class Transcript {
           case "session.revert.committed":
           case "todo.set":
           case "diff.set":
+          case "stream.reconcile":
             this.#reports.publish(id, event);
             return;
         }
@@ -1712,11 +1822,81 @@ export class Transcript {
       if (boundary) boundary.retire = false;
     } else {
       this.#subscriptions.delete(id);
+      this.#clearMissingLiveNotified(id);
+      this.#missedWhileUnsubscribed.delete(id);
+      this.#liveEventEpoch.delete(id);
+      this.#lastAnchor.delete(id);
       this.#releaseSubscriberWork(id);
       const boundary = this.#boundaryUses.get(id);
       if (boundary) boundary.retire = true;
       else if (project) this.#releaseViewBoundary(id);
       else this.#releaseBoundary(id);
+    }
+  }
+
+  #hasLive(id: string): boolean {
+    for (const entry of this.#live.values()) {
+      if (entry.session === id) return true;
+    }
+    return false;
+  }
+
+  #activeClient(): V2Client | undefined {
+    if (this.#client) {
+      return this.#client.signal.aborted ? undefined : this.#client;
+    }
+    try {
+      const client = this.options.client();
+      return client.signal.aborted ? undefined : client;
+    } catch {
+      return undefined;
+    }
+  }
+
+  #requestMissingMessage(id: string, messageID: string): void {
+    if (!this.#reports) return;
+    const key = `${id}\0${messageID}`;
+    if (this.#missingLiveNotified.has(key)) return;
+    this.#missingLiveNotified.add(key);
+    this.#reports.transcript(id, {
+      repair: [{ message: messageID, part: "" }],
+    });
+  }
+
+  #clearMissingLiveNotified(id?: string): void {
+    if (id === undefined) {
+      this.#missingLiveNotified.clear();
+      return;
+    }
+    const prefix = `${id}\0`;
+    for (const key of this.#missingLiveNotified) {
+      if (key.startsWith(prefix)) this.#missingLiveNotified.delete(key);
+    }
+  }
+
+  #recordMissedUnsubscribed(id: string): void {
+    if (this.#missedWhileUnsubscribed.has(id)) return;
+    if (this.#missedWhileUnsubscribed.size >= 512) {
+      const oldest = this.#missedWhileUnsubscribed.values().next().value;
+      if (oldest !== undefined) this.#missedWhileUnsubscribed.delete(oldest);
+    }
+    this.#missedWhileUnsubscribed.add(id);
+  }
+
+  #rememberAnchor(id: string, messageID: string | undefined): void {
+    if (!messageID) return;
+    this.#lastAnchor.set(id, messageID);
+  }
+
+  #bumpLiveEventEpoch(id: string): void {
+    this.#liveEventEpoch.set(id, (this.#liveEventEpoch.get(id) ?? 0) + 1);
+  }
+
+  #releaseActiveTailReads(id?: string): void {
+    for (const [key, controller] of this.#activeTailReads) {
+      if (id !== undefined && key !== id) continue;
+      this.#activeTailReads.delete(key);
+      controller.abort();
     }
   }
 
@@ -1797,6 +1977,7 @@ export class Transcript {
     this.#releaseHistory(id);
     this.colors?.release(id);
     this.#cancelBackfills(id);
+    this.#releaseActiveTailReads(id);
     this.changed(id);
     this.#legacyRecovery?.release(id);
     this.#releaseHelpers(id);
@@ -1865,6 +2046,16 @@ export class Transcript {
   }
 
   release(id?: string): void {
+    this.#clearMissingLiveNotified(id);
+    if (id === undefined) {
+      this.#missedWhileUnsubscribed.clear();
+      this.#liveEventEpoch.clear();
+      this.#lastAnchor.clear();
+    } else {
+      this.#missedWhileUnsubscribed.delete(id);
+      this.#liveEventEpoch.delete(id);
+      this.#lastAnchor.delete(id);
+    }
     this.#releaseSubscriberWork(id);
     this.#releaseBoundary(id);
     for (const [key, value] of this.#live) {
@@ -1881,6 +2072,7 @@ export class Transcript {
     this.#releaseShellLookups(id);
     this.#releaseHistory(id);
     this.#cancelBackfills(id);
+    this.#releaseActiveTailReads(id);
     this.changed(id);
     this.#legacyRecovery?.release(id);
     this.#releaseHelpers(id);
@@ -1931,6 +2123,9 @@ export class Transcript {
     this.#anchors.clear();
     this.colors?.reset();
     this.#cancelBackfills();
+    this.#releaseActiveTailReads();
+    this.#clearMissingLiveNotified();
+    this.#missedWhileUnsubscribed.clear();
     this.#releaseHelpers();
     this.changed();
     this.#legacyRecovery?.release();
@@ -2030,7 +2225,11 @@ export class Transcript {
       "interactive",
     );
   }
-  async #baseline(id: string, signal: AbortSignal): Promise<Baseline> {
+  async #baseline(
+    id: string,
+    signal: AbortSignal,
+    session?: NativeSession,
+  ): Promise<Baseline> {
     ids.decode(id);
     signal.throwIfAborted();
     const existing = this.#baselines.get(id);
@@ -2045,8 +2244,11 @@ export class Transcript {
         promise: Promise.resolve(undefined as unknown as Baseline),
       };
       this.#opening.set(id, opening);
+      const read = session
+        ? Promise.resolve(session)
+        : this.#readSession(id, controller.signal);
       opening.promise = this.#own(
-        this.#readSession(id, controller.signal).then((raw) => {
+        read.then((raw) => {
           controller.signal.throwIfAborted();
           if (this.#opening.get(id) !== opening) {
             throw new HarnessError(
@@ -3332,16 +3534,137 @@ export class Transcript {
       capture?.release();
     }
   }
+  async #readTailPage(
+    id: string,
+    reader: Messages,
+    cutoff: string | undefined,
+    signal: AbortSignal,
+  ): Promise<NativeMessage[]> {
+    const compatible = cutoff !== undefined &&
+      await reader.supportsAnchoredPaging(id, signal);
+    if (cutoff !== undefined && !compatible) {
+      const page = await reader.before(id, cutoff, signal);
+      return page.items.slice(-RECONNECT_TAIL_BACKFILL_LIMIT);
+    }
+    const page = await reader.page(
+      id,
+      RECONNECT_TAIL_BACKFILL_LIMIT,
+      cutoff !== undefined ? nativeCursor(cutoff) : undefined,
+      signal,
+    );
+    return page.items;
+  }
+  /** Additive, fenced bounded tail reconciliation for active or missed-event
+   * root holds. Never emits destructive snapshots onto a live SSE stream. */
+  reconcileActiveHold(id: string, active: boolean): void {
+    const client = this.#activeClient();
+    if (!client || client.signal.aborted) return;
+    const reports = this.#reports;
+    if (
+      !reports || !this.#subscriptions.has(id) ||
+      this.#activeTailReads.has(id)
+    ) return;
+    if (
+      !shouldReconcileRootHold({
+        isHelperChild: false,
+        active,
+        missedEvents: this.#missedWhileUnsubscribed.has(id),
+        hasLive: this.#hasLive(id),
+        snapshotted: reports.snapshotted(id),
+      })
+    ) return;
+    const startEpoch = this.#liveEventEpoch.get(id) ?? 0;
+    const controller = new AbortController();
+    this.#activeTailReads.set(id, controller);
+    const signal = AbortSignal.any([
+      controller.signal,
+      client.signal,
+      this.#lifetime.signal,
+    ]);
+    const reader = new Messages(() => client);
+    void this.#own((async () => {
+      try {
+        const rawSession = await client.read(
+          (api) => api.session.get({ sessionID: ids.decode(id) }, { signal }),
+          signal,
+          "interactive",
+        );
+        await this.#baseline(id, signal, rawSession);
+        const cutoff = rawSession.revert?.messageID;
+        const rows = await this.#readTailPage(id, reader, cutoff, signal);
+        const facts = await this.#facts(
+          {
+            sessionID: id,
+            messages: rows.map((r) => r.id),
+            cutoff,
+          },
+          signal,
+          reader,
+        );
+        if (
+          signal.aborted || !this.#subscriptions.has(id) ||
+          reports.snapshotted(id)
+        ) return;
+        for (const raw of rows) {
+          const rowEpoch = this.#liveEventEpoch.get(id) ?? 0;
+          if (
+            rowEpoch !== startEpoch &&
+            (this.#live.has(raw.id) || this.#finished.get(id)?.has(raw.id))
+          ) continue;
+          const context = facts.contexts[raw.id];
+          if (!context) continue;
+          const message = await this.#mapWithHelperEdges(
+            raw,
+            id,
+            context,
+            signal,
+          );
+          if (
+            signal.aborted || !this.#subscriptions.has(id) ||
+            reports.snapshotted(id)
+          ) return;
+          // Mapping itself records live/finished ownership. Only a live event
+          // during this row's await can supersede a previously unowned row.
+          const mappedEpoch = this.#liveEventEpoch.get(id) ?? 0;
+          if (
+            mappedEpoch !== startEpoch && mappedEpoch !== rowEpoch &&
+            (this.#live.has(raw.id) || this.#finished.get(id)?.has(raw.id))
+          ) continue;
+          if (message) {
+            this.#rememberAnchor(id, raw.id);
+            this.#publish(id, { op: "message.upsert", message });
+          }
+        }
+        this.#missedWhileUnsubscribed.delete(id);
+      } catch (error) {
+        if (signal.aborted) return;
+        if (isRecoverableBackfillError(error)) {
+          this.#lastAnchor.delete(id);
+          if (this.#subscriptions.has(id)) {
+            this.#publish(id, { op: "stream.reconcile" });
+          }
+          return;
+        }
+        this.options.diagnostic(error);
+      } finally {
+        if (this.#activeTailReads.get(id) === controller) {
+          this.#activeTailReads.delete(id);
+        }
+      }
+    })());
+  }
   /** Snapshot backfill is staged until the stream's reconnect commit. */
   resync(
     client: V2Client,
     signal: AbortSignal,
+    activeSessionIDs?: ReadonlySet<string>,
   ): () => Promise<void> {
     this.#client = client;
-    const starts = [...this.#subscriptions].flatMap((id) => {
-      const live = [...this.#live.values()].filter((v) => v.session === id)
-        .sort((a, b) => a.context.order - b.context.order);
-      return live.length ? [{ id, start: live[0].raw.id }] : [];
+    const plans = planReconnectBackfills({
+      subscriptions: this.#subscriptions,
+      live: this.#live.values(),
+      anchors: this.#lastAnchor,
+      activeSessionIDs,
     });
     const reader = new Messages(() => client);
     signal.throwIfAborted();
@@ -3350,7 +3673,9 @@ export class Transcript {
       this.invalidate(undefined, true);
       const parentSignal = signal;
       const completed = new Set<string>();
-      for (const { id, start } of starts) {
+      const reconcileNeeded = new Set<string>();
+      for (const plan of plans) {
+        const { id } = plan;
         if (!this.#subscriptions.has(id)) continue;
         const controller = new AbortController(),
           signal = AbortSignal.any([
@@ -3392,49 +3717,76 @@ export class Transcript {
                 signal,
               );
               if (message) {
+                this.#rememberAnchor(id, raw.id);
                 if (this.#reports) backfill.push(message);
                 else this.#publish(id, { op: "message.upsert", message });
               }
             }
           };
-          if (await reader.supportsAnchoredPaging(id, signal)) {
-            let first: NativeMessage;
-            try {
-              first = await reader.get(id, start, signal);
-            } catch (error) {
-              if (error instanceof HarnessError && error.code === "message") {
-                this.#publish(id, { op: "stream.reconcile" });
-                continue;
+          if (plan.mode === "from") {
+            const { start } = plan;
+            if (await reader.supportsAnchoredPaging(id, signal)) {
+              try {
+                const first = await reader.get(id, start, signal);
+                await publishRows([first]);
+                let cursor: string | undefined = nativeForwardCursor(start);
+                do {
+                  const page = await reader.forward(id, cursor, signal);
+                  await publishRows(page.items);
+                  cursor = page.next;
+                } while (cursor);
+              } catch (error) {
+                const missingSession = error instanceof V2MissingSession ||
+                  (error instanceof HarnessError && error.code === "session") ||
+                  (error instanceof OperationFailure &&
+                    error.code === "session");
+                if (
+                  !controller.signal.aborted &&
+                  isRecoverableBackfillError(error) && !missingSession
+                ) {
+                  this.#lastAnchor.delete(id);
+                  backfill.length = 0;
+                  await publishRows(
+                    await this.#readTailPage(id, reader, cutoff, signal),
+                  );
+                } else {
+                  throw error;
+                }
               }
-              throw error;
+            } else {
+              let cursor: string | undefined;
+              do {
+                const page = await reader.page(id, SCAN_ROWS, cursor, signal),
+                  index = page.items.findIndex((r) => r.id === start);
+                await publishRows(
+                  index < 0 ? page.items : page.items.slice(index),
+                );
+                if (index >= 0) break;
+                cursor = page.next;
+              } while (cursor);
             }
-            await publishRows([first]);
-            let cursor: string | undefined = nativeForwardCursor(start);
-            do {
-              const page = await reader.forward(id, cursor, signal);
-              await publishRows(page.items);
-              cursor = page.next;
-            } while (cursor);
           } else {
-            let cursor: string | undefined;
-            do {
-              const page = await reader.page(id, SCAN_ROWS, cursor, signal),
-                index = page.items.findIndex((r) => r.id === start);
-              await publishRows(
-                index < 0 ? page.items : page.items.slice(index),
-              );
-              if (index >= 0) break;
-              cursor = page.next;
-            } while (cursor);
+            await publishRows(
+              await this.#readTailPage(id, reader, cutoff, signal),
+            );
           }
           if (this.#reports) {
             this.#reports.snapshot(id, backfill);
             completed.add(id);
           }
         } catch (error) {
-          if (!controller.signal.aborted) throw error;
-          parentSignal.throwIfAborted();
-          this.#lifetime.signal.throwIfAborted();
+          if (controller.signal.aborted) {
+            parentSignal.throwIfAborted();
+            this.#lifetime.signal.throwIfAborted();
+            continue;
+          }
+          if (isRecoverableBackfillError(error)) {
+            this.#lastAnchor.delete(id);
+            if (this.#reports) reconcileNeeded.add(id);
+            else this.#publish(id, { op: "stream.reconcile" });
+            continue;
+          }
+          throw error;
         } finally {
           if (this.#backfills.get(id) === controller) {
             this.#backfills.delete(id);
@@ -3446,7 +3798,13 @@ export class Transcript {
       // before buffered or live suffixes can resume in that new generation.
       for (const id of this.#subscriptions) {
         if (!this.#reports) this.publication.checkpoint(id);
-        else if (!completed.has(id)) this.#reports.snapshot(id, []);
+        else if (!completed.has(id)) {
+          this.#reports.snapshot(
+            id,
+            [],
+            reconcileNeeded.has(id) ? true : undefined,
+          );
+        }
       }
     };
   }
@@ -4321,6 +4679,14 @@ export class Transcript {
         ))
     ) {
       if (
+        event.type === "session.step.started" ||
+        event.type === "session.step.ended" ||
+        event.type === "session.step.failed" ||
+        event.type === "session.inbox.delivered"
+      ) {
+        this.#recordMissedUnsubscribed(id);
+      }
+      if (
         typeof d.assistantMessageID === "string" &&
         /^session\.step\.(ended|failed)$/.test(event.type)
       ) {
@@ -4334,6 +4700,7 @@ export class Transcript {
       }
       return;
     }
+    if (subscribed) this.#bumpLiveEventEpoch(id);
     const sourceID = event.id?.replace(/^evt_/, "msg_");
     if (
       event.type === "session.inbox.enqueued" && typeof d.inboxID === "string"
@@ -4598,6 +4965,8 @@ export class Transcript {
       event.created < millis(currentAttempt.raw.time.created)
     ) return;
     if (event.type === "session.step.started" && messageID) {
+      this.#missingLiveNotified.delete(`${id}\0${messageID}`);
+      this.#rememberAnchor(id, messageID);
       const existing = this.#live.get(messageID);
       const restart = finished !== undefined;
       if (restart) this.#legacyRecovery?.restart(id, messageID);
@@ -4697,17 +5066,27 @@ export class Transcript {
     }
     if (messageID) {
       const live = this.#live.get(messageID);
-      if (
-        event.type === "session.step.streamed" && live &&
-        event.created !== undefined
-      ) {
-        // This is the native persisted output edge. The later terminal event
-        // includes bookkeeping/tool settlement and must not replace that clock.
-        live.raw.time.streamed = event.created;
-        const header = mapMessage(live.raw, id, live.context)!;
-        header.parts = [];
-        this.#publish(id, { op: "message.upsert", message: header });
-        return;
+      if (event.type === "session.step.streamed") {
+        if (live && event.created !== undefined) {
+          // This is the native persisted output edge. The later terminal event
+          // includes bookkeeping/tool settlement and must not replace that clock.
+          live.raw.time.streamed = event.created;
+          const header = mapMessage(live.raw, id, live.context)!;
+          header.parts = [];
+          this.#publish(id, { op: "message.upsert", message: header });
+          return;
+        }
+        if (
+          !live && this.#reports &&
+          classifyMissingLiveEvent({
+              subscribed,
+              hasLive: false,
+              eventType: event.type,
+            }) === "request-message"
+        ) {
+          this.#requestMissingMessage(id, messageID);
+          return;
+        }
       }
       if (/^session\.(text|reasoning)\./.test(event.type)) {
         // Native deltas are not persisted until block end. The existing stream
@@ -4752,6 +5131,16 @@ export class Transcript {
             ) {
               this.#reports.appendText(id, messageID, pid, d.delta);
             }
+            if (
+              !live &&
+              classifyMissingLiveEvent({
+                  subscribed,
+                  hasLive: false,
+                  eventType: event.type,
+                }) === "request-message"
+            ) {
+              this.#requestMissingMessage(id, messageID);
+            }
             return;
           }
           if (
@@ -4794,6 +5183,16 @@ export class Transcript {
               messageID,
               nativePartFact(shell, messageID),
             );
+            if (
+              !live &&
+              classifyMissingLiveEvent({
+                  subscribed,
+                  hasLive: false,
+                  eventType: event.type,
+                }) === "request-message"
+            ) {
+              this.#requestMissingMessage(id, messageID);
+            }
             return;
           }
           const part = this.publication.open(id, messageID, shell, "");
@@ -4849,6 +5248,16 @@ export class Transcript {
               d.text,
             );
             live?.endedParts.add(pid);
+            if (
+              !live &&
+              classifyMissingLiveEvent({
+                  subscribed,
+                  hasLive: false,
+                  eventType: event.type,
+                }) === "request-message"
+            ) {
+              this.#requestMissingMessage(id, messageID);
+            }
             return;
           }
           const finished = this.publication.partEnded(
@@ -4872,6 +5281,8 @@ export class Transcript {
         event.type === "session.step.ended" ||
         event.type === "session.step.failed"
       ) {
+        this.#missingLiveNotified.delete(`${id}\0${messageID}`);
+        this.#rememberAnchor(id, messageID);
         this.#clearRetry(id, messageID);
         if (!live) {
           let finished = this.#finished.get(id);
@@ -5105,7 +5516,10 @@ export class Transcript {
       }
       this.#acceptFacts(baseline, facts, openTurnRevision);
       const message = await this.#mapWithHelperEdges(raw, id, context, signal);
-      if (message) this.#publish(id, { op: "message.upsert", message });
+      if (message) {
+        this.#rememberAnchor(id, raw.id);
+        this.#publish(id, { op: "message.upsert", message });
+      }
     }
   }
   #clearRetry(session: string, messageID?: string): void {

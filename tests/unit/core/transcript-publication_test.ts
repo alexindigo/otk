@@ -291,3 +291,32 @@ Deno.test("an offscreen removal cancels a pending keyed raw write", () => {
     publication.stop();
   }
 });
+
+Deno.test("stop clears both StreamBuffers and ContentReplay subscription state", () => {
+  const { publication } = fixture();
+  assertEquals(publication.subscribed(id), true);
+  const fromBeforeStop = {
+    clock: publication.replay.clock(id),
+    version: publication.replay.version(id),
+  };
+  publication.publish(id, {
+    op: "part.remove",
+    messageID,
+    partID: "p-before",
+  });
+  assertEquals(publication.replay.since(id, fromBeforeStop)?.events.length, 1);
+
+  publication.stop();
+  assertEquals(publication.subscribed(id), false);
+
+  const fromAfterStop = {
+    clock: publication.replay.clock(id),
+    version: publication.replay.version(id),
+  };
+  publication.publish(id, {
+    op: "part.remove",
+    messageID,
+    partID: "p-after",
+  });
+  assertEquals(publication.replay.since(id, fromAfterStop), undefined);
+});

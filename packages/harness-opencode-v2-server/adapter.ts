@@ -910,6 +910,11 @@ export class OpencodeV2ServerAdapter implements Adapter {
             this.#cache.row(id)?.parentID || this.transcript.isHelperChild(id)
           ) {
             this.transcript.hold(id, true);
+          } else {
+            const nativeID = ids.decode(id);
+            const active = this.#running.has(nativeID) ||
+              this.#shells.busy(nativeID);
+            this.transcript.reconcileActiveHold(id, active);
           }
         } else {
           this.transcript.hold(id, false);
@@ -2264,8 +2269,14 @@ export class OpencodeV2ServerAdapter implements Adapter {
         diagnostic: this.diagnostic,
       });
       signal.throwIfAborted();
+      const activeSessionIDs = new Set([
+        ...Object.entries(active)
+          .filter(([, value]) => Boolean(value))
+          .map(([sid]) => ids.encode(sid)),
+        ...shells.map((shell) => ids.encode(shell.sessionID)),
+      ]);
       const transcriptCommit = reconnect
-        ? await this.transcript.resync(client, signal)
+        ? await this.transcript.resync(client, signal, activeSessionIDs)
         : undefined;
       this.phase?.("v2-owner-and-transcript-resync-read");
       return async (current = () => true) => {
