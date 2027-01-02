@@ -17,7 +17,6 @@ import {
   RpcRegistry,
 } from "../../../core/mod.ts";
 import { RequestCoordinator } from "../../../core/requests/coordinator.ts";
-import { ExecutionFailure } from "../../../core/requests/failures.ts";
 import { test } from "../../support/resources.ts";
 import { stub } from "./rpc_test.ts";
 import { cfg, fixture } from "./support.ts";
@@ -190,7 +189,7 @@ test("capability effects prove a cold owner before the fence and do not dispatch
     instances.default.connectionState = "connected";
     assertEquals(ownership.get(id), undefined);
     const run = registry.prepare("session.abort", { sessionID: id });
-    await assertRejects(() =>
+    const failure = await assertRejects(() =>
       run.run({
         signal: new AbortController().signal,
         key: { key: "intent", clientID: "client", window: "window" },
@@ -204,7 +203,9 @@ test("capability effects prove a cold owner before the fence and do not dispatch
         local() {
           throw new Error("Unexpected local effect");
         },
-      }), ExecutionFailure);
+      }), OperationFailure);
+    assertEquals(failure.outcome, "rejected");
+    assertEquals(failure.code, "instance.unavailable");
     assertEquals(trace, [["identities", [id]]]);
     assertEquals(calls, 0);
   } finally {

@@ -3,6 +3,7 @@ import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type { Harness, HarnessSink } from "@otk/harness";
 import {
   OperationFailure,
+  type PendingReplyCustody,
   type RequestEvent,
   type ServerFrame,
   type SessionListPage,
@@ -10,6 +11,9 @@ import {
 import {
   heldTranscriptsMigrations,
   OtkDb,
+  permissionMigrations,
+  PermissionStore,
+  type RequestRecord,
   Requests,
   requestsMigrations,
   SessionDirectory,
@@ -18,6 +22,13 @@ import {
 } from "@otk/store";
 import { startApplication } from "../../../application.ts";
 import { register as registerSessions } from "../../../core/features/sessions.ts";
+import { applyInitialSessionAuto } from "../../../core/features/approvals.ts";
+import { sessionEffect } from "../../../core/features/session-capability.ts";
+import {
+  admitCreated,
+  requireSessionSource,
+} from "../../../core/features/session-receipts.ts";
+import { replyCustody } from "../../../core/features/reply-custody.ts";
 import {
   assertPublicationActive,
   assertSessionAllowed,
@@ -47,6 +58,7 @@ import {
 import {
   localWrite,
   metadataReceipt,
+  nativeExecution,
   preparedLocalExecution,
   readExecution,
 } from "../../../core/requests/policies.ts";
@@ -76,7 +88,7 @@ const readyReceipt = metadataReceipt(
     return value;
   },
 );
-function harness(): Harness {
+function harness(capabilities: Harness["capabilities"] = {}): Harness {
   return {
     core: {
       kind: "fixture",
@@ -96,17 +108,17 @@ function harness(): Harness {
       listMessages: (id) => Promise.resolve(fixturePage(id)),
       createSession: () => Promise.resolve(fixturePage(sessionID).session),
     },
-    capabilities: {},
+    capabilities,
   };
 }
 
-async function setup() {
+async function setup(backend = harness()) {
   const db = new OtkDb(await fixture(), [
     sessionOwnersMigrations,
     requestsMigrations,
     heldTranscriptsMigrations,
   ], { busyms: 0 });
-  const instances = InstanceRegistry.standalone(harness());
+  const instances = InstanceRegistry.standalone(backend);
   const ownership = new OwnershipMap(new SessionOwners(db), () => {});
   const directory = new SessionDirectory(db);
   const reads = new SessionReads(
@@ -588,5 +600,360 @@ test("sessions.seen never acknowledges an absent or retired durable owner as mis
     await sibling.stop();
   } finally {
     await app.stop();
+  }
+});
+
+function execution(): RequestExecution {
+  return {
+    key: { clientID: "client", key: "effect", window: "window" },
+    signal: new AbortController().signal,
+    progress() {},
+    beforeEffect: () => Promise.resolve(),
+    checkpoint: () => Promise.resolve(),
+    local() {
+      throw new Error("Unexpected local write");
+    },
+  };
+}
+
+function admission(active: () => boolean, allowed = true): SessionAdmission {
+  return {
+    instanceID: "standalone",
+    generation: 1,
+    active,
+    owns: () => active() && allowed,
+    allows: () => active() && allowed,
+    claim: () => active() && allowed,
+  };
+}
+
+test("session feature admission refuses retired publications without misclassifying foreign owners", async function featureAdmission() {
+  const f = await setup();
+  const session = fixturePage(sessionID).session;
+  try {
+    for (const retired of [true, false]) {
+      const scope = admission(() => !retired, false);
+      const target = {
+        harness: f.instances.default.harness,
+        sessionAdmission: scope,
+      };
+      const check = (error: unknown) => {
+        if (retired) unavailable(error);
+        else {
+          assert(error instanceof ExecutionFailure);
+          assertEquals(error.failure.code, "session.owner");
+        }
+      };
+      check(assertThrows(() => requireSessionSource(target, sessionID)));
+      check(assertThrows(() => admitCreated(target, session)));
+      check(
+        await assertRejects(() =>
+          sessionEffect(
+            f.registry.context,
+            target,
+            sessionID,
+            () => Promise.resolve("sent"),
+            readyReceipt,
+          )
+        ),
+      );
+      if (retired) {
+        unavailable(assertThrows(() => requireSessionSource(target)));
+      }
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("session effects recheck retirement before classifying a missing identity or failed claim", async function effectReadRetirement() {
+  const f = await setup();
+  try {
+    for (const found of [false, true]) {
+      let active = true;
+      const scope = admission(() => active);
+      scope.owns = () => false;
+      const target = { harness: harness(), sessionAdmission: scope };
+      target.harness.core.identities = () => {
+        if (!found) active = false;
+        return Promise.resolve(
+          found ? [{ id: sessionID, directory: "/project" }] : [],
+        );
+      };
+      scope.claim = () => {
+        active = false;
+        return false;
+      };
+      unavailable(
+        await assertRejects(() =>
+          sessionEffect(
+            {
+              ...f.registry.context,
+              // Exercise effect admission without the Directory's independent
+              // unconfirmed-absence guard intercepting the native reply.
+              sessionReads: new SessionReads(() => ({
+                core: target.harness.core,
+              })),
+              execution: execution(),
+            },
+            target,
+            sessionID,
+            () => Promise.resolve("sent"),
+            readyReceipt,
+          )
+        ),
+      );
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+test("initial session auto policy treats retirement as unavailable and leaves storage unchanged", async function initialPolicyRetirement() {
+  const db = new OtkDb(await fixture(), [permissionMigrations], { busyms: 0 });
+  try {
+    const store = new PermissionStore(db);
+    for (const retired of [true, false]) {
+      const scope = admission(() => !retired, false);
+      const error = assertThrows(() =>
+        db.write((tx) =>
+          applyInitialSessionAuto(store, scope, sessionID, true, tx)
+        )
+      );
+      if (retired) unavailable(error);
+      else {
+        assert(error instanceof ExecutionFailure);
+        assertEquals(error.failure.code, "session.owner");
+      }
+      assertEquals(store.sessionPolicy(sessionID), undefined);
+    }
+  } finally {
+    await db.close();
+  }
+});
+
+test("session reads reject a publication retired while its native body was in flight", async function readPublicationRetirement() {
+  const f = await setup();
+  try {
+    const owner = f.instances.default;
+    await owner.start({} as HarnessSink);
+    owner.connectionState = "connected";
+    f.ownership.scope(owner.publication()).claim(sessionID);
+    owner.harness.core.getSession = () => {
+      owner.retirePublications();
+      return Promise.resolve(fixturePage(sessionID).session);
+    };
+    unavailable(await assertRejects(() => f.reads.getSession(sessionID)));
+    const standalone = new SessionReads(() => ({
+      core: owner.harness.core,
+      admission: admission(() => false),
+    }));
+    unavailable(await assertRejects(() => standalone.getSession(sessionID)));
+  } finally {
+    await f.close();
+  }
+});
+
+for (const effect of ["created", "initial-policy"] as const) {
+  test(`a dispatched ${effect} effect settles publication retirement instead of parking`, async function dispatchedRetirement() {
+    const f = await setup();
+    const owner = f.instances.default;
+    const events: RequestEvent[] = [];
+    const registry: RpcRegistry = f.registry;
+    const coordinator = new RequestCoordinator({
+      registry,
+      receipts: new Requests(f.db),
+      policy: cfg().requests,
+    });
+    let dispatched = false;
+    registry.register("test.ownerReadiness", {
+      params: () => ({}),
+      execution: nativeExecution(() => ({ sessionID }), readyReceipt),
+      handler: async (ctx) => {
+        const target = ctx.sessionTarget(sessionID);
+        await ctx.execution!.beforeEffect();
+        dispatched = true;
+        owner.retirePublications();
+        if (effect === "created") {
+          admitCreated(target, fixturePage(sessionID).session);
+        } else {
+          f.db.write((tx) =>
+            applyInitialSessionAuto(
+              new PermissionStore(f.db),
+              target.sessionAdmission,
+              sessionID,
+              true,
+              tx,
+            )
+          );
+        }
+        return "unexpected";
+      },
+    });
+    try {
+      await owner.start({} as HarnessSink);
+      owner.connectionState = "connected";
+      f.ownership.scope(owner.publication()).claim(sessionID);
+      await coordinator.start();
+      await coordinator.accept("local", {
+        t: "request",
+        ref: {
+          id: crypto.randomUUID(),
+          clientID: crypto.randomUUID(),
+          key: crypto.randomUUID(),
+          window: coordinator.window().id,
+        },
+        method: "test.ownerReadiness",
+        params: {},
+      }, {
+        send(event) {
+          events.push(event);
+        },
+        lease: {
+          id: "effect",
+          signal: new AbortController().signal,
+          defer() {},
+        },
+      });
+      await coordinator.idle();
+      assert(dispatched);
+      const result = events.at(-1);
+      assert(result?.t === "request.result" && !result.outcome.ok);
+      assertEquals(result.outcome.error.code, "instance.unavailable");
+      assertEquals(result.outcome.error.retry, "new-intent");
+    } finally {
+      await coordinator.stop();
+      await f.close();
+    }
+  });
+}
+
+test("native preflight rejects a retired selected publication on an otherwise ready owner", async function nativePublicationRetirement() {
+  const f = await setup();
+  try {
+    const owner = f.instances.default;
+    await owner.start({} as HarnessSink);
+    owner.connectionState = "connected";
+    const registry: RpcRegistry = f.registry;
+    registry.register("test.ownerReadiness", {
+      params: () => ({}),
+      execution: nativeExecution(() => ({ sessionID }), readyReceipt),
+      handler: async (ctx) => {
+        await ctx.execution!.requireNativeReady!({
+          harness: owner.harness,
+          sessionAdmission: admission(() => false),
+        });
+        return "unexpected";
+      },
+    });
+    unavailable(
+      await assertRejects(() =>
+        registry.prepare("test.ownerReadiness", {}).run(execution())
+      ),
+    );
+  } finally {
+    await f.close();
+  }
+});
+
+function custodyRecord(witness: PendingReplyCustody): RequestRecord {
+  return {
+    principal: "local",
+    client_id: "client",
+    intent_key: "custody",
+    window_id: "window",
+    method: witness.method,
+    fingerprint: "fingerprint",
+    execution: "native",
+    state: "reconciling",
+    seq: 1,
+    accepted_at: 1,
+    updated_at: 1,
+    retention_until: 100,
+    dispatched_at: 1,
+    owner_run: "previous",
+    scope_session: sessionID,
+    scope_directory: "/project",
+    scope_resource: null,
+    scope_instance: witness.instance,
+    progress_code: null,
+    progress_completed: null,
+    progress_total: null,
+    receipt_kind: "pending-reply-custody",
+    receipt_json: JSON.stringify(witness),
+    error_code: null,
+    error_retry: null,
+    error_field: null,
+    diagnostic_id: null,
+  };
+}
+
+test("reply custody refuses both initially retired and mid-recovery retired publications", async function custodyPublicationRetirement() {
+  let active = true;
+  let sends = 0;
+  const f = await setup(harness({
+    questions: {
+      listQuestions: () => Promise.resolve([]),
+      answerQuestion: () => {
+        sends++;
+        return Promise.resolve();
+      },
+      pendingReply: {
+        identify: () => ({
+          sessionID,
+          requestID: "question",
+          directory: "/project",
+        }),
+        current: () => {
+          active = false;
+          return Promise.resolve(true);
+        },
+        terminal: () => Promise.resolve(undefined),
+      },
+    },
+  }));
+  try {
+    const owner = f.instances.default;
+    await owner.start({} as HarnessSink);
+    owner.connectionState = "connected";
+    const witness: PendingReplyCustody = {
+      method: "question.reply",
+      instance: owner.descriptor.id,
+      identity: { sessionID, requestID: "question", directory: "/project" },
+      answers: [["preserved answer"]],
+    };
+    for (const initiallyRetired of [true, false]) {
+      active = !initiallyRetired;
+      sends = 0;
+      const target = {
+        harness: owner.harness,
+        sessionAdmission: admission(() => active),
+      };
+      const policy = replyCustody({
+        scope: () => ({ sessionID }),
+        completion: "question-replied",
+        capture: () => ({
+          method: "question.reply",
+          requestID: "question",
+          answers: [["preserved answer"]],
+        }),
+      }).policy;
+      unavailable(
+        await assertRejects(() =>
+          policy.recover(
+            { ...f.registry.context, instanceTarget: () => target },
+            custodyRecord(witness),
+            {
+              ...execution(),
+              restarted: true,
+              claimPendingReplyRecovery: () => Promise.resolve(),
+            },
+          )
+        ),
+      );
+      assertEquals(sends, 0);
+    }
+  } finally {
+    await f.close();
   }
 });

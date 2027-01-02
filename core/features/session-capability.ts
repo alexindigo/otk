@@ -6,7 +6,11 @@ import type {
   OperationContext,
 } from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
-import { foreignSession } from "../index/ownership.ts";
+import {
+  assertSessionAllowed,
+  assertSessionClaimed,
+  foreignSession,
+} from "../index/ownership.ts";
 import { qualifySession } from "../index/session-history.ts";
 import { type MetadataReceipt, nativeEffect } from "../requests/policies.ts";
 import type { RpcContext, SessionTarget } from "../ws/registry.ts";
@@ -46,7 +50,7 @@ export async function sessionEffect<R>(
   const signal = ctx.execution?.signal;
   const check = () => {
     signal?.throwIfAborted();
-    if (admission && !admission.allows(id)) foreignSession();
+    if (admission) assertSessionAllowed(admission, id);
   };
   await ctx.execution?.requireNativeReady?.(target);
   check();
@@ -65,7 +69,7 @@ export async function sessionEffect<R>(
       );
       throw failure;
     }
-    if (!admission.claim(row.id, row.parentID)) foreignSession();
+    assertSessionClaimed(admission, row.id, row.parentID);
   }
   const result = await nativeEffect(ctx, (operation) => {
     check();

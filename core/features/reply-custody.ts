@@ -13,7 +13,11 @@ import {
   type RequestReceipts,
 } from "@otk/protocol";
 import type { RequestRecord } from "@otk/store";
-import { foreignSession } from "../index/ownership.ts";
+import {
+  assertSessionAllowed,
+  assertSessionOwned,
+  foreignSession,
+} from "../index/ownership.ts";
 import { ExecutionFailure } from "../requests/failures.ts";
 import type {
   RequestExecution,
@@ -276,9 +280,8 @@ export function replyCustody<P>(options: {
       requireReady();
       const target = receiptTarget(ctx, record);
       const admission = target.sessionAdmission;
-      if (
-        !admission?.active() || !admission.allows(witness.identity.sessionID)
-      ) foreignSession();
+      if (!admission) foreignSession();
+      assertSessionAllowed(admission, witness.identity.sessionID);
       const generation = runtime.providerGeneration;
       let fenced = false;
       let release: (() => void) | undefined;
@@ -289,10 +292,8 @@ export function replyCustody<P>(options: {
           if (fenced) return;
           const recheck = () => {
             requireReady();
-            if (
-              runtime.providerGeneration !== generation ||
-              !admission.active() || !admission.owns(witness.identity.sessionID)
-            ) foreignSession();
+            if (runtime.providerGeneration !== generation) foreignSession();
+            assertSessionOwned(admission, witness.identity.sessionID);
           };
           recheck();
           if (!execution.claimPendingReplyRecovery) {
