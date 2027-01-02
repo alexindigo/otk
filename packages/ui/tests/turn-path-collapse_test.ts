@@ -393,7 +393,6 @@ Deno.test("only settled replies that did work and have no prose are silent", () 
       permission("p", "once"),
       reply("a", [action, text]),
       { ...settled, pending: true },
-      reply("a", [{ ...action, call: { ...action.call, status: "running" } }]),
       reply("a"),
     ]
   ) {

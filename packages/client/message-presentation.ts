@@ -14,6 +14,7 @@ import { type TokenCount, tokenCount, usageCost } from "./usage.ts";
 import { reportedTokens } from "./session-summary.ts";
 import { elapsed, metaList, type TimeText } from "./format.ts";
 import type { EntityFact } from "./entity-facts.ts";
+import type { TurnActivityProjection } from "./activity-cut.ts";
 
 export const UNKNOWN_TIME = "Time unknown";
 export type TimeValue =
@@ -205,25 +206,27 @@ export function messagePresentation(
   mode: "live" | "saved" = "live",
   activeRecord = false,
   footer?: { segments: TranscriptReply["segments"]; showCost?: boolean },
+  activity?: TurnActivityProjection,
 ): MessagePresentation {
   const usage = footerUsage(summary);
   const agentSummary = footer
     ? replyAgentSummary(message, footer.segments)
     : undefined;
-  const streaming = mode === "live" && message.role === "assistant" &&
-    !isAssistantTerminal(message);
+  const streaming = mode === "live" &&
+    (activity
+      ? activity.streaming
+      : message.role === "assistant" && !isAssistantTerminal(message));
+  const counting = activity?.counting ?? streaming;
   if (mode === "live") {
     return {
       streaming,
-      progress: streaming || activeRecord,
+      progress: activity?.progress ?? (streaming || activeRecord),
       time: {
         timing: usage.timing,
-        fallback: !usage.timing && summary?.state !== "unavailable"
+        fallback: counting && !usage.timing && summary?.state !== "unavailable"
           ? "counting..."
           : undefined,
-        ...(usage.timing && usage.timing.state !== "unknown" &&
-            (usage.timing.state === "active" ||
-              summary?.state === "known" && !summary.final)
+        ...(counting && usage.timing && usage.timing.state !== "unknown"
           ? { counting: true }
           : {}),
         ...(!streaming && message.role !== "user" && message.outcomeTime
@@ -257,6 +260,35 @@ export function messagePresentation(
         },
       }
       : {}),
+  };
+}
+
+/** Boundary timing refines a slice without overriding its activity owner. */
+export function applyTurnTimingOverride(
+  presentation: MessagePresentation,
+  timing: TurnTiming | undefined,
+  activity?: TurnActivityProjection,
+): MessagePresentation {
+  const settled = timing?.state === "known" ||
+    timing?.state === "unknown" && timing.terminal ||
+    activity !== undefined && !activity.live;
+  if (!timing && !settled) return presentation;
+  const end = timing && timing.state !== "active" ? timing.end : undefined;
+  return {
+    ...presentation,
+    streaming: settled ? false : presentation.streaming,
+    progress: settled ? false : presentation.progress,
+    time: timing
+      ? {
+        timing,
+        counting: !settled && (activity?.counting ?? timing.state === "active"),
+        ...(end !== undefined
+          ? { outcome: { state: "known", at: end, source: "part" } }
+          : {}),
+      }
+      : presentation.time
+      ? { ...presentation.time, counting: false, fallback: undefined }
+      : undefined,
   };
 }
 

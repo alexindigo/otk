@@ -446,6 +446,7 @@ function projectExternalRunStops(
       parts: [part],
       created,
       source: part.kind === "external" ? part.source : undefined,
+      allowLive: !!run.live,
     });
     return { ...stop, runKey: run.key };
   });
@@ -482,23 +483,9 @@ function aggregateExecutionState(
 
 function workRunExecutionState(
   run: Pick<WorkRun, "failed" | "live" | "partIDs">,
-  partsByID?: ReadonlyMap<string, Part>,
 ): TurnPathExecutionState {
   if (run.failed) return "failed";
   if (run.live) return "live";
-  if (partsByID) {
-    for (const id of run.partIDs) {
-      const part = partsByID.get(id);
-      if (part?.kind === "tool") {
-        const status: string = part.call.status;
-        if (
-          status === "running" || status === "pending" || status === "streaming"
-        ) {
-          return "live";
-        }
-      }
-    }
-  }
   return "completed";
 }
 
@@ -521,11 +508,7 @@ export function turnPathRunStop(
   const occurrenceCount = Math.max(1, run.partIDs.length);
   const skill = skillStopPayload(run, partsByID, messageIDs);
   if (skill) {
-    const executionState: TurnPathExecutionState = run.failed
-      ? "failed"
-      : run.live || skill.status === "running" || skill.status === "pending"
-      ? "live"
-      : "completed";
+    const executionState = workRunExecutionState(run);
     return {
       id: `${ownerID}:run:${run.key}`,
       kind: "skill",
@@ -576,7 +559,7 @@ export function turnPathRunStop(
     ...(collapsedParts.length ? { collapsedParts } : {}),
     runKey: run.key,
     childSessionID: run.child,
-    executionState: workRunExecutionState(run, partsByID),
+    executionState: workRunExecutionState(run),
     occurrenceCount,
     ...toolRunTiming(run, partsByID),
   };
@@ -1316,8 +1299,10 @@ function projectContextPartsStop(input: {
   created?: number;
   pending?: boolean;
   source?: NativeSource;
+  allowLive?: boolean;
 }): TurnPathStop {
-  const { id, stopID, parts, created, pending, source } = input;
+  const { id, stopID, parts, created, pending, source, allowLive = true } =
+    input;
   const external = parts.filter((part) => part.kind === "external");
   const part = external.find((part) => part.failure) ??
     external.find((part) => part.activity) ?? external[0];
@@ -1351,7 +1336,7 @@ function projectContextPartsStop(input: {
       preview: detail !== label ? `${label} - ${detail}` : label,
       detail,
       records,
-      executionState: effectiveKind === "permission-pending"
+      executionState: allowLive && effectiveKind === "permission-pending"
         ? "live"
         : effectiveKind === "permission-rejected"
         ? "failed"
@@ -1362,8 +1347,8 @@ function projectContextPartsStop(input: {
   }
   const error = !!(part?.failure || activity?.tone === "error" ||
     kind === "subagent-failure" || kind === "error");
-  const active = pending || activity?.state?.facts.active ||
-    activity?.state && activity.state.facts.terminal !== true;
+  const active = allowLive && (pending || activity?.state?.facts.active ||
+    activity?.state && activity.state.facts.terminal !== true);
   if (
     !error && !active && activity && !activityWorkKind(activity) &&
     (kind === "subagent" || kind === "shell" ||
@@ -1434,6 +1419,7 @@ export function projectContextRecordStop(
   id: string,
   reply: TranscriptReply,
   groupKey: string,
+  allowLive = true,
 ): TurnPathStop {
   return projectContextPartsStop({
     id,
@@ -1442,6 +1428,7 @@ export function projectContextRecordStop(
     created: reply.message.time.created,
     pending: reply.pending,
     source: reply.message.source,
+    allowLive,
   });
 }
 
@@ -1540,6 +1527,7 @@ export function projectIntervalStops(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
   onMember?: (key: string, stopID: string) => void,
+  allowLive = true,
 ): TurnPathStop[] {
   if (
     !group.interval || group.silent || isOutgoingActivityGroup(group, replies)
@@ -1550,7 +1538,7 @@ export function projectIntervalStops(
     if (!reply) continue;
     const part = reply.message.parts[0];
     let stop = {
-      ...projectContextRecordStop(id, reply, group.key),
+      ...projectContextRecordStop(id, reply, group.key, allowLive),
       completion: !!part && workLogBookkeeping(part) === "completion",
     };
     if (!group.completionOf) {

@@ -112,6 +112,111 @@ Deno.test("2.439: historical state settlement requires follow-up for snapshots a
   }
 });
 
+Deno.test("2.481b: authoritative settlement recomputes stale silent turns without raw live breakouts", () => {
+  const projection = createTranscriptProjection();
+  const unfinished = assistant("old", 1, "running");
+  unfinished.time = { created: 1 };
+  unfinished.parts.push(...historicalContext("running", "system").parts);
+  projection.reset([unfinished]);
+  const base = projection.state.turnPathCollapse;
+  const settled = overlayTurnPathCollapse(base, {
+    authoritativeActivity: { state: "settled" },
+  });
+  assertEquals(settled.folds.size, 1);
+  assertEquals(
+    [...settled.folds.values()][0].stops.every((stop) =>
+      stop.executionState === "completed"
+    ),
+    true,
+  );
+  const unknown = overlayTurnPathCollapse(base, {
+    authoritativeActivity: { state: "unknown" },
+  });
+  assertEquals(unknown.folds.size, 0);
+  const running = overlayTurnPathCollapse(base, {
+    authoritativeActivity: {
+      state: "running",
+      liveReplyKey: projection.state.replyIDs[0],
+    },
+  });
+  assertEquals(running.folds.size, 0);
+  const otherTurn = overlayTurnPathCollapse(base, {
+    authoritativeActivity: { state: "running", liveReplyKey: "new" },
+  });
+  assertEquals(otherTurn.folds.size, 1);
+});
+
+Deno.test("2.481b: settled intervals suppress live snapshots but preserve pending, outgoing and unanswered fences", () => {
+  const projection = createTranscriptProjection();
+  projection.reset([historicalContext("running", "system")]);
+  const state = projection.state;
+  const group = state.records.groups["activity:report"];
+  state.repliesByID.report.runStatus = { state: "running", turnID: "t", at: 1 };
+  assertEquals(
+    isFoldableIntervalRow(group, state.repliesByID, undefined, {
+      authoritativeState: "settled",
+    }),
+    true,
+  );
+  assertEquals(
+    isFoldableIntervalRow(group, state.repliesByID, undefined, {
+      authoritativeState: "unknown",
+    }),
+    false,
+  );
+  assertEquals(
+    projectIntervalStops(group, state.repliesByID, undefined, false)[0]
+      .executionState,
+    "completed",
+  );
+  for (const kind of ["permission", "question"]) {
+    state.repliesByID.report.message = {
+      ...state.repliesByID.report.message,
+      parts: historicalContext("running", kind).parts,
+    };
+    state.repliesByID.report.segments = [{
+      messageID: "report",
+      parts: state.repliesByID.report.message.parts,
+    }];
+    assertEquals(
+      isFoldableIntervalRow(group, state.repliesByID, undefined, {
+        authoritativeState: "settled",
+      }),
+      false,
+    );
+    assertEquals(
+      projectIntervalStops(group, state.repliesByID, undefined, false)[0]
+        .executionState,
+      "completed",
+    );
+  }
+  state.repliesByID.report.message = {
+    ...state.repliesByID.report.message,
+    parts: historicalContext("running", "system").parts,
+  };
+  state.repliesByID.report.segments = [{
+    messageID: "report",
+    parts: state.repliesByID.report.message.parts,
+  }];
+  state.repliesByID.report.pending = true;
+  assertEquals(
+    isFoldableIntervalRow(group, state.repliesByID, undefined, {
+      authoritativeState: "settled",
+    }),
+    false,
+  );
+  state.repliesByID.report.pending = false;
+  assertEquals(
+    isFoldableIntervalRow(
+      { ...group, direction: "outgoing" },
+      state.repliesByID,
+      undefined,
+      { authoritativeState: "settled" },
+    ),
+    false,
+  );
+});
+
 Deno.test("2.439: opaque state keys never change neutral settlement or waiting and decision fences", () => {
   for (
     const key of [
@@ -331,12 +436,13 @@ Deno.test("2.427: completed singleton stretches fold around breakouts in live an
       { id: "live", kind: "tool-shell", executionState: "live" },
       { id: "failed", kind: "tool-shell", executionState: "failed" },
       { id: "error", kind: "error" },
-      { id: "pending", kind: "permission-pending" },
+      { id: "pending", kind: "permission-pending", executionState: "live" },
       { id: "rejected", kind: "permission-rejected" },
       {
         id: "skill",
         kind: "skill",
         skill: { name: "skill", status: "pending", text: "" },
+        executionState: "live",
       },
     ] as const
   ) {
@@ -788,10 +894,14 @@ Deno.test("settled turn-path collapse is published with transcript records befor
     op: "message.upsert",
     message: assistant("second", 100, "running"),
   });
-  // 2.427: completed leading work joins a live follow-up instead of a bare row.
-  assertEquals(projectedKeys(), ["reply:second"]);
+  // Raw running parts cannot reopen completed headers. The shell's cut owns live.
+  assertEquals(projectedKeys(), ["silent-turns:reply:first"]);
+  const live = overlayTurnPathCollapse(projection.state.turnPathCollapse, {
+    authoritativeActivity: { state: "running", liveReplyKey: "reply:second" },
+  });
+  assertEquals(live.keys, ["reply:second"]);
   assertEquals(
-    projection.state.turnPathCollapse.leadingWork.get("reply:second")?.rowKeys,
+    live.leadingWork.get("reply:second")?.rowKeys,
     ["reply:first"],
   );
 

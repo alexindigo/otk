@@ -591,6 +591,7 @@ Deno.test("2.427: pre-reply composition retains every identity without changing 
 
 Deno.test("2.427: a question or failed reply stays visible without stranding an adjacent leading fold", () => {
   const question = assistant("question", 1, false);
+  question.time = { created: 2000 };
   question.parts.push({
     id: "question:pending",
     kind: "tool",

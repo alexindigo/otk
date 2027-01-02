@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assert, assertEquals } from "@std/assert";
-import { isUncommittedPromptView, promptView } from "@otk/client";
+import {
+  isAnimatingPromptView,
+  isUncommittedPromptView,
+  promptView,
+} from "@otk/client";
 import type { LedgerState, WaitReason } from "@otk/protocol";
 import { recallLimit } from "../prompt-view.ts";
 
@@ -44,6 +48,26 @@ Deno.test("uncommitted prompt paint follows each independent delivery signal", (
   for (const sendState of ["pending", "failed"] as const) {
     assertEquals(isUncommittedPromptView({ ...history, sendState }), true);
   }
+});
+
+Deno.test("prompt animation follows delivery work, not retained custody", () => {
+  const history = promptView({ text: "Saved prompt" });
+  assertEquals(isAnimatingPromptView(undefined), false);
+  assertEquals(isAnimatingPromptView(history), false);
+  assertEquals(isAnimatingPromptView({ ...history, unsettled: true }), true);
+  assertEquals(isAnimatingPromptView({ ...history, waiting: true }), true);
+  assertEquals(
+    isAnimatingPromptView({ ...history, waiting: true, paused: true }),
+    false,
+  );
+  assertEquals(
+    isAnimatingPromptView({ ...history, sendState: "failed" }),
+    false,
+  );
+  assertEquals(
+    isAnimatingPromptView({ ...history, sendState: "pending" }),
+    false,
+  );
 });
 
 Deno.test("local unsent, sending and recalling prompts remain uncommitted", () => {

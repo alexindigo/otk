@@ -406,13 +406,7 @@ export function isStopFoldBreakout(
 function isLiveActiveStop(
   stop: Pick<TurnPathStop, "kind" | "executionState" | "skill" | "skills">,
 ): boolean {
-  return stop.executionState === "live" ||
-    stop.kind === "permission-pending" ||
-    stop.skill?.status === "running" ||
-    stop.skill?.status === "pending" ||
-    !!stop.skills?.some((s) =>
-      s.status === "running" || s.status === "pending"
-    );
+  return stop.executionState === "live";
 }
 
 function countNonCompletionStops(stops: readonly StopFact[]): number {
@@ -666,11 +660,8 @@ export function summarizeReplyCollapseFacts(
       if (part.kind === "text") facts.hasProse = true;
       if (part.kind === "tool") {
         if (part.call.tool === "question") facts.hasQuestion = true;
-        const status: string = part.call.status;
         const failure = toolFailure(part.call);
         const failed = !!failure;
-        facts.live ||= status === "running" || status === "pending" ||
-          status === "streaming";
         facts.actions++;
         if (failed) facts.errors++;
         const label = summarizeToolCallLabel(part.call);
@@ -695,10 +686,8 @@ export function summarizeReplyCollapseFacts(
         });
       } else if (part.kind === "external") {
         const activity = part.activity;
-        const state = activity?.state?.facts;
         const failed = !!part.failure || activity?.tone === "error";
         if (!failed && (!activity || passiveRecord(activity))) continue;
-        facts.live ||= !!state && (state.active || !state.terminal);
         facts.actions++;
         if (failed) facts.errors++;
         const summaryKind = activity?.summary?.kind;
@@ -729,9 +718,7 @@ export function summarizeReplyCollapseFacts(
           label: skillName ??
             metaList([title, detail && detail !== title ? detail : undefined]),
           preview: title,
-          executionState: state?.active || state && !state.terminal
-            ? "live"
-            : "completed",
+          executionState: "completed",
           startedAt: time?.created,
           ...(detail ? { detail } : {}),
           records: [{
@@ -760,7 +747,11 @@ function isFailedRun(
 export function isReplyTurnSettled(
   reply: Pick<TranscriptReply, "message" | "pending" | "runStatus">,
   live: boolean,
+  authoritativeState?: "running" | "settled" | "unknown",
 ): boolean {
+  if (authoritativeState === "settled" || authoritativeState === "running") {
+    return !live && !reply.pending;
+  }
   return isAssistantTerminal(reply.message) && !reply.pending && !live &&
     !isLiveRun(reply.runStatus);
 }
@@ -768,9 +759,17 @@ export function isReplyTurnSettled(
 export function isCollapsibleSilentTurn(
   reply: TranscriptReply,
   facts: ReplyCollapseFacts = summarizeReplyCollapseFacts(reply.segments),
-  options?: { recoveredByFollowUp?: boolean },
+  options?: {
+    recoveredByFollowUp?: boolean;
+    live?: boolean;
+    authoritativeState?: "running" | "settled" | "unknown";
+  },
 ): boolean {
-  return isReplyTurnSettled(reply, facts.live) && !isFailedRun(reply) &&
+  return isReplyTurnSettled(
+    reply,
+    options?.live ?? facts.live,
+    options?.authoritativeState,
+  ) && !isFailedRun(reply) &&
     facts.actions > 0 && !facts.hasProse && !facts.hasQuestion &&
     (options?.recoveredByFollowUp === true ||
       !hasExecutionStoppingReplyRecord(reply));
@@ -851,12 +850,21 @@ function settleHistoricalContextStop(
 export function isFoldableIntervalRow(
   group: ActivityGroup,
   replies: Readonly<Record<string, TranscriptReply>>,
-  stops: readonly TurnPathStop[] = projectIntervalStops(group, replies),
-  options?: { recoveredByFollowUp?: boolean },
+  stops?: readonly TurnPathStop[],
+  options?: {
+    recoveredByFollowUp?: boolean;
+    authoritativeState?: "running" | "settled" | "unknown";
+  },
 ): boolean {
+  const authoritativeState = options?.authoritativeState;
+  const allowLive = authoritativeState
+    ? authoritativeState === "running"
+    : true;
+  const resolvedStops = stops ??
+    projectIntervalStops(group, replies, undefined, allowLive);
   return !!group.interval && !group.silent &&
-    !isOutgoingActivityGroup(group, replies) && stops.length > 0 &&
-    stops.every((stop) =>
+    !isOutgoingActivityGroup(group, replies) && resolvedStops.length > 0 &&
+    resolvedStops.every((stop) =>
       !isStopFoldBreakout(
         settleHistoricalContextStop(
           stop,
@@ -868,13 +876,15 @@ export function isFoldableIntervalRow(
     ) &&
     group.members.every((key) => {
       const reply = replies[key];
-      return reply && !reply.pending && !isLiveRun(reply.runStatus) &&
+      return reply && !reply.pending &&
+        (authoritativeState === "settled" || !isLiveRun(reply.runStatus)) &&
         reply.message.role === "context" && !sessionBoundary(reply.message) &&
         !reply.segments.some(({ parts }) =>
           parts.some((part) =>
             !isHistoricalContextStateSettled(
               part,
-              options?.recoveredByFollowUp === true,
+              options?.recoveredByFollowUp === true ||
+                authoritativeState === "settled",
             )
           )
         );
@@ -994,6 +1004,10 @@ interface CollapseOverrides {
   confirmationID?: string;
   progressID?: string;
   recovery?: (reply: TranscriptReply) => boolean;
+  authoritativeActivity?: {
+    readonly state: "running" | "settled" | "unknown";
+    readonly liveReplyKey?: string;
+  };
 }
 
 const inputs = new WeakMap<TurnPathCollapseState, CollapseInput>();
@@ -1058,6 +1072,7 @@ export function hasContinuingAssistantAfter(
       if (
         !isFoldableIntervalRow(group, input.replies, undefined, {
           recoveredByFollowUp: true,
+          authoritativeState: overrides?.authoritativeActivity?.state,
         }) ||
         group.members.some((id) =>
           input.replies[id]?.message.sessionID !== sessionID
@@ -1167,7 +1182,13 @@ export function projectTurnPathCollapse(
     if (footerFor(group)) continue;
     const protectedKey = overrides && protectedRow(input, key, overrides);
     if (group?.interval && !protectedKey) {
-      const stops = projectIntervalStops(group, replies);
+      const authoritativeState = overrides?.authoritativeActivity?.state;
+      const stops = projectIntervalStops(
+        group,
+        replies,
+        undefined,
+        authoritativeState ? authoritativeState === "running" : true,
+      );
       const recoveredByFollowUp = hasContinuingAssistantAfter(
         sourceKeys,
         index,
@@ -1175,7 +1196,10 @@ export function projectTurnPathCollapse(
         overrides,
       );
       if (
-        isFoldableIntervalRow(group, replies, stops, { recoveredByFollowUp })
+        isFoldableIntervalRow(group, replies, stops, {
+          recoveredByFollowUp,
+          authoritativeState,
+        })
       ) {
         const settledStops = recoveredByFollowUp
           ? stops.map((stop) =>
@@ -1193,9 +1217,18 @@ export function projectTurnPathCollapse(
     const reply = replies[key];
     if (reply?.message.role === "assistant" && !protectedKey) {
       const facts = collapseFacts(reply);
-      if (isReplyTurnSettled(reply, facts.live)) settledReplies.add(key);
+      const authoritative = overrides?.authoritativeActivity;
+      const live = authoritative
+        ? authoritative.state === "running" &&
+          authoritative.liveReplyKey === key
+        : facts.live;
+      if (isReplyTurnSettled(reply, live, authoritative?.state)) {
+        settledReplies.add(key);
+      }
       if (
         isCollapsibleSilentTurn(reply, facts, {
+          live,
+          authoritativeState: authoritative?.state,
           recoveredByFollowUp: facts.errors > 0 &&
             hasContinuingAssistantAfter(sourceKeys, index, input, overrides),
         })
@@ -1271,8 +1304,11 @@ export function overlayTurnPathCollapse(
 ): TurnPathCollapseState {
   const { revertKey, revertKeys, confirmationID, progressID, recovery } =
     overrides;
-  if (!revertKey && !confirmationID && !progressID && !recovery) return base;
   const input = inputs.get(base);
+  if (input && overrides.authoritativeActivity) {
+    return projectTurnPathCollapse(input, overrides);
+  }
+  if (!revertKey && !confirmationID && !progressID && !recovery) return base;
   if (!input) return base;
   if (
     revertKey && revertKeys &&

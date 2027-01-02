@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals } from "@std/assert";
 import {
+  applyTurnTimingOverride,
   messagePresentation,
   messageTimeValue,
   normalizedReplyAgent,
@@ -10,6 +11,11 @@ import {
 } from "../message-presentation.ts";
 import { entityPillLabel, sessionFactMetadata } from "../entity-facts.ts";
 import { createTranscriptProjection } from "../transcript-projection.ts";
+import {
+  createSessionActivityCut,
+  projectTurnActivity,
+  savedTurnActivity,
+} from "../activity-cut.ts";
 import {
   type AssistantMessage,
   knownDerived,
@@ -34,11 +40,11 @@ const reply: AssistantMessage = {
   interrupted: false,
   parts: [],
 };
-Deno.test("message timing separates unfinished digestion from unknown evidence", () => {
+Deno.test("settled message timing never presents unfinished digestion as counting", () => {
   for (const summary of [undefined, { state: "pending" } as const]) {
     const time = messagePresentation(reply, summary).time;
-    assertEquals(time?.fallback, "counting...");
-    assertEquals(messageTimeValue(time).state, "counting");
+    assertEquals(time?.fallback, undefined);
+    assertEquals(messageTimeValue(time).state, "unknown");
   }
   const unavailable = messagePresentation(reply, { state: "unavailable" }).time;
   assertEquals(unavailable?.fallback, undefined);
@@ -62,7 +68,7 @@ Deno.test("message timing separates unfinished digestion from unknown evidence",
     timing,
   );
 });
-Deno.test("a measured duration keeps its unfinished finality until digestion settles", () => {
+Deno.test("digest finality does not reopen measured execution timing", () => {
   const summary: UsageSummary = {
     calls: 1,
     tokens: reply.tokens,
@@ -76,7 +82,7 @@ Deno.test("a measured duration keeps its unfinished finality until digestion set
         .time!,
       "counting",
     ),
-    true,
+    undefined,
   );
   assertEquals(
     Reflect.get(
@@ -85,6 +91,85 @@ Deno.test("a measured duration keeps its unfinished finality until digestion set
       "counting",
     ),
     undefined,
+  );
+});
+
+Deno.test("turn activity overrides stale headers and active digest timing", () => {
+  const unfinished = { ...reply, time: { created: 1 } };
+  const timing = { state: "active" as const, start: 1, workingMs: 100 };
+  const summary = knownDerived(
+    {
+      calls: 1,
+      tokens: reply.tokens,
+      cost: null,
+      contextPeak: null,
+      timing,
+    },
+    "fixture",
+    1,
+    false,
+  );
+  const saved = savedTurnActivity();
+  const value = messagePresentation(
+    unfinished,
+    summary,
+    "live",
+    true,
+    undefined,
+    saved,
+  );
+  assertEquals(value.streaming, false);
+  assertEquals(value.progress, false);
+  assertEquals(messageTimeValue(value.time).state, "known");
+  const live = projectTurnActivity(
+    createSessionActivityCut(undefined, undefined, true),
+    {
+      isActiveTurn: true,
+      isTailSlice: true,
+      messageTerminal: false,
+      hasActiveRecord: false,
+    },
+  );
+  assertEquals(
+    messagePresentation(unfinished, undefined, "live", false, undefined, live)
+      .time?.fallback,
+    "counting...",
+  );
+  const counting = messagePresentation(
+    unfinished,
+    summary,
+    "live",
+    false,
+    undefined,
+    live,
+  );
+  const suppressed = applyTurnTimingOverride(
+    counting,
+    timing,
+    saved,
+  );
+  assertEquals(suppressed.streaming, false);
+  assertEquals(suppressed.progress, false);
+  assertEquals(messageTimeValue(suppressed.time).state, "known");
+  assertEquals(
+    applyTurnTimingOverride(counting, undefined, saved).time?.counting,
+    false,
+  );
+  assertEquals(
+    applyTurnTimingOverride(counting, {
+      state: "known",
+      start: 1,
+      end: 2,
+      workingMs: 1,
+    }, live).progress,
+    false,
+  );
+  assertEquals(applyTurnTimingOverride(counting, undefined, live), counting);
+  assertEquals(
+    messageTimeValue(
+      applyTurnTimingOverride(counting, timing, live).time,
+    ).state,
+    "counting",
   );
 });
 
