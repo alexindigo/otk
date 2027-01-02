@@ -172,15 +172,37 @@ export function manualReplyOwner(key: OperationContext["key"]): string {
 }
 
 function autoRecoveryFailure(
-  code: "permission.interrupted" | "permission.superseded-manual",
+  code:
+    | "permission.interrupted"
+    | "permission.superseded-manual"
+    | "permission.unconfirmed-retry"
+    | "permission.unconfirmed-policy-off"
+    | "permission.still-pending",
   targetLabel: string | undefined,
 ): { error: string; failure: string } {
-  const reason = code === "permission.interrupted"
-    ? "The previous OTK process stopped before confirming this automatic reply."
-    : "The previous automatic reply was not confirmed and was superseded by a manual reply.";
-  const recovery = code === "permission.interrupted"
-    ? "OTK re-checked the pending permission after restart."
-    : "The manual reply was sent instead.";
+  const messages = {
+    "permission.interrupted": [
+      "The previous OTK process stopped before confirming this automatic reply.",
+      "OTK re-checked the pending permission after restart.",
+    ],
+    "permission.superseded-manual": [
+      "The previous automatic reply was not confirmed and was superseded by a manual reply.",
+      "The manual reply was sent instead.",
+    ],
+    "permission.unconfirmed-retry": [
+      "The previous automatic reply had an unknown outcome and the permission remained pending.",
+      "OTK re-checked the pending permission and sent a fresh automatic reply.",
+    ],
+    "permission.unconfirmed-policy-off": [
+      "The previous automatic reply had an unknown outcome and automatic approval was turned off.",
+      "Choose your response manually.",
+    ],
+    "permission.still-pending": [
+      "The permission remained pending after automatic reply recovery attempts.",
+      "Review this request and choose your response manually.",
+    ],
+  };
+  const [reason, recovery] = messages[code];
   return {
     error: reason,
     failure: JSON.stringify(
@@ -228,6 +250,60 @@ export function manualUnsettledFailure(
 
 export type AutoScanAction = "skip" | "fallback" | "dispatch";
 
+export const MAX_AUTO_UNKNOWN_RESENDS = 2;
+export const MAX_AUTO_UNKNOWN_PROBES = 3;
+
+export function unknownAutoReconcileDelayMs(attempt: number): number {
+  const step = Math.max(1, Math.trunc(attempt));
+  return 250 * 4 ** (step - 1);
+}
+
+export type UnknownAutoReconcileDecision =
+  | "confirm"
+  | "resend"
+  | "retire-policy-off"
+  | "fallback-no-allow-once"
+  | "fallback-exhausted";
+
+export function decideUnknownAutoReconcile(input: {
+  offered: boolean;
+  ruleEnabled: boolean;
+  hasAllowOnce: boolean;
+  resendsUsed: number;
+  maxResends?: number;
+}): UnknownAutoReconcileDecision {
+  if (!input.offered) return "confirm";
+  if (!input.ruleEnabled) return "retire-policy-off";
+  if (!input.hasAllowOnce) return "fallback-no-allow-once";
+  if (input.resendsUsed >= (input.maxResends ?? MAX_AUTO_UNKNOWN_RESENDS)) {
+    return "fallback-exhausted";
+  }
+  return "resend";
+}
+
+/** Accelerate the native probe only; index absence is never settlement proof. */
+export function isPlausiblePermissionRemoval(
+  entry: IndexEntry | undefined,
+  requestID: string,
+): boolean {
+  const pending = entry?.activity?.permissions;
+  return !!entry && !entry.deleted &&
+    entry.activityAuthority === "current" &&
+    !!pending?.fresh &&
+    entry.attention.permissions === pending.keys.length &&
+    !pending.keys.includes(requestID);
+}
+
+/** Keep root asks when a descendant's refused reply needs reconciliation. */
+export function refusedMissingQuerySessions(
+  root: string,
+  refused: Iterable<{ readonly sessionID: string }>,
+): string[] {
+  const sessions = new Set<string>([root]);
+  for (const item of refused) sessions.add(item.sessionID);
+  return [...sessions];
+}
+
 /** Unanswerable non-in-flight asks return to manual attention, never disappear. */
 export function decideAutoScanAction(input: {
   ruleEnabled: boolean;
@@ -235,9 +311,12 @@ export function decideAutoScanAction(input: {
   journal: PermissionJournalState;
   inFlight: boolean;
   attempted: boolean;
+  reconciling?: boolean;
 }): AutoScanAction {
   if (!input.ruleEnabled) return "skip";
-  if (input.journal === "confirmed" || input.inFlight) return "skip";
+  if (input.journal === "confirmed" || input.inFlight || input.reconciling) {
+    return "skip";
+  }
   if (input.journal === "started" || !input.hasAllowOnce) return "fallback";
   if (input.attempted) return "skip";
   return "dispatch";
@@ -245,12 +324,20 @@ export function decideAutoScanAction(input: {
 
 export function beginApprovalActivity(
   store: PermissionStore,
-  { activity, ancestors, recovering, bootWatermark = 0, targetLabel }: {
+  {
+    activity,
+    ancestors,
+    recovering,
+    bootWatermark = 0,
+    targetLabel,
+    retireAutoID,
+  }: {
     activity: Parameters<PermissionStore["start"]>[0];
     ancestors: string[];
     recovering?: true;
     bootWatermark?: number;
     targetLabel?: string;
+    retireAutoID?: number;
   },
 ): { state: "started"; id: number } | { state: "confirmed" | "unconfirmed" } {
   const { session, requestID, source, owner, reply } = activity;
@@ -273,16 +360,27 @@ export function beginApprovalActivity(
           autoRecoveryFailure("permission.superseded-manual", targetLabel),
           tx,
         );
-      } else if (bootWatermark > 0) {
-        const state = store.states(
-          [{ session, requestID }],
-          bootWatermark,
-        )[JSON.stringify([session, requestID])];
-        if (state === "orphaned-auto") {
-          store.retireAutoStarts(session, requestID, {
-            ...autoRecoveryFailure("permission.interrupted", targetLabel),
-            maxID: bootWatermark,
-          }, tx);
+      } else {
+        if (retireAutoID !== undefined) {
+          store.retireAutoStartByID(
+            retireAutoID,
+            session,
+            requestID,
+            autoRecoveryFailure("permission.unconfirmed-retry", targetLabel),
+            tx,
+          );
+        }
+        if (bootWatermark > 0 && store.unconfirmed(session, requestID)) {
+          const state = store.states(
+            [{ session, requestID }],
+            bootWatermark,
+          )[JSON.stringify([session, requestID])];
+          if (state === "orphaned-auto") {
+            store.retireAutoStarts(session, requestID, {
+              ...autoRecoveryFailure("permission.interrupted", targetLabel),
+              maxID: bootWatermark,
+            }, tx);
+          }
         }
       }
       if (store.unconfirmed(session, requestID)) {
@@ -370,12 +468,30 @@ export interface PermissionRetentionOptions {
   readonly onError?: (error: unknown) => void;
 }
 
+interface UnknownReconcileEntry {
+  readonly sessionID: string;
+  readonly requestID: string;
+  readonly activityID: number;
+  resendsUsed: number;
+  probeAttempts: number;
+  nextAt: number;
+  running: boolean;
+  accelerated: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+interface PermissionNativeOwner {
+  capability: PermissionsCapability;
+  ready: boolean;
+  epoch: number;
+}
+
 export class PermissionFeature implements FrameSource {
   // Standalone feature consumers supply an already-usable capability. Application
   // composition supplies the initial connecting state before starting the native.
   #owners = new Map<
     string,
-    { capability: PermissionsCapability; ready: boolean; epoch: number }
+    PermissionNativeOwner
   >();
   #default: string;
   #unavailable = new Map<string, {
@@ -395,9 +511,10 @@ export class PermissionFeature implements FrameSource {
     owner.epoch++;
     this.#publishPolicy();
     if (!ready) return;
-    // Only proven-not-dispatched replies are eligible again. Native refusals and
-    // uncertain delivery keep their existing suppression/journal authority.
+    // Readiness resumes undispatched retries and authoritative reconciliation,
+    // never bypassing their existing suppression, journal or backoff authority.
     this.#resumeRetries(instance);
+    this.#resumeReconciliations(instance);
     this.#scanPolicies(instance);
   }
   #inView(id: string, view: ViewLease): boolean {
@@ -546,6 +663,7 @@ export class PermissionFeature implements FrameSource {
   #flights = new Map<string, { sessionID: string; requestID: string }>();
   // Request identity, not a mutable payload or index publication, owns dispatch.
   #attempted = new Set<string>();
+  #reconciling = new Map<string, UnknownReconcileEntry>();
   #generation = 0;
   #scans = new Map<string, { again: boolean }>();
   #policies: ReturnType<PermissionStore["policies"]>;
@@ -607,6 +725,19 @@ export class PermissionFeature implements FrameSource {
           if (!pending.keys.includes(id)) this.#clearFallback(entry.id, id);
         }
       }
+      for (const [key, rec] of [...this.#reconciling]) {
+        if (
+          rec.sessionID === entry.id && !rec.running && !rec.accelerated &&
+          rec.probeAttempts === 0 && !this.#flights.has(key) &&
+          isPlausiblePermissionRemoval(entry, rec.requestID)
+        ) {
+          rec.accelerated = true;
+          clearTimeout(rec.timer);
+          rec.timer = undefined;
+          rec.nextAt = 0;
+          void this.#runUnknownReconcile(key);
+        }
+      }
     };
     for (const entry of index.snapshotEntries()) observe(entry);
     this.#stops = [
@@ -649,6 +780,7 @@ export class PermissionFeature implements FrameSource {
           this.#asking.clear();
           for (const entry of index.snapshotEntries()) observe(entry);
           this.#scanPolicies();
+          this.#resumeReconciliations();
         }
       }),
       index.observeRemoval((id) => {
@@ -721,6 +853,8 @@ export class PermissionFeature implements FrameSource {
     this.#attempted.clear();
     for (const retry of this.#unavailable.values()) clearTimeout(retry.timer);
     this.#unavailable.clear();
+    for (const rec of this.#reconciling.values()) clearTimeout(rec.timer);
+    this.#reconciling.clear();
     this.#dirty.clear();
     this.#journal.clear();
     this.#pending.clear();
@@ -745,6 +879,9 @@ export class PermissionFeature implements FrameSource {
       for (const requestID of requests) exclude(session, requestID);
     }
     for (const { sessionID, requestID } of this.#unavailable.values()) {
+      exclude(sessionID, requestID);
+    }
+    for (const { sessionID, requestID } of this.#reconciling.values()) {
       exclude(sessionID, requestID);
     }
     for (const { sessionID, requestID } of this.#flights.values()) {
@@ -847,6 +984,11 @@ export class PermissionFeature implements FrameSource {
     });
   }
   #retirePolicy(sessionID: string): void {
+    for (const [key, rec] of [...this.#reconciling]) {
+      if (rec.sessionID !== sessionID) continue;
+      this.#cancelReconcile(key);
+      this.#attempted.delete(key);
+    }
     if (this.#manualFallback.delete(sessionID)) this.#publishPolicy();
     this.store.setAuto(sessionID, null);
   }
@@ -927,6 +1069,9 @@ export class PermissionFeature implements FrameSource {
     return this.#asking.values();
   }
   hasPendingForInstance(instance: string): boolean {
+    for (const rec of this.#reconciling.values()) {
+      if (this.#instance(rec.sessionID) === instance) return true;
+    }
     for (const id of this.#asking) {
       if (this.#instance(id) === instance) return true;
     }
@@ -936,6 +1081,11 @@ export class PermissionFeature implements FrameSource {
     return false;
   }
   #remove(instance: string): void {
+    for (const [key, rec] of [...this.#reconciling]) {
+      if (this.#instance(rec.sessionID) !== instance) continue;
+      this.#cancelReconcile(key);
+      this.#attempted.delete(key);
+    }
     const owner = this.#owners.get(instance);
     if (owner) {
       owner.ready = false;
@@ -1047,6 +1197,390 @@ export class PermissionFeature implements FrameSource {
       retry.timer = setTimeout(() => this.#resumeRetries(), delay);
     } else this.#markFallback(sessionID, requestID);
   }
+  #cancelReconcile(key: string): void {
+    const rec = this.#reconciling.get(key);
+    if (!rec) return;
+    clearTimeout(rec.timer);
+    rec.timer = undefined;
+    this.#reconciling.delete(key);
+  }
+  #armReconcileTimer(
+    key: string,
+    rec: UnknownReconcileEntry,
+    delay: number,
+  ): void {
+    if (this.#closed || this.#reconciling.get(key) !== rec) return;
+    clearTimeout(rec.timer);
+    rec.nextAt = Date.now() + delay;
+    rec.timer = setTimeout(() => {
+      rec.timer = undefined;
+      void this.#runUnknownReconcile(key);
+    }, delay);
+  }
+  #retryOrExhaustProbe(key: string, rec: UnknownReconcileEntry): void {
+    if (this.#closed || this.#reconciling.get(key) !== rec) return;
+    rec.running = false;
+    rec.probeAttempts++;
+    if (rec.probeAttempts >= MAX_AUTO_UNKNOWN_PROBES) {
+      this.#cancelReconcile(key);
+      this.#markFallback(rec.sessionID, rec.requestID);
+      return;
+    }
+    this.#armReconcileTimer(
+      key,
+      rec,
+      unknownAutoReconcileDelayMs(rec.probeAttempts),
+    );
+  }
+  async #reconcileRefusedMissingOnResend(
+    sessionID: string,
+    requestID: string,
+    native: PermissionNativeOwner,
+    epoch: number,
+  ): Promise<void> {
+    if (this.#closed) return;
+    if (!native.capability.currentPermissions) {
+      this.#markFallback(sessionID, requestID);
+      return;
+    }
+    try {
+      const rows = await native.capability.currentPermissions(
+        sessionID,
+        this.#controller.signal,
+      );
+      if (this.#closed) return;
+      const stillPresent = rows.some((row) =>
+        row.sessionID === sessionID && row.id === requestID
+      );
+      if (
+        this.#native(sessionID) !== native || epoch !== native.epoch ||
+        stillPresent
+      ) {
+        this.#markFallback(sessionID, requestID);
+        return;
+      }
+      this.#attempted.delete(this.#key(sessionID, requestID));
+      this.#clearFallback(sessionID, requestID);
+    } catch (error) {
+      if (!this.#closed) {
+        this.#markFallback(sessionID, requestID);
+        console.error("permission auto reconcile:", error);
+      }
+    }
+  }
+  #scheduleUnknownReconcile(
+    key: string,
+    sessionID: string,
+    requestID: string,
+    activityID: number,
+    resendsUsed: number,
+    probeAttempts = 0,
+  ): void {
+    if (this.#closed) return;
+    this.#cancelReconcile(key);
+    const plausible = probeAttempts === 0 &&
+      isPlausiblePermissionRemoval(
+        this.index.snapshotEntry(sessionID),
+        requestID,
+      );
+    const rec: UnknownReconcileEntry = {
+      sessionID,
+      requestID,
+      activityID,
+      resendsUsed,
+      probeAttempts,
+      accelerated: plausible,
+      running: false,
+      nextAt: 0,
+    };
+    this.#reconciling.set(key, rec);
+    if (plausible) {
+      void this.#runUnknownReconcile(key);
+    } else {
+      this.#armReconcileTimer(
+        key,
+        rec,
+        unknownAutoReconcileDelayMs(
+          probeAttempts > 0 ? probeAttempts : resendsUsed + 1,
+        ),
+      );
+    }
+  }
+  #resumeReconciliations(instance?: string): void {
+    if (this.#closed) return;
+    for (const [key, rec] of [...this.#reconciling]) {
+      if (
+        rec.running || !this.#native(rec.sessionID)?.ready ||
+        instance !== undefined && this.#instance(rec.sessionID) !== instance
+      ) continue;
+      if (rec.nextAt > Date.now()) {
+        if (rec.timer === undefined) {
+          this.#armReconcileTimer(key, rec, rec.nextAt - Date.now());
+        }
+        continue;
+      }
+      clearTimeout(rec.timer);
+      rec.timer = undefined;
+      void this.#runUnknownReconcile(key);
+    }
+  }
+  async #runUnknownReconcile(key: string): Promise<void> {
+    const rec = this.#reconciling.get(key);
+    if (!rec || rec.running || this.#closed) return;
+    clearTimeout(rec.timer);
+    rec.timer = undefined;
+    if (this.#flights.has(key)) {
+      this.#armReconcileTimer(key, rec, unknownAutoReconcileDelayMs(1));
+      return;
+    }
+    const native = this.#native(rec.sessionID);
+    if (native && !native.capability.currentPermissions) {
+      this.#cancelReconcile(key);
+      this.#markFallback(rec.sessionID, rec.requestID);
+      return;
+    }
+    if (!native || !native.ready) {
+      rec.nextAt = 0;
+      return;
+    }
+    rec.running = true;
+    const epoch = native.epoch;
+    try {
+      const rows = await native.capability.currentPermissions!(
+        rec.sessionID,
+        this.#controller.signal,
+      );
+      if (this.#closed || this.#reconciling.get(key) !== rec) return;
+      if (this.#native(rec.sessionID) !== native || epoch !== native.epoch) {
+        rec.running = false;
+        rec.nextAt = 0;
+        if (this.#native(rec.sessionID)?.ready) {
+          this.#armReconcileTimer(
+            key,
+            rec,
+            unknownAutoReconcileDelayMs(Math.max(1, rec.probeAttempts + 1)),
+          );
+        }
+        return;
+      }
+      if (
+        this.store.confirmed(rec.sessionID, rec.requestID) ||
+        this.store.unconfirmedManual(rec.sessionID, rec.requestID)
+      ) {
+        this.#cancelReconcile(key);
+        return;
+      }
+      const offered = rows.find((row) =>
+        row.id === rec.requestID && row.sessionID === rec.sessionID
+      );
+      const rule = this.decision(rec.sessionID);
+      const option = offered ? allowOnceOption(offered.options) : undefined;
+      const decision = decideUnknownAutoReconcile({
+        offered: !!offered,
+        ruleEnabled: rule.enabled,
+        hasAllowOnce: !!option,
+        resendsUsed: rec.resendsUsed,
+      });
+      switch (decision) {
+        case "confirm":
+          this.#cancelReconcile(key);
+          this.store.confirmAutoStartByID(
+            rec.activityID,
+            rec.sessionID,
+            rec.requestID,
+          );
+          this.#attempted.delete(key);
+          this.#clearFallback(rec.sessionID, rec.requestID);
+          return;
+        case "retire-policy-off":
+          this.#cancelReconcile(key);
+          this.store.retireAutoStartByID(
+            rec.activityID,
+            rec.sessionID,
+            rec.requestID,
+            autoRecoveryFailure(
+              "permission.unconfirmed-policy-off",
+              this.index.getMetadata(rec.sessionID)?.title,
+            ),
+          );
+          this.#attempted.delete(key);
+          return;
+        case "fallback-no-allow-once":
+        case "fallback-exhausted":
+          this.#cancelReconcile(key);
+          this.store.retireAutoStartByID(
+            rec.activityID,
+            rec.sessionID,
+            rec.requestID,
+            autoRecoveryFailure(
+              "permission.still-pending",
+              this.index.getMetadata(rec.sessionID)?.title,
+            ),
+          );
+          this.#markFallback(rec.sessionID, rec.requestID);
+          return;
+        case "resend":
+          if (!offered || !option) return;
+          if (!this.#observed(native.capability, offered)) {
+            this.#retryOrExhaustProbe(key, rec);
+            return;
+          }
+          await this.#dispatchAutoReply(offered, option, rule, native, {
+            generation: this.#generation,
+            epoch,
+            resendsUsed: rec.resendsUsed + 1,
+            reconcile: rec,
+          });
+      }
+    } catch (error) {
+      if (this.#closed || this.#reconciling.get(key) !== rec) return;
+      if (this.#native(rec.sessionID) !== native || epoch !== native.epoch) {
+        rec.running = false;
+        rec.nextAt = 0;
+        if (this.#native(rec.sessionID)?.ready) {
+          this.#armReconcileTimer(
+            key,
+            rec,
+            unknownAutoReconcileDelayMs(Math.max(1, rec.probeAttempts + 1)),
+          );
+        }
+        return;
+      }
+      this.#retryOrExhaustProbe(key, rec);
+      console.error("permission auto reconcile:", error);
+    }
+  }
+  async #dispatchAutoReply(
+    request: PermissionRequest,
+    option: PermissionRequest["options"][number],
+    rule: ApprovalDecision,
+    native: PermissionNativeOwner,
+    options: {
+      generation: number;
+      epoch: number;
+      resendsUsed: number;
+      reconcile?: UnknownReconcileEntry;
+      onRefusedMissing?: (key: string, request: PermissionRequest) => void;
+    },
+  ): Promise<void> {
+    const key = this.#key(request.sessionID, request.id);
+    const { generation, epoch, resendsUsed, reconcile } = options;
+    let admitted = false;
+    let unknownActivityID: number | undefined;
+    this.#attempted.add(key);
+    try {
+      await this.#answer(request, {
+        sessionID: request.sessionID,
+        requestID: request.id,
+        optionId: option.id,
+      }, {
+        rule,
+        retireAutoID: reconcile?.activityID,
+        onAdmitted: () => {
+          admitted = true;
+          if (reconcile && this.#reconciling.get(key) === reconcile) {
+            this.#cancelReconcile(key);
+          }
+        },
+        onPolicyOff: () => {
+          if (!reconcile) return;
+          this.#cancelReconcile(key);
+          this.store.retireAutoStartByID(
+            reconcile.activityID,
+            request.sessionID,
+            request.id,
+            autoRecoveryFailure(
+              "permission.unconfirmed-policy-off",
+              this.index.getMetadata(request.sessionID)?.title,
+            ),
+          );
+          this.#attempted.delete(key);
+        },
+        onUnknown: (id) => {
+          unknownActivityID = id;
+        },
+        rejected: (error) => {
+          if (generation !== this.#generation || epoch !== native.epoch) return;
+          if (
+            error.code === "permission.inventory-changed" ||
+            error.facts?.status === 404
+          ) {
+            options.onRefusedMissing?.(key, request);
+          } else this.#markFallback(request.sessionID, request.id);
+        },
+      });
+    } catch (error) {
+      if (reconcile && !admitted) {
+        if (
+          error instanceof OperationFailure && error.outcome === "unavailable"
+        ) {
+          if (this.#closed || this.#reconciling.get(key) !== reconcile) return;
+          reconcile.running = false;
+          reconcile.nextAt = 0;
+          if (this.#native(reconcile.sessionID)?.ready) {
+            this.#armReconcileTimer(
+              key,
+              reconcile,
+              unknownAutoReconcileDelayMs(
+                Math.max(1, reconcile.probeAttempts + 1),
+              ),
+            );
+          }
+        } else if (this.#reconciling.get(key) === reconcile) {
+          this.#cancelReconcile(key);
+          if (this.store.confirmed(request.sessionID, request.id)) {
+            this.#attempted.delete(key);
+            this.#clearFallback(request.sessionID, request.id);
+          } else if (
+            !this.store.unconfirmedManual(request.sessionID, request.id) &&
+            !this.#flights.has(key)
+          ) this.#markFallback(request.sessionID, request.id);
+        }
+        return;
+      }
+      if (
+        error instanceof OperationFailure &&
+        (error.code === "permission.inventory-changed" ||
+          error.facts?.status === 404)
+      ) {
+        if (options.onRefusedMissing) throw error;
+        await this.#reconcileRefusedMissingOnResend(
+          request.sessionID,
+          request.id,
+          native,
+          epoch,
+        );
+        return;
+      }
+      if (
+        error instanceof OperationFailure && error.outcome === "unavailable"
+      ) {
+        this.#retryUnavailable(key, request.sessionID, request.id);
+      } else {
+        clearTimeout(this.#unavailable.get(key)?.timer);
+        this.#unavailable.delete(key);
+        if (error instanceof OperationFailure && error.outcome === "unknown") {
+          if (
+            unknownActivityID !== undefined &&
+            native.capability.currentPermissions
+          ) {
+            this.#scheduleUnknownReconcile(
+              key,
+              request.sessionID,
+              request.id,
+              unknownActivityID,
+              resendsUsed,
+            );
+          } else if (
+            generation === this.#generation && epoch === native.epoch
+          ) {
+            this.#markFallback(request.sessionID, request.id);
+          }
+        }
+      }
+      if (!this.#closed) console.error("permission auto reply:", error);
+    }
+  }
   #scan(root: string): void {
     const running = this.#scans.get(root);
     if (running) {
@@ -1066,16 +1600,37 @@ export class PermissionFeature implements FrameSource {
           const epoch = native.epoch;
           // Ordinary policy work comes from observed asks. Only a rejected
           // effect needs the authoritative settlement inventory.
-          const reconcile = refusedMissing.size &&
+          const hasCurrent = refusedMissing.size &&
             native.capability.currentPermissions;
-          const rows = reconcile
-            ? await reconcile(root, this.#controller.signal)
-            : this.#reportedPermissions(root) ??
+          let rows: PermissionRequest[];
+          if (hasCurrent) {
+            const sessions = refusedMissingQuerySessions(
+              root,
+              refusedMissing.values(),
+            );
+            const batches = await Promise.all(
+              sessions.map((session) =>
+                native.capability.currentPermissions!(
+                  session,
+                  this.#controller.signal,
+                )
+              ),
+            );
+            const merged = new Map<string, PermissionRequest>();
+            for (const batch of batches) {
+              for (const row of batch) {
+                merged.set(this.#key(row.sessionID, row.id), row);
+              }
+            }
+            rows = [...merged.values()];
+          } else {
+            rows = this.#reportedPermissions(root) ??
               await native.capability.listPermissions(
                 root,
                 this.#controller.signal,
                 true,
               );
+          }
           if (
             this.#closed || generation !== this.#generation ||
             epoch !== native.epoch
@@ -1109,6 +1664,7 @@ export class PermissionFeature implements FrameSource {
           for (const key of previous?.keys() ?? []) {
             if (
               keys.has(key) || this.#flights.has(key) ||
+              this.#reconciling.has(key) ||
               [...this.#pending.values()].some((set) => set.has(key))
             ) continue;
             this.#journal.delete(key);
@@ -1144,6 +1700,7 @@ export class PermissionFeature implements FrameSource {
               journal: this.#journal.get(key),
               inFlight: this.#flights.has(key),
               attempted: this.#attempted.has(key),
+              reconciling: this.#reconciling.has(key),
             });
             if (action === "fallback") {
               this.#markFallback(request.sessionID, request.id);
@@ -1151,24 +1708,13 @@ export class PermissionFeature implements FrameSource {
             }
             if (action !== "dispatch" || !option) continue;
             if (!this.#observed(native.capability, request)) continue;
-            this.#attempted.add(key);
             try {
-              await this.#answer(request, {
-                sessionID: request.sessionID,
-                requestID: request.id,
-                optionId: option.id,
-              }, {
-                rule,
-                rejected: (error) => {
-                  if (
-                    generation !== this.#generation || epoch !== native.epoch
-                  ) return;
-                  if (
-                    error.code === "permission.inventory-changed" ||
-                    error.facts?.status === 404
-                  ) refusedMissing.set(key, request);
-                  else this.#markFallback(request.sessionID, request.id);
-                },
+              await this.#dispatchAutoReply(request, option, rule, native, {
+                generation,
+                epoch,
+                resendsUsed: 0,
+                onRefusedMissing: (key, request) =>
+                  refusedMissing.set(key, request),
               });
             } catch (error) {
               if (
@@ -1179,23 +1725,7 @@ export class PermissionFeature implements FrameSource {
                 state.again = true;
                 continue;
               }
-              const unavailable = error instanceof OperationFailure &&
-                error.outcome === "unavailable";
-              if (unavailable) {
-                this.#retryUnavailable(key, request.sessionID, request.id);
-              } else {
-                clearTimeout(this.#unavailable.get(key)?.timer);
-                this.#unavailable.delete(key);
-                if (
-                  error instanceof OperationFailure &&
-                  error.outcome === "unknown" &&
-                  generation === this.#generation &&
-                  epoch === native.epoch
-                ) {
-                  this.#markFallback(request.sessionID, request.id);
-                }
-              }
-              if (!this.#closed) console.error("permission auto reply:", error);
+              throw error;
             }
           }
         }
@@ -1275,6 +1805,10 @@ export class PermissionFeature implements FrameSource {
     automatic?: {
       rule: ApprovalDecision;
       rejected(error: OperationFailure): void;
+      retireAutoID?: number;
+      onAdmitted?: () => void;
+      onPolicyOff?: () => void;
+      onUnknown?: (activityID: number) => void;
     },
     operation?: OperationContext,
     custody?: { resending: boolean },
@@ -1309,7 +1843,12 @@ export class PermissionFeature implements FrameSource {
       return current.enabled && current.scope === rule?.scope &&
         current.id === rule?.id;
     };
-    if (rule && !stillAllowed()) return;
+    if (rule && !stillAllowed()) {
+      this.#attempted.delete(key);
+      automatic?.onPolicyOff?.();
+      return;
+    }
+    if (!rule) this.#cancelReconcile(key);
     this.#flights.set(key, {
       sessionID: request.sessionID,
       requestID: request.id,
@@ -1366,6 +1905,7 @@ export class PermissionFeature implements FrameSource {
       ancestors: this.index.hierarchy.ancestors(request.sessionID),
       bootWatermark: this.#bootActivityWatermark,
       targetLabel: this.index.getMetadata(request.sessionID)?.title,
+      retireAutoID: automatic?.retireAutoID,
       ...(custody?.resending && { recovering: true as const }),
     };
     const finish = (
@@ -1383,12 +1923,17 @@ export class PermissionFeature implements FrameSource {
         );
       }
       if (started.state !== "started") throw unconfirmedReply();
+      automatic?.onAdmitted?.();
       try {
         await context?.beforeEffect();
         recheckDispatch();
         if (rule) await native.capability.replyPermission(input, context, true);
         else await native.capability.replyPermission(input, context);
       } catch (error) {
+        if (
+          !this.#closed && rule && error instanceof OperationFailure &&
+          error.outcome === "unknown"
+        ) automatic?.onUnknown?.(started.id);
         if (
           !this.#closed && (!context ||
             error instanceof OperationFailure && error.outcome !== "unknown")

@@ -170,7 +170,9 @@ Deno.test("host current inventory is unshared, reconciles the bridge, and return
     reads[2].resolve({ items: [{ id: "reconciled", kind: "permission" }] });
     await c;
     assertEquals(
-      reportedPermissions(fixture.harness.core, "tstv1-root")?.map((row) => row.id),
+      reportedPermissions(fixture.harness.core, "tstv1-root")?.map((row) =>
+        row.id
+      ),
       ["reconciled"],
     );
   } finally {

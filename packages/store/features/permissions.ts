@@ -494,6 +494,55 @@ export class PermissionStore extends MetadataChanges<PermissionChange> {
       return retired;
     }, tx);
   }
+  /** Retire one exact automatic started row without touching any other start. */
+  retireAutoStartByID(
+    id: number,
+    session: string,
+    requestID: string,
+    result: { error: string; failure?: string },
+    tx?: StoreWrite,
+  ): boolean {
+    return this.db.write((scope) => {
+      const s = key(session), r = key(requestID);
+      const changed = this.db.connection.prepare(
+        "UPDATE permission_activity SET outcome='failed',error=?,failure=? WHERE id=? AND session=? AND request_id=? AND source='auto' AND outcome='started'",
+      ).run(result.error, result.failure ?? null, id, s, r);
+      if (!changed.changes) return false;
+      const sessions = this.db.connection.prepare(
+        "SELECT session FROM permission_activity_family WHERE activity=? ORDER BY session",
+      ).all(id).map((row) => String(row.session));
+      this.changed({
+        kind: "activity",
+        sessions,
+        requests: [{ session: s, requestID: r, outcome: "failed" }],
+      }, scope);
+      return true;
+    }, tx);
+  }
+  /** Confirm one exact automatic start after authoritative settlement proof. */
+  confirmAutoStartByID(
+    id: number,
+    session: string,
+    requestID: string,
+    tx?: StoreWrite,
+  ): boolean {
+    return this.db.write((scope) => {
+      const s = key(session), r = key(requestID);
+      const changed = this.db.connection.prepare(
+        "UPDATE permission_activity SET outcome='confirmed',error=NULL,failure=NULL WHERE id=? AND session=? AND request_id=? AND source='auto' AND outcome='started'",
+      ).run(id, s, r);
+      if (!changed.changes) return false;
+      const sessions = this.db.connection.prepare(
+        "SELECT session FROM permission_activity_family WHERE activity=? ORDER BY session",
+      ).all(id).map((row) => String(row.session));
+      this.changed({
+        kind: "activity",
+        sessions,
+        requests: [{ session: s, requestID: r, outcome: "confirmed" }],
+      }, scope);
+      return true;
+    }, tx);
+  }
   /** Retire the exact interrupted manual start for one request owner so a fresh
    * manual intent can take over after exact native proof that the ask remains pending. */
   retireManualStart(
