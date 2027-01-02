@@ -51,6 +51,8 @@ test(
   async ({ state, page }) => {
     await replyPaths(state, page);
     const link = planLink(page), dialog = await textPreview(page);
+    await expect(dialog.locator("iframe")).toBeVisible();
+    await dialog.getByRole("button", { name: "Source", exact: true }).click();
     await expect(dialog.locator("code")).toHaveJSProperty("textContent", plan);
     expect(
       await dialog.locator(".otk-code-numbers .is-marked").allTextContents(),
@@ -98,6 +100,7 @@ test(
     await expect(link).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(dialog).toBeVisible();
+    await expect(dialog.locator("iframe")).toBeVisible();
     await close.click();
     await expect(link).toBeFocused();
   },
