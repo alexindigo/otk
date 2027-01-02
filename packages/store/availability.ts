@@ -1,5 +1,71 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 export type StorageProblem = "full" | "io";
+const BUSY_MESSAGES = new Set([
+  "database is locked",
+  "database table is locked",
+  "database schema is locked",
+]);
+
+function isSqliteErrorMarker(error: {
+  name?: unknown;
+  code?: unknown;
+}): boolean {
+  return error.name === "SQLiteError" ||
+    (typeof error.code === "string" &&
+      (error.code === "ERR_SQLITE_ERROR" || error.code.startsWith("SQLITE_")));
+}
+
+export function sqlitePrimaryCode(cause: unknown): number | undefined {
+  if (!cause || typeof cause !== "object") return undefined;
+  const error = cause as {
+    errcode?: unknown;
+    errno?: unknown;
+    name?: unknown;
+    code?: unknown;
+  };
+  const raw = typeof error.errcode === "number"
+    ? error.errcode
+    : typeof error.errno === "number" && isSqliteErrorMarker(error)
+    ? error.errno
+    : undefined;
+  return raw !== undefined && Number.isInteger(raw) && raw > 0
+    ? raw & 255
+    : undefined;
+}
+
+/** Native SQLite contention, never arbitrary prose or POSIX errno collisions. */
+export function sqliteBusyError(cause: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current = cause;
+  for (
+    let depth = 0;
+    depth < 8 && current && typeof current === "object";
+    depth++
+  ) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    const primary = sqlitePrimaryCode(current);
+    if (primary === 5 || primary === 6) return true;
+    const error = current as {
+      code?: unknown;
+      message?: unknown;
+      cause?: unknown;
+    };
+    if (typeof error.code === "string") {
+      if (
+        error.code.startsWith("SQLITE_BUSY") ||
+        error.code.startsWith("SQLITE_LOCKED")
+      ) return true;
+      if (
+        error.code === "ERR_SQLITE_ERROR" &&
+        typeof error.message === "string" && BUSY_MESSAGES.has(error.message)
+      ) return true;
+    }
+    current = error.cause;
+  }
+  return false;
+}
+
 /** Driver codes, not arbitrary error prose, establish storage availability. */
 export function storageProblem(cause: unknown): StorageProblem | undefined {
   if (cause instanceof StorageFailure) return cause.problem;

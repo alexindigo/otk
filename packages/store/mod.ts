@@ -39,6 +39,8 @@ export {
 } from "./features/saved-branches.ts";
 export {
   processStorage,
+  sqliteBusyError,
+  sqlitePrimaryCode,
   StorageAvailability,
   StorageFailure,
   storageProblem,

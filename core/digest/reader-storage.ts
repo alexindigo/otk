@@ -5,9 +5,14 @@ import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import { providerAreaPath } from "./provider-area.ts";
 import { sqliteRetry } from "./sqlite-lock.ts";
 
+export const DEFAULT_READER_STORAGE_BUSY = Object.freeze({
+  busyms: 5000,
+  retryms: 50,
+});
+
 export interface StorageWrites {
   committed?(keys: readonly string[]): void;
-  busy?: { busyms: number; retryms: number };
+  busy?: { busyms: number; retryms: number } | false;
   wait?<T>(value: Promise<T>): Promise<T>;
 }
 
@@ -111,7 +116,12 @@ export function openReaderStorage(dataDir: string, writes?: StorageWrites): {
   const db = new OtkDb(dataDir, [pluginStorageMigrations], { busyms: 0 });
   const records = new PluginStore(db).scope("reader");
   return {
-    storage: createReaderStorage(records, writes),
+    storage: createReaderStorage(records, {
+      ...writes,
+      busy: writes?.busy === false
+        ? undefined
+        : writes?.busy ?? DEFAULT_READER_STORAGE_BUSY,
+    }),
     close() {
       return db.close();
     },
