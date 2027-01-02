@@ -10,7 +10,11 @@ import { DEFAULT_PREFS, type Message as MessageData } from "@otk/protocol";
 import ActivityGroup from "../../components/ActivityGroup.tsx";
 import { MetaText } from "../../components/ChromeMeta.tsx";
 import Message from "../../components/Message.tsx";
-import { MetaItem, MetaRow } from "../../components/MetaRow.tsx";
+import {
+  MetaItem,
+  MetaRow,
+  type MetaRowItem,
+} from "../../components/MetaRow.tsx";
 import ScrollRegion from "../../components/ScrollRegion.tsx";
 import SidebarRow from "../../components/SidebarRow.tsx";
 import StatusLight from "../../components/StatusLight.tsx";
@@ -65,6 +69,9 @@ export default function Scene() {
   const [sidebarTick, setSidebarTick] = createSignal(0);
   const [metaTextTick, setMetaTextTick] = createSignal(0);
   const [metaRowWidth, setMetaRowWidth] = createSignal(360);
+  const [metaItemsReversed, setMetaItemsReversed] = createSignal(false);
+  const [metaItemRequired, setMetaItemRequired] = createSignal(true);
+  const [metaItemPresent, setMetaItemPresent] = createSignal(true);
   const [geomCount, setGeomCount] = createSignal(0);
   const [lampState, setLampState] = createSignal<LightState>("none");
   const [groupTick, setGroupTick] = createSignal(0);
@@ -123,8 +130,37 @@ export default function Scene() {
     revision: groupTick(),
   });
   const renderGroupStatus = () => (
-    <span data-ag-status>status {groupTick()}</span>
+    <MetaItem rank={1}>
+      <span data-ag-status>status {groupTick()}</span>
+    </MetaItem>
   );
+  const renderRegistryPrimary = () => (
+    <button type="button" data-registry-focus>Primary fact</button>
+  );
+  const renderRegistryOptional = () => (
+    <span>2,000 tokens with an optional label</span>
+  );
+  const renderRegistryCompact = () => <span>2k</span>;
+  const registeredItems = (): MetaRowItem[] => {
+    const items: MetaRowItem[] = [
+      {
+        key: "primary",
+        rank: 1,
+        required: metaItemRequired(),
+        class: "registry-primary",
+        render: renderRegistryPrimary,
+      },
+      {
+        key: "optional",
+        rank: 3,
+        class: "registry-optional",
+        compact: renderRegistryCompact,
+        render: renderRegistryOptional,
+      },
+    ];
+    const present = metaItemPresent() ? items : items.slice(0, 1);
+    return metaItemsReversed() ? present.toReversed() : present;
+  };
 
   return (
     <div class="style-columns">
@@ -225,6 +261,35 @@ export default function Scene() {
               <span>2,000 tokens</span>
             </MetaItem>
             <MetaItem rank={3}>Optional extra label</MetaItem>
+          </MetaRow>
+        </div>
+      </section>
+
+      <section data-stability="meta-registry">
+        <button
+          type="button"
+          data-trigger="registry-reorder"
+          onClick={() => setMetaItemsReversed((old) => !old)}
+        >
+          Reorder registered items
+        </button>
+        <button
+          type="button"
+          data-trigger="registry-required"
+          onClick={() => setMetaItemRequired((old) => !old)}
+        >
+          Toggle required fact
+        </button>
+        <button
+          type="button"
+          data-trigger="registry-remove"
+          onClick={() => setMetaItemPresent((old) => !old)}
+        >
+          Toggle optional fact
+        </button>
+        <div style={{ width: `${metaRowWidth()}px` }}>
+          <MetaRow whole items={registeredItems()}>
+            <span data-unregistered-fact>Unowned</span>
           </MetaRow>
         </div>
       </section>

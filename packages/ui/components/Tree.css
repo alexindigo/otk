@@ -86,7 +86,7 @@
   direction: rtl;
   --tree-heading-flow: row-reverse;
 }
-.otk-tree-row.is-outgoing :is(.otk-tree-slot, .otk-tree-trigger > :nth-child(3)) {
+.otk-tree-row.is-outgoing :is(.otk-tree-slot, .otk-tree-trigger > .otk-tree-trigger-caption) {
   direction: ltr;
   unicode-bidi: isolate;
 }
@@ -195,7 +195,7 @@
   font-size: var(--tree-icon-size);
 }
 .otk-tree-node-slot > svg,
-.otk-tree-trigger > :nth-child(2) > svg {
+.otk-tree-trigger > .otk-tree-trigger-lead > svg {
   inline-size: var(--tree-icon-size);
   block-size: var(--tree-icon-size);
 }
@@ -281,12 +281,14 @@
   justify-self: stretch;
   column-gap: normal;
 }
-.otk-tree-trigger > :nth-child(1) {
+.otk-tree-trigger > .otk-tree-trigger-glyph,
+.otk-tree-trigger > .otk-tree-compact-glyph {
   grid-column: junction;
   place-self: center;
   min-block-size: 0;
 }
-.otk-tree-trigger > :nth-child(2) {
+.otk-tree-trigger > .otk-tree-trigger-lead,
+.otk-tree-trigger > .otk-tree-compact-meta {
   grid-column: node;
   place-self: center;
   display: grid;
@@ -294,13 +296,13 @@
   color: var(--otk-fg-3);
   font-size: var(--tree-icon-size);
 }
-.otk-tree-trigger > :nth-child(3) {
+.otk-tree-trigger > .otk-tree-trigger-caption {
   grid-column: var(--tree-trigger-caption, label);
   align-self: stretch;
   min-inline-size: 0;
   padding-inline-end: var(--space-2);
 }
-.otk-tree-row.is-outgoing > .otk-tree-trigger > :nth-child(3) {
+.otk-tree-row.is-outgoing > .otk-tree-trigger > .otk-tree-trigger-caption {
   text-align: end;
   padding-inline: var(--space-2) 0;
 }
@@ -390,6 +392,12 @@
   display: grid;
   justify-self: stretch;
   inline-size: auto;
+}
+.otk-tree-trigger.has-compact-meta > .otk-tree-compact-glyph {
+  grid-column: disclosure;
+}
+.otk-tree-trigger.has-compact-meta > .otk-tree-compact-meta {
+  grid-column: node;
 }
 .otk-tree-row.is-compact > .otk-tree-branch-turn {
   display: none;

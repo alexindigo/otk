@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import {
+  createContext,
+  createEffect,
   createMemo,
   createSignal,
   type Element,
@@ -7,13 +9,20 @@ import {
   onCleanup,
   onSettled,
   Show,
+  useContext,
 } from "solid-js";
 import ContentSlot from "./ContentSlot.tsx";
 import { hasLayoutBox } from "../keyboard/focus.ts";
 import {
+  createMetaRowRegistry,
+  fitMetaFrames,
+  metaItemCanCompact,
+  metaRowElements,
+  type MetaRowRegistry,
   type MetaRowSettledSnapshot,
   metaRowSettledUnchanged,
-  reflowMetaLead,
+  orderedMetaFrames,
+  unownedMetaWidths,
 } from "./meta-row-fit.ts";
 import "./ChromeMeta.css" with { type: "text" };
 
@@ -23,9 +32,26 @@ export interface MetaControl {
   render(): Element;
 }
 
+export interface MetaRowItem {
+  key: string;
+  rank: number;
+  required?: boolean;
+  compactInPlace?: boolean;
+  class?: string;
+  title?: string;
+  "aria-label"?: string;
+  compact?(): Element;
+  render(): Element;
+}
+
+export const MetaRowRegistryContext = createContext<MetaRowRegistry | null>(
+  null,
+);
+
 /** One whole fact. Higher ranks yield first. */
 export function MetaItem(props: {
-  rank: number;
+  /** Omit to keep the fact's visual-index-plus-one yield priority. */
+  rank?: number;
   class?: string;
   compact?: Element;
   /** This item has a compact label inside the same focusable control. */
@@ -36,8 +62,25 @@ export function MetaItem(props: {
   title?: string;
   "aria-label"?: string;
 }): Element {
+  const registry = useContext(MetaRowRegistryContext);
+  let unregister: (() => void) | undefined;
+  onCleanup(() => unregister?.());
+  createEffect(
+    () => [props.rank, props.required, props.compact, props.compactInPlace],
+    () => registry?.notify(),
+  );
   return (
     <span
+      ref={(element) => {
+        unregister?.();
+        unregister = registry?.register({
+          element,
+          rank: () => props.rank,
+          required: () => !!props.required,
+          canCompact: () =>
+            metaItemCanCompact(props.compactInPlace, props.compact),
+        });
+      }}
       class={["otk-meta-item", props.class]}
       data-meta-rank={props.rank}
       data-meta-required={props.required ? "" : undefined}
@@ -57,6 +100,7 @@ export function MetaItem(props: {
 export function MetaRow(
   props: {
     children?: Element;
+    items?: readonly MetaRowItem[];
     class?: string;
     controls?: readonly MetaControl[];
     whole?: boolean;
@@ -66,6 +110,8 @@ export function MetaRow(
   },
 ): Element {
   let root!: HTMLSpanElement, primary!: HTMLSpanElement;
+  let updateItems: (() => void) | undefined;
+  const registry = createMetaRowRegistry(() => updateItems?.());
   const frames = new Map<string, HTMLSpanElement>();
   const [visible, setVisible] = createSignal<readonly string[]>([]);
   let observer: ResizeObserver | undefined;
@@ -101,9 +147,9 @@ export function MetaRow(
           return;
         }
         const gap = parseFloat(getComputedStyle(root).columnGap) || 0;
-        const children = Array.from(root.children).filter((item) =>
-          item instanceof HTMLElement
-        );
+        const registered = orderedMetaFrames(root, registry.frames);
+        const fixedWidths = unownedMetaWidths(root, registered);
+        const children = registered.map((frame) => frame.element);
         const currentAvailable = root.getBoundingClientRect().width;
         if (
           fromResize && settled &&
@@ -113,6 +159,7 @@ export function MetaRow(
           const current: MetaRowSettledSnapshot = {
             available: currentAvailable,
             gap,
+            fixedWidths,
             children: children.map((item) => ({
               width: item.hidden ? 0 : item.getBoundingClientRect().width,
               hidden: Boolean(item.hidden),
@@ -122,89 +169,37 @@ export function MetaRow(
           };
           if (metaRowSettledUnchanged(settled, current)) return;
         }
-        const byYield = children.map((item, index) => ({
-          item,
-          rank: Number(item.dataset.metaRank ?? index + 1),
-          required: item.hasAttribute("data-meta-required"),
-          index,
-        })).sort((a, b) => b.rank - a.rank || b.index - a.index);
-        for (const item of children) {
-          item.hidden = false;
-          item.classList.remove("is-compact", "is-own-line");
-        }
-        const widths = new Map(children.map((item) => [
-          item,
-          item.getBoundingClientRect().width,
-        ]));
-        const total = () => {
-          const visible = [...widths.values()];
-          return visible.reduce((sum, width) => sum + width, 0) +
-            Math.max(0, visible.length - 1) * gap;
-        };
-        if (props.intrinsic) {
-          const intrinsic = `${total()}px`;
-          if (root.style.getPropertyValue("--meta-intrinsic") !== intrinsic) {
-            root.style.setProperty("--meta-intrinsic", intrinsic);
-          }
-        }
-        const available = root.getBoundingClientRect().width;
-        const overflows = () => total() > available + 0.5;
-        const lead = children[0];
-        if (
-          props.reflowLead && lead &&
-          reflowMetaLead(total(), available, children.length)
-        ) {
-          lead.classList.add("is-own-line");
-          widths.delete(lead);
-        }
-        const compact = (item: HTMLElement) => {
-          if (
-            item.hasAttribute("data-meta-compact") ||
-            item.querySelector(":scope > .otk-meta-compact")
-          ) {
-            item.classList.add("is-compact");
-            widths.set(item, item.getBoundingClientRect().width);
-          }
-        };
-        for (const { item, required } of byYield) {
-          if (!overflows()) break;
-          if (!widths.has(item)) continue;
-          if (!required) compact(item);
-        }
-        for (const { item, required } of byYield) {
-          if (!overflows()) break;
-          if (!widths.has(item)) continue;
-          if (required) compact(item);
-          else {
-            item.hidden = true;
-            widths.delete(item);
-          }
-        }
-        settledChildren = children;
-        settled = {
-          available: root.getBoundingClientRect().width,
+        settled = fitMetaFrames(registered, {
+          available: () => root.getBoundingClientRect().width,
           gap,
-          children: children.map((item) => ({
-            width: item.hidden
-              ? 0
-              : widths.get(item) ?? item.getBoundingClientRect().width,
-            hidden: Boolean(item.hidden),
-            compact: item.classList.contains("is-compact"),
-            ownLine: item.classList.contains("is-own-line"),
-          })),
-        };
+          fixedWidths,
+          reflowLead: props.reflowLead,
+          intrinsic: props.intrinsic
+            ? (width) => {
+              const intrinsic = `${width}px`;
+              if (
+                root.style.getPropertyValue("--meta-intrinsic") !== intrinsic
+              ) {
+                root.style.setProperty("--meta-intrinsic", intrinsic);
+              }
+            }
+            : undefined,
+        });
+        settledChildren = children;
       };
       const onResize = () => fitItems(true);
       const resize = new ResizeObserver(onResize);
       const update = () => {
+        // Unowned siblings are observed read-only so width changes refit the row.
+        const attached = new Set(metaRowElements(root));
         for (const item of items) {
-          if (item.parentElement !== root) {
+          if (!attached.has(item)) {
             resize.unobserve(item);
             items.delete(item);
           }
         }
-        for (const item of root.children) {
-          if (!(item instanceof HTMLElement) || items.has(item)) continue;
+        for (const item of attached) {
+          if (items.has(item)) continue;
           items.add(item);
           resize.observe(item);
         }
@@ -217,8 +212,10 @@ export function MetaRow(
         subtree: true,
         characterData: true,
       });
+      updateItems = update;
       update();
       return () => {
+        updateItems = undefined;
         resize.disconnect();
         mutation.disconnect();
       };
@@ -238,6 +235,28 @@ export function MetaRow(
       observer?.disconnect();
     };
   });
+  const content = () => (
+    <MetaRowRegistryContext value={registry}>
+      {props.children}
+      <For each={props.items ?? []} keyed={(item) => item.key}>
+        {(item) => (
+          <MetaItem
+            rank={item().rank}
+            required={item().required}
+            compactInPlace={item().compactInPlace}
+            class={item().class}
+            title={item().title}
+            aria-label={item()["aria-label"]}
+            compact={item().compact
+              ? <ContentSlot content={item().compact} />
+              : undefined}
+          >
+            <ContentSlot content={item().render} />
+          </MetaItem>
+        )}
+      </For>
+    </MetaRowRegistryContext>
+  );
   return (
     <span
       ref={(element) => root = element}
@@ -248,10 +267,10 @@ export function MetaRow(
         "reflows-lead": props.reflowLead,
       }]}
     >
-      <Show when={props.controls} fallback={props.children}>
+      <Show when={props.controls} fallback={content()}>
         <span class="otk-meta-fit">
           <span class="otk-meta-primary" ref={(element) => primary = element}>
-            {props.children}
+            {content()}
           </span>
           <For each={controls()} keyed={(item) => item.key}>
             {(item) => (

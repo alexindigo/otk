@@ -12,9 +12,25 @@ import {
   useContext,
 } from "solid-js";
 import ContentSlot from "./ContentSlot.tsx";
-import { TreeTriggerContext } from "./Disclosure.tsx";
+import {
+  type DisclosureTriggerSlots,
+  TreeTriggerContext,
+} from "./Disclosure.tsx";
 
-export { treeTriggerClass } from "./Disclosure.tsx";
+const toggleSlots: DisclosureTriggerSlots = {
+  triggerClass: "otk-tree-toggle",
+  glyphSlotClass: "otk-tree-toggle-glyph",
+  leadSlotClass: "otk-tree-toggle-lead",
+  captionSlotClass: "otk-tree-toggle-caption",
+};
+const spanningSlots: DisclosureTriggerSlots = {
+  triggerClass: "otk-tree-trigger",
+  glyphSlotClass: "otk-tree-trigger-glyph",
+  leadSlotClass: "otk-tree-trigger-lead",
+  captionSlotClass: "otk-tree-trigger-caption",
+  compactGlyphSlotClass: "otk-tree-compact-glyph",
+  compactMetaSlotClass: "otk-tree-compact-meta",
+};
 
 type LaneTopology = { path: readonly boolean[]; outgoing: boolean };
 const TreeLanesContext = createContext<LaneTopology | null>(null);
@@ -255,14 +271,14 @@ export function TreeNode(props: {
                 class="otk-tree-slot otk-tree-trigger-slot"
                 data-no-reorder=""
               >
-                <TreeTriggerContext value="otk-tree-toggle">
+                <TreeTriggerContext value={toggleSlots}>
                   <ContentSlot content={trigger().element} />
                 </TreeTriggerContext>
               </span>
             </Show>
           }
         >
-          <TreeTriggerContext value="otk-tree-trigger">
+          <TreeTriggerContext value={spanningSlots}>
             <ContentSlot content={trigger().element} />
           </TreeTriggerContext>
         </Show>

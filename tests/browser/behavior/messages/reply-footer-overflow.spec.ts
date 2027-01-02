@@ -105,15 +105,21 @@ test("messages.reply-footer-overflow", { tag: "@messages" }, async ({
         left: 0,
       });
       const oversized = await footer.evaluateHandle((row) => {
-        const fact = document.createElement("span");
-        fact.textContent = "Oversized footer fact ".repeat(100);
-        row.querySelector(".otk-message-details")!.append(fact);
-        return fact;
+        const item = Array.from(row.querySelectorAll<HTMLElement>(
+          ".otk-message-details > .otk-meta-item:not([data-meta-required])",
+        )).at(-1);
+        if (!item) throw new Error("Missing optional registered footer fact");
+        const full = item.querySelector<HTMLElement>(".otk-meta-full")!;
+        return { item, full, text: full.textContent };
       });
       try {
-        await expect.poll(() => oversized.evaluate((fact) => fact.hidden)).toBe(
-          true,
-        );
+        await oversized.evaluate(({ full }) => {
+          full.textContent = "Oversized footer fact ".repeat(100);
+        });
+        await expect.poll(() => oversized.evaluate(({ item }) => item.hidden))
+          .toBe(
+            true,
+          );
         expect.soft(await bounds()).toEqual({
           inside: true,
           overflow: 0,
@@ -128,7 +134,7 @@ test("messages.reply-footer-overflow", { tag: "@messages" }, async ({
           left: 0,
         });
       } finally {
-        await oversized.evaluate((fact) => fact.remove());
+        await oversized.evaluate(({ full, text }) => full.textContent = text);
         await oversized.dispose();
       }
     });

@@ -30,6 +30,54 @@ const bounds = (page: Page, selector: string) =>
     const r = el.getBoundingClientRect();
     return [r.x, r.y, r.width, r.height];
   });
+test("visual.meta-row-owned-frames-reorder-update-and-release", tags, async ({
+  isolatedState: state,
+  page,
+}) => {
+  await scene(page, state.url, "render-stability");
+  const host = page.locator('[data-stability="meta-registry"]');
+  const primary = host.locator(".registry-primary");
+  const optional = host.locator(".registry-optional");
+  const control = host.locator("[data-registry-focus]");
+  const original = await control.elementHandle();
+  await control.focus();
+  await host.locator('[data-trigger="registry-reorder"]').evaluate((button) =>
+    (button as HTMLButtonElement).click()
+  );
+  await expect(host.locator(".otk-meta-item").first()).toHaveClass(
+    /registry-optional/,
+  );
+  expect(await control.evaluate((element, old) => element === old, original))
+    .toBe(true);
+  await expect(control).toBeFocused();
+  await page.locator('[data-trigger="meta-row-shrink"]').click();
+  await expect(optional).toHaveClass(/is-compact/);
+  await expect(primary).toBeVisible();
+  await host.locator('[data-trigger="registry-remove"]').click();
+  await expect(optional).toHaveCount(0);
+  await host.locator('[data-trigger="registry-remove"]').click();
+  await expect(optional).toHaveClass(/is-compact/);
+  await host.locator(".otk-meta-row").evaluate((row) => {
+    row.parentElement!.style.width = "20px";
+  });
+  await expect(primary).toBeVisible();
+  await expect(optional).toBeHidden();
+  await host.locator('[data-trigger="registry-required"]').click();
+  await expect(primary).toBeHidden();
+  const outsider = host.locator("[data-unregistered-fact]");
+  expect(
+    await outsider.evaluate((element) => ({
+      hidden: (element as HTMLElement).hidden,
+      compact: element.classList.contains("is-compact"),
+    })),
+  ).toEqual({ hidden: false, compact: false });
+  await page.locator('[data-trigger="meta-row-grow"]').click();
+  await expect(primary).toBeVisible();
+  await expect(optional).not.toHaveClass(/is-compact/);
+  expect(await control.evaluate((element, old) => element === old, original))
+    .toBe(true);
+  await original?.dispose();
+});
 test(
   "visual.notice-publication-retains-disclosure-node-and-restore",
   tags,
