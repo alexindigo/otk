@@ -47,7 +47,11 @@ import {
   type SessionDirectory,
   type StoreWrite,
 } from "@otk/store";
-import type { SessionAdmission } from "../../index/ownership.ts";
+import {
+  assertPublicationActive,
+  assertSessionClaimed,
+  type SessionAdmission,
+} from "../../index/ownership.ts";
 import type { IndexStore } from "../../index/store.ts";
 import type { RequestCoordinator } from "../../requests/coordinator.ts";
 import {
@@ -482,8 +486,9 @@ export function admitKnownLedgerSession(input: {
   directory?: Pick<SessionDirectory, "verdict">;
   inLedger: boolean;
   db: OtkDb;
-}): "admitted" | "rejected" | "unknown" {
+}): "admitted" | "rejected" | "unknown" | "retired" {
   const { sessionID, admission, metadata, directory, inLedger, db } = input;
+  if (!admission.active()) return "retired";
   const verdict = directory?.verdict({
     instanceID: admission.instanceID,
     sessionID,
@@ -1222,6 +1227,7 @@ export class PromptLedger implements FrameSource {
               this.#store.live(input.sessionID).length > 0,
             db,
           });
+          assertPublicationActive(target.sessionAdmission, input.sessionID);
           if (verdict === "rejected") {
             throw new HarnessError("session", "That session is not available.");
           }
@@ -1231,17 +1237,15 @@ export class PromptLedger implements FrameSource {
               ctx.execution?.signal,
             );
             const rows = await (ctx.execution?.wait?.(reading) ?? reading);
-            if (
-              !rows.some((row) =>
-                row.id === input.sessionID &&
-                target.sessionAdmission!.claim(row.id, row.parentID)
-              )
-            ) {
+            assertPublicationActive(target.sessionAdmission, input.sessionID);
+            const row = rows.find((row) => row.id === input.sessionID);
+            if (!row) {
               throw new HarnessError(
                 "session",
                 "That session is not available.",
               );
             }
+            assertSessionClaimed(target.sessionAdmission, row.id, row.parentID);
           }
         }
         const { afterRecall, ...rest } = input;

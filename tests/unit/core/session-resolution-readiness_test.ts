@@ -13,6 +13,8 @@ import {
   OtkDb,
   permissionMigrations,
   PermissionStore,
+  pluginPolicyMigrations,
+  promptLedgerMigrations,
   type RequestRecord,
   Requests,
   requestsMigrations,
@@ -29,6 +31,11 @@ import {
   requireSessionSource,
 } from "../../../core/features/session-receipts.ts";
 import { replyCustody } from "../../../core/features/reply-custody.ts";
+import {
+  admitKnownLedgerSession,
+  PromptLedger,
+} from "../../../core/features/prompt-ledger/ledger.ts";
+import { IndexStore } from "../../../core/index/store.ts";
 import {
   assertPublicationActive,
   assertSessionAllowed,
@@ -853,6 +860,77 @@ test("native preflight rejects a retired selected publication on an otherwise re
     );
   } finally {
     await f.close();
+  }
+});
+
+test("ledger admission checks retirement before closed-directory and missing-native verdicts", async function ledgerPublicationRetirement() {
+  const db = new OtkDb(await fixture(), [
+    promptLedgerMigrations,
+    pluginPolicyMigrations,
+  ], { busyms: 0 });
+  let ledger: PromptLedger | undefined;
+  try {
+    assertEquals(
+      admitKnownLedgerSession({
+        sessionID,
+        admission: admission(() => false),
+        directory: {
+          verdict() {
+            throw new Error("Retirement must precede directory lookup");
+          },
+        },
+        inLedger: false,
+        db,
+      }),
+      "retired",
+    );
+    const backend = harness({
+      prompt: {
+        delivery: {
+          queue: "after-idle",
+          steer: false,
+          recall: "before-handoff",
+          interruptScope: "session-and-task-jobs",
+          commandIdentity: true,
+          shellPrompt: true,
+        },
+        prompt: () =>
+          Promise.reject(new Error("Retired admission must not dispatch")),
+        abort: () => Promise.resolve(),
+      },
+    });
+    const registry = new RpcRegistry(backend, db);
+    ledger = new PromptLedger(registry, new IndexStore(), () => {});
+    for (const initiallyRetired of [true, false]) {
+      for (const found of [false, true]) {
+        let active = !initiallyRetired;
+        registry.sessionAdmission = admission(() => active);
+        registry.sessionAdmission.owns = () => false;
+        registry.sessionAdmission.claim = () => {
+          active = false;
+          return false;
+        };
+        backend.core.identities = () => {
+          if (!found) active = false;
+          return Promise.resolve(
+            found ? [{ id: sessionID, directory: "/project" }] : [],
+          );
+        };
+        unavailable(
+          await assertRejects(() =>
+            registry.dispatch("session.outbox.enqueue", {
+              sessionID,
+              messageID: "msg_12345678901234567891",
+              mode: "normal",
+              parts: [{ kind: "text", text: "preserved input" }],
+            })
+          ),
+        );
+      }
+    }
+  } finally {
+    ledger?.close();
+    await db.close();
   }
 });
 
