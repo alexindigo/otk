@@ -10,6 +10,7 @@ import {
   entityKey,
   type FileRendererDecl,
   mergePromptSelection,
+  OperationFailure,
   type PluginCatalogSnapshot,
   type PluginControlReceipt,
   type PluginPolicyReceipt,
@@ -23,9 +24,13 @@ import type { IndexStore } from "../index/store.ts";
 import {
   localExecution,
   localWrite,
+  mappedReceipt,
   metadataReceipt,
+  nativeEffect,
+  nativeExecution,
   readExecution,
 } from "../requests/policies.ts";
+import { ExecutionFailure } from "../requests/failures.ts";
 import type { FrameSource } from "../ws/connections.ts";
 import { sessionID, text } from "../ws/params.ts";
 import type { RpcRegistry } from "../ws/registry.ts";
@@ -43,6 +48,7 @@ import {
 } from "./sources.ts";
 import { SupervisionBridge } from "./supervision-bridge.ts";
 import { PluginWorkerActions } from "./worker-actions.ts";
+import { activePlugin, PluginAssetsHttp } from "./assets.ts";
 
 export interface PluginFeatureOptions {
   statePath: string;
@@ -96,6 +102,33 @@ export function pluginControlReceipt(raw: unknown): PluginControlReceipt {
 function enabled(entry: PluginEntry): boolean {
   return entry.enabled && !entry.paused && !entry.error &&
     !entry.approvalExpired;
+}
+export function parsePanelCallReceipt(value: unknown): { completed: true } {
+  if (
+    !value || typeof value !== "object" ||
+    (value as { completed?: unknown }).completed !== true
+  ) {
+    throw new TypeError("Invalid panel completion receipt");
+  }
+  return { completed: true };
+}
+export function panelCallFailure(cause: unknown): OperationFailure {
+  const reason = (cause instanceof Error ? cause.message : String(cause))
+    .replace(/[^\x20-\x7e]/g, " ")
+    .replace(
+      /(?:Bearer\s+|(?:token|secret|password|key)\s*[=:]\s*)\S+/gi,
+      "[redacted]",
+    )
+    .replace(/(?:file:\/\/|\/)[^\s]+/g, "[path]").slice(0, 1000);
+  return new OperationFailure(
+    "rejected",
+    "plugin.panel-call-failed",
+    undefined,
+    {
+      actionLabel: "Plugin action",
+      reason: reason || "Plugin action failed",
+    },
+  );
 }
 export const MAX_RENDER_FILE_BYTES = 2 * 1024 * 1024;
 export const MAX_RENDER_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -365,6 +398,9 @@ export class PluginFeature implements FrameSource {
           name: entry.manifest?.name ?? entry.id,
           version: entry.manifest?.version,
           description: entry.manifest?.description,
+          digest: entry.digest,
+          clientEntry: entry.manifest?.runtime?.client,
+          panels: entry.panels,
           enabled: entry.enabled,
           revision: this.policy.policy(entry.source, entry.id)?.revision ?? 0,
           paused: entry.paused,
@@ -397,6 +433,12 @@ export class PluginFeature implements FrameSource {
           this.policy.policy(entry.source, entry.id)?.enabled ?? entry.enabled
         ),
     );
+  }
+  assetHandler(): PluginAssetsHttp {
+    return new PluginAssetsHttp({
+      entries: () => this.#closed ? [] : this.#entries,
+      prepare: (entry) => this.catalog.prepare(entry),
+    });
   }
   fileRendererPort(): FileRendererPort {
     const candidates = (name: string) =>
@@ -535,6 +577,80 @@ export class PluginFeature implements FrameSource {
       execution: readExecution(resource),
       params: () => ({}),
       handler: () => this.snapshotCatalog(),
+    });
+    const panelCallReceipt = mappedReceipt(
+      "plugin-panel-call",
+      parsePanelCallReceipt,
+      (_result: { value: unknown }) => ({ completed: true as const }),
+      () => ({ value: undefined as unknown }),
+    );
+    rpc.register("plugins.panel.call", {
+      execution: {
+        ...nativeExecution(
+          (params: { source: PluginSource; pluginId: string }) => ({
+            resource: "plugin-panel",
+            id: `${params.source}:${params.pluginId}`,
+          }),
+          panelCallReceipt,
+        ),
+        recover(_ctx, record) {
+          if (record.receipt_kind === "plugin-panel-call") {
+            return Promise.resolve({
+              state: "complete",
+              result: panelCallReceipt.restore(record),
+            });
+          }
+          return Promise.reject(
+            new ExecutionFailure({
+              code: "plugin.panel-call-unknown",
+              retry: "none",
+              facts: {
+                outcome: "unknown",
+                reason:
+                  "The plugin action could not be confirmed after reconnect.",
+              },
+            }),
+          );
+        },
+      },
+      params(raw) {
+        const method = text(raw, "method")!;
+        if (method.length > 200) {
+          throw new HarnessError("params", "Invalid panel method");
+        }
+        return { ...pluginIdentity(raw), method, params: raw.params };
+      },
+      handler: (ctx, input) => {
+        const entry = this.#entry(input.source, input.pluginId);
+        if (
+          this.#closed || !entry || !activePlugin(entry) ||
+          !entry.manifest?.runtime?.server
+        ) {
+          throw panelCallFailure(new Error("Plugin server is unavailable"));
+        }
+        return nativeEffect(
+          ctx,
+          async (operation) => {
+            try {
+              return {
+                value: await this.host.request(
+                  input.source,
+                  input.pluginId,
+                  "panel",
+                  input.method,
+                  input.params,
+                  { signal: operation?.signal, timeoutMs: 30_000 },
+                ),
+              };
+            } catch (cause) {
+              if (operation?.signal.aborted) throw cause;
+              throw panelCallFailure(cause);
+            }
+          },
+          panelCallReceipt,
+          "external",
+        );
+      },
     });
     const policyReceipt = metadataReceipt("plugin-policy", pluginPolicyReceipt);
     rpc.register("plugins.setEnabled", {

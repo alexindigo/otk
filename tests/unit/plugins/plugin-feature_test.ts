@@ -35,6 +35,8 @@ import { OwnershipMap } from "../../../core/index/ownership.ts";
 import {
   MAX_RENDER_FILE_BYTES,
   MAX_RENDER_OUTPUT_BYTES,
+  panelCallFailure,
+  parsePanelCallReceipt,
   pluginControlReceipt,
   PluginFeature,
   pluginIdentity,
@@ -69,6 +71,71 @@ import { fixturePage } from "../../support/message-pages.ts";
 
 const sessionID = "tstv1-parent";
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
+
+Deno.test("panel receipts are bounded and plugin public failures retain safe handler wording", () => {
+  assertEquals(
+    parsePanelCallReceipt({ completed: true, arbitrary: "unused" }),
+    { completed: true },
+  );
+  for (const value of [null, {}, false, { completed: false }]) {
+    assertThrows(() => parsePanelCallReceipt(value), TypeError);
+  }
+  const failure = panelCallFailure(new Error("Board unavailable"));
+  assertEquals(failure.facts?.reason, "Board unavailable");
+  assertEquals(
+    panelCallFailure(new Error("x".repeat(2000))).facts?.reason?.length,
+    1000,
+  );
+  assertEquals(
+    panelCallFailure(new Error("token=private /secret/path\nbad")).facts
+      ?.reason,
+    "[redacted] [path] bad",
+  );
+});
+test("panel RPC routes through the plugin request lane and exposes real errors, but rejects disabled plugins", async () => {
+  await using f = await fixture();
+  const calls: unknown[][] = [];
+  f.feature.host.request = <T>(
+    ...args: Parameters<typeof f.feature.host.request>
+  ) => {
+    calls.push(args);
+    return Promise.resolve({ board: 3 } as T);
+  };
+  const params = {
+    source: "builtin",
+    pluginId: "example",
+    method: "load",
+    params: { projectKey: "/p" },
+  };
+  assertEquals(await f.rpc.dispatch("plugins.panel.call", params), {
+    value: { board: 3 },
+  });
+  assertEquals(calls[0].slice(0, 5), ["builtin", "example", "panel", "load", {
+    projectKey: "/p",
+  }]);
+  assertEquals((calls[0][5] as { timeoutMs: number }).timeoutMs, 30_000);
+  f.feature.host.request = () =>
+    Promise.reject(new Error("Board refused this change"));
+  const failure = await assertRejects(() =>
+    f.rpc.dispatch("plugins.panel.call", params)
+  );
+  assertEquals(
+    (failure as ReturnType<typeof panelCallFailure>).facts?.reason,
+    "Board refused this change",
+  );
+  await f.rpc.dispatch("plugins.setEnabled", {
+    source: "builtin",
+    pluginId: "example",
+    enabled: false,
+  });
+  const disabled = await assertRejects(() =>
+    f.rpc.dispatch("plugins.panel.call", params)
+  );
+  assertEquals(
+    (disabled as ReturnType<typeof panelCallFailure>).facts?.reason,
+    "Plugin server is unavailable",
+  );
+});
 
 Deno.test("file renderer resolution is stable user before builtin then plugin ID, excluding inactive entries", () => {
   function entry(

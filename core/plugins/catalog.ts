@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { basename, dirname, fromFileUrl, join, toFileUrl } from "@std/path";
 import { parseJson } from "@otk/json";
+import { encodeBase64 } from "@std/encoding/base64";
+import type { PluginPanelSummary } from "@otk/protocol";
 import {
   type PluginManifest,
   type PluginSource,
@@ -23,6 +25,7 @@ export interface PluginEntry {
   approvedDigest?: string;
   approvalExpired: boolean;
   error?: string;
+  panels?: PluginPanelSummary[];
 }
 export interface PluginInstallation {
   source: PluginSource;
@@ -30,6 +33,8 @@ export interface PluginInstallation {
   readRoot: string;
   entry?: URL;
   digest: string;
+  panels?: PluginPanelSummary[];
+  assets: ReadonlyMap<string, Uint8Array>;
 }
 interface FileSnapshot {
   path: string;
@@ -105,7 +110,33 @@ function snapshotManifest(files: FileSnapshot[], id: string): PluginManifest {
       throw new TypeError(`Missing plugin ${kind} module`);
     }
   }
+  snapshotPanels(files, manifest);
   return manifest;
+}
+function snapshotPanels(
+  files: FileSnapshot[],
+  manifest: PluginManifest,
+): PluginPanelSummary[] | undefined {
+  return manifest.ui.panels?.map((panel) => {
+    if (panel.styles && !files.some((file) => file.path === panel.styles)) {
+      throw new TypeError("Missing panel stylesheet");
+    }
+    if (!panel.icon.endsWith(".svg")) return { ...panel };
+    const file = files.find((file) => file.path === panel.icon);
+    if (!file || file.bytes.length > 32 * 1024) {
+      throw new TypeError("Missing or oversized panel icon");
+    }
+    new TextDecoder("utf-8", { fatal: true }).decode(file.bytes);
+    return {
+      ...panel,
+      iconDataUri: `data:image/svg+xml;base64,${encodeBase64(file.bytes)}`,
+    };
+  });
+}
+function installationAssets(
+  files: FileSnapshot[],
+): ReadonlyMap<string, Uint8Array> {
+  return new Map(files.map((file) => [file.path, file.bytes]));
 }
 async function removeStage(directory: string): Promise<void> {
   try {
@@ -161,6 +192,8 @@ export async function prepareUserPlugin(
     digest,
     manifest,
     readRoot,
+    panels: snapshotPanels(files, manifest),
+    assets: installationAssets(files),
     entry: manifest.runtime?.server
       ? toFileUrl(join(readRoot, manifest.runtime.server))
       : undefined,
@@ -181,6 +214,8 @@ export async function approveUserPlugin(
       digest,
       manifest,
       readRoot,
+      panels: snapshotPanels(files, manifest),
+      assets: installationAssets(files),
       entry: manifest.runtime?.server
         ? toFileUrl(join(readRoot, manifest.runtime.server))
         : undefined,
@@ -230,6 +265,7 @@ export class PluginCatalog {
         try {
           const files = await snapshotTree(item.directory);
           item.manifest = snapshotManifest(files, entry.name);
+          item.panels = snapshotPanels(files, item.manifest);
           item.digest = await digestFiles(files);
           if (source === "user") {
             item.approvalExpired = !!saved?.enabled &&
@@ -278,6 +314,8 @@ export class PluginCatalog {
       digest: await digestFiles(files),
       manifest,
       readRoot: entry.directory,
+      panels: snapshotPanels(files, manifest),
+      assets: installationAssets(files),
       entry: manifest.runtime?.server
         ? toFileUrl(join(entry.directory, manifest.runtime.server))
         : undefined,
