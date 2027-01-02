@@ -35,6 +35,16 @@ export interface DockerLifecycle {
 
 export const dockerDisplayName = "OpenCode";
 
+/** Only coalesce onto an in-flight primary start while the container is still
+ * running; once halted, refresh must cancel/detach the in-flight start instead
+ * of awaiting it against a stopped container. */
+export function shouldCoalescePrimaryRefresh(
+  startingNow: boolean,
+  instanceRunning: boolean,
+): boolean {
+  return startingNow && instanceRunning;
+}
+
 type InnerFactory = (
   paths: { serviceFile: string; db: string; statePath: string },
   externalTools: readonly ExternalToolRegistration[],
@@ -135,6 +145,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     },
   });
   const { activeServiceFile: serviceFile, db } = dockerPaths(config);
+  let placeReady: Promise<void> | undefined;
   let startup: Promise<void> | undefined;
   let stopping: Promise<void> | undefined;
   let boot: AbortController | undefined;
@@ -215,6 +226,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     bootstrapPrimary = undefined;
     if (bootstrap) await bootstrap();
     signal.throwIfAborted();
+    if (!instance.running) return;
     instance.watch(signal);
   };
   async function attachFailed(error: unknown, signal: AbortSignal) {
@@ -307,15 +319,20 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     boot = new AbortController();
     bootstrapPrimary = bootstrap;
     const signal = boot.signal;
+    const ready = Promise.withResolvers<void>();
+    placeReady = ready.promise;
+    void placeReady.catch(() => {});
     startup = (async () => {
       try {
         await instance.start(signal, false, options.attachOnly);
+        ready.resolve();
         await connect(signal);
       } catch (error) {
         if (options.attachOnly && !signal.aborted) {
           if (error instanceof VerificationUnavailable) {
             startRetry(error, signal);
           } else await attachFailed(error, signal);
+          ready.resolve();
           return;
         }
         if (error instanceof NeedsRecovery) {
@@ -323,17 +340,22 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
             "warn",
             `${config.instance} needs recovery: ${error.message}`,
           );
+          ready.resolve();
           return;
         }
+        let failure: unknown = error;
         try {
           await release();
         } catch (cleanup) {
-          throw new AggregateError(
+          failure = new AggregateError(
             [error, cleanup],
             "Docker harness startup and cleanup failed",
           );
         }
-        throw error;
+        ready.reject(failure);
+        throw failure;
+      } finally {
+        ready.resolve();
       }
     })();
     await startup;
@@ -367,23 +389,30 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     templateEpoch++;
     let paused: VerificationUnavailable | undefined;
     return control = (async () => {
-      await startup;
-      signal.throwIfAborted();
-      paused = await cancelRetry();
-      signal.throwIfAborted();
       if (action === "stop") {
+        await placeReady;
+        signal.throwIfAborted();
+        paused = await cancelRetry();
+        signal.throwIfAborted();
         await instance.halt(signal);
         await primary?.refresh();
-      } else if (action === "apply") {
-        await applyTemplate(signal);
-        await connect(signal);
-        if (paused && !instance.running) startRetry(paused, signal);
-      } else if (!instance.running || bootstrapPrimary) {
-        if (!instance.running) {
-          await instance.stop(); // join a retired watcher before installing a new one
-          await instance.start(signal, true);
+        await startup?.catch(() => {});
+      } else {
+        await startup;
+        signal.throwIfAborted();
+        paused = await cancelRetry();
+        signal.throwIfAborted();
+        if (action === "apply") {
+          await applyTemplate(signal);
+          await connect(signal);
+          if (paused && !instance.running) startRetry(paused, signal);
+        } else if (!instance.running || bootstrapPrimary) {
+          if (!instance.running) {
+            await instance.stop(); // join a retired watcher before installing a new one
+            await instance.start(signal, true);
+          }
+          await connect(signal);
         }
-        await connect(signal);
       }
     })().catch((error) => {
       if (error instanceof VerificationUnavailable && options.attachOnly) {
@@ -433,18 +462,58 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
     let owner: Primary | undefined;
     let starting: Promise<void> | undefined;
     let startingNow = false;
+    let startingFailed = false;
+    let cancelling: Promise<void> | undefined;
     let retired: Promise<void> | undefined;
     function refresh(): Promise<void> {
       if (retired || primary !== owner || !owner) return Promise.resolve();
+      if (cancelling) {
+        return instance.running ? cancelling.then(() => refresh()) : cancelling;
+      }
       if (starting) {
-        return startingNow ? starting : inner.placeChanged?.() ?? starting;
+        if (shouldCoalescePrimaryRefresh(startingNow, instance.running)) {
+          return starting;
+        }
+        if (inner.placeChanged) return inner.placeChanged();
+        if (!instance.running) {
+          if (startingNow) {
+            const pending = starting;
+            return cancelling = Promise.resolve()
+              .then(() => inner.core.stop())
+              .finally(async () => {
+                await pending.catch(() => {});
+                if (starting === pending) {
+                  starting = undefined;
+                  startingFailed = false;
+                }
+                cancelling = undefined;
+              });
+          }
+          if (startingFailed) {
+            starting = undefined;
+            startingFailed = false;
+            return Promise.resolve();
+          }
+          return starting;
+        }
+        if (!startingFailed) return starting;
+        starting = undefined;
+        startingFailed = false;
       }
       if (!instance.running) return Promise.resolve();
       const sink = owner.sink;
       startingNow = true;
-      return starting = Promise.resolve().then(() => {
+      startingFailed = false;
+      const current = Promise.resolve().then(() => {
         if (!retired) return inner.core.start(sink);
-      }).finally(() => startingNow = false);
+      }).catch((error) => {
+        if (starting === current) startingFailed = true;
+        throw error;
+      }).finally(() => {
+        if (starting === current) startingNow = false;
+      });
+      starting = current;
+      return current;
     }
     async function start(sink: HarnessSink): Promise<void> {
       if (primary || owner || retired) {
@@ -458,6 +527,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
       try {
         await refresh();
       } catch (error) {
+        if (!instance.running && !retired) return;
         try {
           await stop();
         } catch (cleanup) {
@@ -473,6 +543,7 @@ export function createDockerPlace(options: DockerPlaceOptions): DockerPlace {
       if (retired) return retired;
       if (owner && primary === owner) primary = undefined;
       return retired = (async () => {
+        await cancelling?.catch(() => {});
         if (!starting) return;
         try {
           await inner.core.stop();

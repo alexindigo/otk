@@ -811,6 +811,7 @@ async function compose(
         {
           serviceFile: native.serviceFile,
           nativeDbPath: native.db,
+          superviseStartup: true,
           ...("docker" in instance && {
             upgradeDatabase: {
               root: instance.docker.data,
