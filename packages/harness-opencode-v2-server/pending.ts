@@ -152,6 +152,19 @@ function withoutOwnerSession(
   return fact;
 }
 
+/** Pending request lists may certify current coverage only while a reconciled
+ * native generation is admitted and connected. */
+export function assertPendingInventoryReady(ready: boolean): void {
+  if (!ready) {
+    throw new OperationFailure(
+      "unavailable",
+      "native.unavailable",
+      undefined,
+      { reason: "OpenCode V2 is not connected." },
+    );
+  }
+}
+
 /** One canonical pending-request owner; routing location stays private to this adapter.
  * Every request it admits, from a live event or an inventory, is reported. */
 /** Background permission inventory reconciliation uses the activity lane so it
@@ -283,6 +296,7 @@ export class V2Pending {
     readonly changedLocation: (
       value: Omit<LocationRequestsReport, "stream">,
     ) => void = () => {},
+    readonly isReady?: () => boolean,
   ) {
     this.permissions = {
       pendingReply: {
@@ -300,6 +314,7 @@ export class V2Pending {
       listPermissions: async (id, signal, retained) => {
         ids.decode(id);
         signal?.throwIfAborted();
+        if (this.isReady) assertPendingInventoryReady(this.isReady());
         for (const pending of this.#permissions.values()) {
           if (!belongsToSession(pending.request.sessionID, id, entry)) continue;
           if (this.#stalePermissions.has(pending.request.id)) continue;
@@ -424,6 +439,7 @@ export class V2Pending {
       list: (input = {}, signal) => {
         signal?.throwIfAborted();
         if (input.sessionID) ids.decode(input.sessionID);
+        if (this.isReady) assertPendingInventoryReady(this.isReady());
         return Promise.resolve(
           [...this.#forms.values()].map((x) => structuredClone(x.request))
             .filter((x) =>
@@ -468,6 +484,7 @@ export class V2Pending {
       listQuestions: (id, signal) => {
         ids.decode(id);
         signal?.throwIfAborted();
+        if (this.isReady) assertPendingInventoryReady(this.isReady());
         return Promise.resolve(
           [...this.#forms.values()].flatMap((f) =>
             f.question && belongsToSession(f.question.sessionID, id, entry)

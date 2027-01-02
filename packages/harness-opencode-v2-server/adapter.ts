@@ -16,6 +16,7 @@ import {
   V2SessionLists,
 } from "./session-lists.ts";
 import {
+  publicFailureReason,
   V2NativeError as HarnessError,
   V2OperationFailure as OperationFailure,
 } from "./native-failures.ts";
@@ -43,6 +44,7 @@ import type {
   AdapterCapabilities,
   Admission,
   Call,
+  ContractFailure,
   Files,
   Instance,
   MessageReads,
@@ -172,6 +174,35 @@ export interface OpencodeV2ServerConfig {
     input: ReaderReadInput,
     signal: AbortSignal,
   ): Promise<{ served: boolean; value?: unknown }>;
+  /** Start stream supervision in the background instead of blocking adapter.start() on first admission. */
+  superviseStartup?: boolean;
+}
+
+/** Project a permanent pre-admission stream failure to a safe ContractFailure
+ * with credentials redacted via publicFailureReason. */
+export function permanentStreamProblem(error: unknown): ContractFailure {
+  if (error instanceof HarnessError) {
+    return {
+      outcome: error.outcome,
+      code: error.code,
+      text: error.text,
+    };
+  }
+  if (error instanceof OperationFailure) {
+    return {
+      outcome: error.outcome,
+      code: error.code,
+      text: error.text,
+      diagnosticID: error.diagnosticID,
+    };
+  }
+  return {
+    outcome: "unavailable",
+    code: "native.unavailable",
+    text: error instanceof Error
+      ? publicFailureReason(error.message)
+      : "The OpenCode V2 service is unavailable.",
+  };
 }
 type MetadataRefresh = {
   event: V2Event;
@@ -435,6 +466,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
           this.catalogs?.reset();
           config.report.status({
             state: "connected",
+            problem: null,
             runtimeVersion: this.#version,
             ...(this.#readerConnected && { readerSetupChanged: true as const }),
           });
@@ -466,36 +498,15 @@ export class OpencodeV2ServerAdapter implements Adapter {
           );
         },
         disconnected: (generation) => {
-          this.#activityReviewGuard?.cancel();
-          this.#activityReviewGuard = undefined;
-          this.#refresh?.cancel();
-          this.#metadataRefresh.clear();
-          this.#inventoryChanges = undefined;
-          this.#activeRead = undefined;
-          this.#activityCurrent = false;
-          this.#requestCoverage.clear();
-          this.#coverageReported.clear();
-          this.#completion.clear();
-          this.#completionReads.clear();
-          this.#completionCandidates.clear();
-          this.#admissions.clear();
-          this.pending.uncertain();
-          this.transcript.disconnect();
-          this.#generation = generation;
-          this.providers.tools?.retire();
-          this.#lists.reset();
-          for (const entry of this.#cache.entries()) {
-            this.#upsert(
-              {
-                ...entry,
-                activityAuthority: "stale",
-              },
-              undefined,
-              { withdrawCompletion: true },
-            );
-          }
-          this.#closeReportStream();
+          this.#resetGeneration(generation);
           config.report.status({ state: "reconnecting" });
+        },
+        failed: (error, generation) => {
+          this.#resetGeneration(generation);
+          config.report.status({
+            state: "unavailable",
+            problem: permanentStreamProblem(error),
+          });
         },
         diagnostic,
         dispatch: dispatch
@@ -658,6 +669,7 @@ export class OpencodeV2ServerAdapter implements Adapter {
         const stream = this.#reportStream;
         if (stream) config.report.requestsAtLocation?.({ stream, ...value });
       },
+      () => this.stream.connected,
     );
     this.prompts = new V2Prompt(
       () => this.stream.client,
@@ -1015,7 +1027,10 @@ export class OpencodeV2ServerAdapter implements Adapter {
       if (this.#run !== run) {
         throw startupCancelled();
       }
-      await Promise.race([this.stream.start(), cancelled.promise]);
+      await Promise.race([
+        this.stream.start({ awaitAdmission: !config.superviseStartup }),
+        cancelled.promise,
+      ]);
       signal.throwIfAborted();
     } catch (error) {
       if (this.#run === run) await this.#stop();
@@ -1057,6 +1072,37 @@ export class OpencodeV2ServerAdapter implements Adapter {
     this.#finished.clear();
     this.#workObserved.clear();
     this.#cache.clear();
+  }
+  #resetGeneration(generation: number): void {
+    this.#activityReviewGuard?.cancel();
+    this.#activityReviewGuard = undefined;
+    this.#refresh?.cancel();
+    this.#metadataRefresh.clear();
+    this.#inventoryChanges = undefined;
+    this.#activeRead = undefined;
+    this.#activityCurrent = false;
+    this.#requestCoverage.clear();
+    this.#coverageReported.clear();
+    this.#completion.clear();
+    this.#completionReads.clear();
+    this.#completionCandidates.clear();
+    this.#admissions.clear();
+    this.pending.uncertain();
+    this.transcript.disconnect();
+    this.#generation = generation;
+    this.providers.tools?.retire();
+    this.#lists.reset();
+    for (const entry of this.#cache.entries()) {
+      this.#upsert(
+        {
+          ...entry,
+          activityAuthority: "stale",
+        },
+        undefined,
+        { withdrawCompletion: true },
+      );
+    }
+    this.#closeReportStream();
   }
   #closeReportStream(): void {
     const stream = this.#reportStream;

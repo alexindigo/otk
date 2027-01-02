@@ -4,6 +4,7 @@ import type { Call, ContractFailure } from "@otk/contract";
 import type { ApprovalOptionFact } from "@otk/contract";
 import {
   type FailureFacts,
+  isAuthHttpStatus,
   V2FailureCause as FailureCause,
   V2NativeError as HarnessError,
   V2OperationFailure as OperationFailure,
@@ -362,11 +363,13 @@ export class V2Client {
           if (effect) effect.failure = failure;
           const read = this.#reads.getStore();
           if (read) read.failure = failure;
-          if (response.status === 401) {
+          if (isAuthHttpStatus(response.status)) {
             await response.body?.cancel();
             throw new HarnessError(
               "authentication",
-              "Opencode authentication failed (401).",
+              response.status === 401
+                ? "Opencode authentication failed (401)."
+                : "Opencode authentication forbidden (403).",
               facts,
             );
           }
@@ -605,10 +608,12 @@ export class V2Client {
         ? body.name
         : undefined;
       const facts = this.failureFacts(body, response.status);
-      if (response.status === 401) {
+      if (isAuthHttpStatus(response.status)) {
         throw new HarnessError(
           "authentication",
-          "Opencode authentication failed (401).",
+          response.status === 401
+            ? "Opencode authentication failed (401)."
+            : "Opencode authentication forbidden (403).",
           facts,
         );
       }
@@ -705,10 +710,15 @@ export class V2Client {
       if (tag === "SessionNotFoundError") {
         throw new V2MissingSession(context.failure?.facts);
       }
-      if (tag === "UnauthorizedError") {
+      if (tag === "UnauthorizedError" || tag === "ForbiddenError") {
+        const status = tag === "UnauthorizedError" ? 401 : 403;
+        const message = status === 401
+          ? "Opencode authentication failed (401)."
+          : "Opencode authentication forbidden (403).";
         throw new HarnessError(
           "authentication",
-          "Opencode authentication failed (401).",
+          message,
+          context.failure?.facts ?? { status, reason: message },
         );
       }
       if (
