@@ -123,7 +123,7 @@ export function RecordRow(props: PartProps): import("solid-js").Element {
                   role="img"
                   aria-label={activity()?.icon?.label ?? "Warning"}
                 >
-                  <Icon>
+                  <Icon size="compact">
                     <path d="M12 3 2 21h20L12 3Z" />
                     <path d="M12 9v5m0 3v.01" />
                   </Icon>

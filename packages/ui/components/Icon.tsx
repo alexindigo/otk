@@ -1,12 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import type { Element } from "solid-js";
-/** Shared geometry and accessibility; consumers own path data and size classes. */
+import { iconClass } from "./icon-size.ts";
+
+export type IconSize = "chrome" | "compact" | "inherit";
+export type IconProps = { class?: string; size?: IconSize };
+
+/** Shared artwork size, geometry and accessibility; consumers own path data. */
 export default function Icon(
-  props: { children: Element; class?: string; label?: string },
+  props: IconProps & { children: Element; label?: string },
 ): Element {
   return (
     <svg
-      class={props.class}
+      class={iconClass(props.size, props.class)}
       viewBox="0 0 24 24"
       fill="none"
       stroke="currentColor"

@@ -58,12 +58,12 @@ export function ProjectAvatar(
   );
 }
 export const FolderIcon = (props: { class?: string } = {}) => (
-  <Icon class={props.class}>
+  <Icon size="inherit" class={props.class}>
     <path d="M3 7V5a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
   </Icon>
 );
 const BranchIcon = () => (
-  <Icon>
+  <Icon size="inherit">
     <circle cx="6" cy="5" r="2" />
     <circle cx="6" cy="19" r="2" />
     <circle cx="18" cy="5" r="2" />
@@ -71,13 +71,13 @@ const BranchIcon = () => (
   </Icon>
 );
 const MachineIcon = () => (
-  <Icon>
+  <Icon size="inherit">
     <rect x="3" y="3" width="18" height="14" rx="2" />
     <path d="M8 21h8M12 17v4" />
   </Icon>
 );
 const ChangesIcon = () => (
-  <Icon>
+  <Icon size="inherit">
     <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6ZM14 2v6h6M8 13h8M8 17h5" />
   </Icon>
 );

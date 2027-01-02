@@ -125,16 +125,20 @@ async function geometryRoster(page: Page, owner: boolean, controls: number) {
         );
       }
       if (controls !== 1 && frame.t === "plugins.snapshot") {
-        frame.plugins = frame.plugins.map((plugin) => ({
-          ...plugin,
-          controls: Array.from({ length: controls }, (_, index) => ({
-            ...plugin.controls[0],
-            id: index ? `geometry-${index}` : plugin.controls[0].id,
-            label: index
-              ? `Geometry control ${index}`
-              : plugin.controls[0].label,
-          })),
-        }));
+        frame.plugins = frame.plugins.map((plugin) =>
+          plugin.controls.length
+            ? {
+              ...plugin,
+              controls: Array.from({ length: controls }, (_, index) => ({
+                ...plugin.controls[0],
+                id: index ? `geometry-${index}` : plugin.controls[0].id,
+                label: index
+                  ? `Geometry control ${index}`
+                  : plugin.controls[0].label,
+              })),
+            }
+            : plugin
+        );
       }
       if (
         controls !== 1 && frame.t === "plugins.controls" && frame.controls[0]

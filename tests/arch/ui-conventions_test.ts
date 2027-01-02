@@ -27,6 +27,25 @@ import {
   styleBoundaryErrors,
 } from "./style-boundaries.ts";
 
+Deno.test("W1/W2: settings review and shared icon sizes stay at their owning boundaries", async () => {
+  for (const extension of ["tsx", "css"]) {
+    const source = await Deno.readTextFile(
+      `packages/ui/features/project-settings.${extension}`,
+    );
+    assert(!source.includes("otk-project-availability"));
+    assert(source.includes("otk-project-settings-review"));
+  }
+  const theme = await Deno.readTextFile("packages/ui/theme.css");
+  assertMatch(
+    theme,
+    /\.otk-compact-icon \{\s*width: var\(--icon-compact\);\s*height: var\(--icon-compact\);\s*flex: none;/,
+  );
+  const terminal = await Deno.readTextFile(
+    "packages/ui/features/terminal/terminal.css",
+  );
+  assert(!terminal.includes("otk-terminal-run-icon"));
+});
+
 Deno.test("UI convention: transcript boundaries and dot rails have one owner", async () => {
   const client = "packages/client/boundaries.ts";
   const other = "packages/ui/components/Other.tsx";

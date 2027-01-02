@@ -26,7 +26,7 @@ export default function JumpToLatest(props: {
         aria-hidden={!props.visible ? "true" : undefined}
         onClick={() => props.onJump()}
       >
-        <Icon class="otk-chrome-icon">
+        <Icon>
           <path d="M12 4v16m-6-6 6 6 6-6" />
         </Icon>
       </button>

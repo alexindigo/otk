@@ -1,8 +1,6 @@
 /* SPDX-License-Identifier: LGPL-3.0-only */
 .otk-plugin-panel-icon {
   display: inline-block;
-  width: 16px;
-  height: 16px;
   background-color: currentColor;
   mask-image: var(--otk-plugin-icon);
   mask-repeat: no-repeat;

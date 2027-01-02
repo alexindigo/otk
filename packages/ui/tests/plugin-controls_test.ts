@@ -228,7 +228,7 @@ Deno.test("baby artwork uses the attributed Tabler baby-carriage paths", async (
     ),
   );
   const baby = icons.slice(
-    icons.indexOf("export function BabyIcon()"),
+    icons.indexOf("export function BabyIcon("),
     icons.indexOf("export const pluginIcons"),
   );
   assertEquals(

@@ -440,7 +440,7 @@ function NativeProjectReview(
     </Show>
   );
   return (
-    <div class="otk-project-availability">
+    <div class="otk-project-settings-review">
       <ScrollRegion axis="y" aria-label="Project settings review">
         <Show when={props.feedback}>
           {(status) => <p role="status">{status().text}</p>}

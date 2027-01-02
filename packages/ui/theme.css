@@ -368,6 +368,11 @@ small {
   height: calc(16 * var(--otk-unit));
   flex: none;
 }
+.otk-compact-icon {
+  width: var(--icon-compact);
+  height: var(--icon-compact);
+  flex: none;
+}
 .otk-send-button {
   width: var(--send-button-size);
   height: var(--send-button-size);

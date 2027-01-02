@@ -143,7 +143,7 @@ function PendingRow(props: {
           runButton = element;
         }}
       >
-        <RunIcon class="otk-terminal-run-icon" />
+        <RunIcon size="compact" />
         <span class="otk-control-label">Run</span>
       </ActionButton>
       <ActionButton action={props.cancel} class="otk-terminal-cancel">
