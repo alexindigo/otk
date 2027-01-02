@@ -14,6 +14,7 @@ import {
   terminalBoxFor,
 } from "@otk/client";
 import {
+  type EffectiveFileRenderer,
   type FileFactFound,
   type ImageRootGrantScope,
   OperationFailure,
@@ -21,6 +22,7 @@ import {
 } from "@otk/protocol";
 import { copyText } from "../clipboard.ts";
 import { solidState } from "../state/binding.ts";
+import type { ThemeEngine } from "../theme/engine.ts";
 
 export interface FileTarget {
   sidecarId: string;
@@ -50,6 +52,13 @@ export function registerFileCommands(
   connection: (id: string) => SidecarConnection,
   facts: (id: string) => FileFacts,
   scopeContext?: FolderScopeContext,
+  previewPorts?: {
+    renderer(
+      sidecarId: string,
+      path: string,
+    ): EffectiveFileRenderer | undefined;
+    theme: Pick<ThemeEngine, "snapshot" | "subscribe">;
+  },
 ): () => void {
   const box = (target: FileTarget) =>
     terminalBoxFor(connection(target.sidecarId), target.sessionID, solidState);
@@ -105,12 +114,31 @@ export function registerFileCommands(
             preview,
             line: mention.line,
             target,
+            renderer: () => previewPorts?.renderer(sidecarId, mention.path),
+            theme: previewPorts?.theme,
+            async onOpenFile(path: string, line?: PathMention["line"]) {
+              const fact = await facts(sidecarId).resolve(sessionID, path);
+              if (fact?.status !== "file" || fact.outside) return;
+              await commands.run("file.open", {
+                ...target,
+                fact,
+                image: undefined,
+                mention: {
+                  ...mention,
+                  path,
+                  line,
+                  hash: undefined,
+                  search: undefined,
+                },
+              });
+            },
             url: localFileUrl({
               api: connection(sidecarId).base,
               sessionID,
               path: mention.path,
               search: mention.search,
               hash: mention.hash,
+              line: mention.line,
             }),
           },
         });
@@ -159,6 +187,7 @@ export function registerFileCommands(
         path: target.mention.path,
         search: target.mention.search,
         hash: target.mention.hash,
+        line: target.mention.line,
       });
       globalThis.open(url, "_blank", "noopener,noreferrer");
     },

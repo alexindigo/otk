@@ -273,11 +273,22 @@ function prefixSource(source: string): string {
   }
   return source.slice(0, end);
 }
+export interface HighlightBlock {
+  prepare(lang: string, source?: string): Promise<void>;
+  focus(ranges: HighlightRange[]): void;
+  capture(
+    input: HighlightInput,
+    progress: (value: HighlightChunk) => void,
+    project?: (value: { start: number; tokens: HighlightToken[] }) => void,
+  ): Promise<HighlightCompletion>;
+  cancel(): void;
+  dispose(): void;
+}
 export function highlightBlock(
   lang?: string,
   source?: string,
   suppliedLease?: HighlightLease,
-) {
+): HighlightBlock {
   const lease = suppliedLease ?? createHighlightLease();
   lease.activate();
   const block = ++nextBlock;

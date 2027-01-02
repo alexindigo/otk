@@ -65,6 +65,36 @@ function controls(
     }],
   };
 }
+
+Deno.test("client file renderer lookup consumes server precedence and reacts to catalog replacement", () => {
+  const f = fixture();
+  const renderer = {
+    source: "user" as const,
+    pluginId: "custom",
+    rendererId: "md",
+    label: "Custom",
+    supportsLineHighlight: true,
+    maxRenderBytes: 123,
+  };
+  try {
+    f.model.receive({
+      ...catalog,
+      t: "plugins.snapshot",
+      fileRenderers: { ".md": renderer },
+    });
+    assertEquals(f.model.fileRendererFor("/notes/PLAN.MD"), renderer);
+    assertEquals(f.model.fileRendererFor("plan.txt"), undefined);
+    f.model.receive({
+      ...catalog,
+      revision: 2,
+      t: "plugins.snapshot",
+      fileRenderers: {},
+    });
+    assertEquals(f.model.fileRendererFor("plan.md"), undefined);
+  } finally {
+    f.model.stop();
+  }
+});
 function welcome(supported = true, principal = "local"): ServerFrame {
   return {
     t: "welcome",

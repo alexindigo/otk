@@ -1,7 +1,18 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { createSignal, type Element, Show } from "solid-js";
+import {
+  createEffect,
+  createSignal,
+  type Element,
+  onCleanup,
+  Show,
+} from "solid-js";
 import { formatBytes, metaList, type PathMention } from "@otk/client";
-import { type FilePreview, MAX_PREVIEW_TEXT_BYTES } from "@otk/protocol";
+import {
+  type EffectiveFileRenderer,
+  type FilePreview,
+  MAX_PREVIEW_TEXT_BYTES,
+} from "@otk/protocol";
+import type { ThemeEngine } from "../theme/engine.ts";
 import type { FileTarget } from "../features/file-paths.tsx";
 import type { DialogRegistry } from "../registries/shell.ts";
 import { ContentIdentityProvider } from "../features/transcript-context.tsx";
@@ -10,7 +21,11 @@ import ScrollRegion from "./ScrollRegion.tsx";
 import "./FilePreview.css" with { type: "text" };
 import { FileDialogActions, FileDialogFacts } from "./FileDialogParts.tsx";
 import { PreferenceSegments } from "./PreferenceControls.tsx";
-import { canPreviewHtml, initialFilePreviewMode } from "./file-preview-mode.ts";
+import {
+  canPreviewFile,
+  initialFilePreviewMode,
+  isHtmlPreviewFile,
+} from "./file-preview-mode.ts";
 export { isHtmlPreviewFile } from "./file-preview-mode.ts";
 
 type Input = {
@@ -18,17 +33,58 @@ type Input = {
   line?: PathMention["line"];
   target: FileTarget;
   url: string;
+  renderer?: () => EffectiveFileRenderer | undefined;
+  theme?: Pick<ThemeEngine, "snapshot" | "subscribe">;
+  onOpenFile?(path: string, line?: PathMention["line"]): void;
 };
 
-function FilePreviewView(props: { input: Input }): Element {
+function FilePreviewView(props: { input: Input; close(): void }): Element {
   const preview = () => props.input.preview;
   const [mode, setMode] = createSignal(
     initialFilePreviewMode(
       preview().name,
       props.input.line,
       preview().size,
+      props.input.renderer?.(),
     ),
   );
+  const [explicitSource, setExplicitSource] = createSignal(false);
+  const renderer = () => props.input.renderer?.();
+  const canPreview = () =>
+    canPreviewFile(
+      preview().name,
+      preview().size,
+      props.input.line,
+      renderer(),
+    );
+  let frame: HTMLIFrameElement | undefined;
+  const syncTheme = () => {
+    const theme = props.input.theme?.snapshot();
+    if (theme) {
+      frame?.contentWindow?.postMessage({
+        type: "otk-preview-theme",
+        theme: theme.selected,
+      }, location.origin);
+    }
+  };
+  createEffect(canPreview, (available) => {
+    setMode(available && !explicitSource() ? "preview" : "source");
+  });
+  const message = (event: MessageEvent) => {
+    if (
+      event.source !== frame?.contentWindow || event.origin !== location.origin
+    ) return;
+    if (event.data?.type === "otk-preview-escape") props.close();
+    if (
+      event.data?.type === "otk-preview-open-file" &&
+      typeof event.data.path === "string"
+    ) {
+      props.input.onOpenFile?.(event.data.path, event.data.line);
+    }
+  };
+  globalThis.addEventListener("message", message);
+  onCleanup(() => globalThis.removeEventListener("message", message));
+  onCleanup(props.input.theme?.subscribe(syncTheme) ?? (() => {}));
   const marked = () => {
     const line = props.input.line;
     return line &&
@@ -51,25 +107,29 @@ function FilePreviewView(props: { input: Input }): Element {
                   }`
                   : formatBytes(preview().size),
                 marked(),
+                renderer() && preview().size > renderer()!.maxRenderBytes
+                  ? `Preview limit ${formatBytes(renderer()!.maxRenderBytes)}`
+                  : undefined,
               ])}
             />
           </div>
           <Show
-            when={canPreviewHtml(
-              preview().name,
-              preview().size,
-              props.input.line,
-            )}
+            when={canPreview()}
           >
             <div class="otk-file-preview-modes">
               <PreferenceSegments
-                label="HTML view"
+                label={isHtmlPreviewFile(preview().name)
+                  ? "HTML view"
+                  : "File view"}
                 value={mode()}
                 options={[
                   { value: "preview", label: "Preview" },
                   { value: "source", label: "Source" },
                 ]}
-                onValue={setMode}
+                onValue={(value) => {
+                  setExplicitSource(value === "source");
+                  setMode(value);
+                }}
               />
             </div>
           </Show>
@@ -91,7 +151,11 @@ function FilePreviewView(props: { input: Input }): Element {
           }
         >
           <iframe
-            class="otk-file-preview-frame"
+            class={`otk-file-preview-frame${
+              isHtmlPreviewFile(preview().name) ? " is-html" : ""
+            }`}
+            ref={frame}
+            onLoad={syncTheme}
             src={props.input.url}
             title={preview().name}
           />
@@ -108,7 +172,9 @@ export function registerFilePreviewDialog(dialogs: DialogRegistry): void {
     contentScroll: true,
     focusReturn: "origin",
     title: (input) => input.preview.name,
-    component: (props) => <FilePreviewView input={props.input} />,
+    component: (props) => (
+      <FilePreviewView input={props.input} close={props.close} />
+    ),
     actions: (props) => (
       <FileDialogActions
         target={props.input.target}

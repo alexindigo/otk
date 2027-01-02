@@ -9,6 +9,23 @@ import {
   localFileUrl,
 } from "@otk/client";
 
+Deno.test("local file URL line targets override hashes on preview and new-tab URLs", () => {
+  const target = {
+    api: new URL("https://peer.test/sidecars/box/api/"),
+    sessionID: "tstv1-fixture",
+    path: "plan.md",
+    hash: "#heading",
+  };
+  assertEquals(
+    new URL(localFileUrl({ ...target, line: { start: 10, end: 12 } })).hash,
+    "#L10-L12",
+  );
+  assertEquals(
+    new URL(localFileUrl({ ...target, line: { start: 42, end: 42 } })).hash,
+    "#L42",
+  );
+});
+
 Deno.test("local file URLs preserve the owning sidecar API base and encode paths", () => {
   for (
     const api of [

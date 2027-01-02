@@ -29,6 +29,21 @@ const picture = (path: string): InlineImageFact => ({
   width: 2,
   height: 3,
 });
+
+Deno.test("imperative file resolution shares leased batches, cached facts and shutdown settlement", async () => {
+  const f = fixture();
+  const lease = f.facts.fact("s", "a");
+  const resolved = f.facts.resolve("s", "a");
+  await f.flush();
+  assertEquals(await resolved, found("a"));
+  assertEquals(lease(), found("a"));
+  assertEquals(await f.facts.resolve("s", "a"), found("a"));
+  assertEquals(f.calls, [{ sessionID: "s", paths: ["a"] }]);
+  lease.release();
+  const pending = f.facts.resolve("s", "b");
+  f.facts.stop();
+  assertEquals(await pending, undefined);
+});
 function fixture() {
   let now = 0;
   let answer = (paths: string[]) => paths.map(found);

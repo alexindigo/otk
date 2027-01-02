@@ -1150,6 +1150,10 @@ export default function Shell(
       (id) => sidecars.connection(id),
       resources.fileFacts,
       folderScopeContext,
+      {
+        renderer: (id, path) => resources.plugins(id).fileRendererFor(path),
+        theme: props.theme,
+      },
     ),
   );
   let openFileMenu: ((element: HTMLElement) => void) | undefined;
