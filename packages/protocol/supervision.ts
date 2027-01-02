@@ -14,6 +14,8 @@ export interface EvidenceInventory {
     label: string;
     title: string;
     startedAt?: number;
+    command?: string;
+    stalledSince?: number;
   }[];
 }
 export type TerminalOutcome = "succeeded" | "failed" | "interrupted";

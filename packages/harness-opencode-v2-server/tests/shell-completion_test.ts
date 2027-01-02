@@ -9,6 +9,7 @@ import { cfg } from "../../../tests/support/config.ts";
 import { tempDir, test } from "../../../tests/support/resources.ts";
 import { waitFor } from "../../../tests/support/opencode.ts";
 import type { V2Event } from "../stream.ts";
+import type { Process } from "@otk/contract";
 
 test("V2 shell work retires without yellow; durable shell/execution finishes remain live across stale inventory", async () => {
   const root = await tempDir("v2-shell-completion-");
@@ -182,6 +183,172 @@ test("V2 shell work retires without yellow; durable shell/execution finishes rem
     assertEquals(supervision.session(durable!, 500).state, "finishedUnseen");
     assertEquals(supervision.session(durable!, 600).state, "none");
   } finally {
+    await host.core.stop();
+    await server.shutdown();
+  }
+});
+
+test("V2 joins the immediate environment probe and publishes dead retirement and restart-safe stall facts without waiting for the periodic review", async () => {
+  const root = await tempDir("v2-shell-liveness-connect-");
+  const rows: NativeMetadata[] = [];
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const now = Date.now();
+  const shells = ["dead", "stalled"].map((id) => ({
+    id: `sh_${id}`,
+    command: `python3 ${id}.py`,
+    pid: id === "dead" ? 123 : 456,
+    file: `/output/${id}.out`,
+    status: "running",
+    metadata: { sessionID: "ses_owner" },
+    time: { started: now - 1_000_000 },
+  }));
+  const removed: string[] = [];
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    function serve(request) {
+      const path = new URL(request.url).pathname;
+      if (path === "/api/info") {
+        return Response.json({ version: "2.5.1", pid: 42 });
+      }
+      if (path === "/api/debug/location") {
+        return Response.json([{ directory: "/repo" }]);
+      }
+      if (path === "/api/session/active") return Response.json({ data: {} });
+      if (path === "/api/shell") return Response.json({ data: shells });
+      if (path.startsWith("/api/shell/") && request.method === "DELETE") {
+        removed.push(path);
+        return new Response(null, { status: 204 });
+      }
+      if (path === "/api/permission/request" || path === "/api/form") {
+        return Response.json({ location: { directory: "/repo" }, data: [] });
+      }
+      if (path === "/api/session/ses_owner") {
+        return Response.json({
+          data: {
+            id: "ses_owner",
+            projectID: "p",
+            location: { directory: "/repo" },
+            title: "Shell owner",
+            outcome: "succeeded",
+            time: { created: 1, updated: 100, busy: 10, idle: 100 },
+          },
+        });
+      }
+      if (path.endsWith("/message")) {
+        return Response.json({
+          data: [{
+            id: "msg_idle",
+            type: "idle",
+            outcome: "succeeded",
+            time: { created: 100 },
+          }],
+          cursor: {},
+        });
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(
+                  'data: {"type":"server.connected","data":{}}\n\n',
+                ),
+              );
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  const process = {
+    run() {
+      entered.resolve();
+      return release.promise.then(() => ({ handle: "probe" }));
+    },
+    output() {
+      return Promise.resolve({
+        stdout: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(JSON.stringify({
+              sh_dead: { process: { exists: false } },
+              sh_stalled: {
+                process: { exists: true },
+                file: { exists: true, size: 1, mtimeMs: now - 900_000 },
+              },
+            })));
+            controller.close();
+          },
+        }),
+        stderr: new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.close();
+          },
+        }),
+      });
+    },
+    wait() {
+      return Promise.resolve({ code: 0 });
+    },
+  } as unknown as Process;
+  const serviceFile = root + "/service.json", settings = cfg();
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.5.1",
+      pid: 42,
+    }),
+  );
+  const host = hostedFixture(registration, {
+    serviceFile,
+    harness: settings.harness,
+    messages: settings.messages,
+    activityReviewMs: 60_000,
+  }, {
+    environment: { id: "managed", epoch: 1, facets: { process } },
+  }, testPublication(settings.messages));
+  try {
+    await host.core.start({
+      retainedSessions: ["opcv2-ses_owner"],
+      connection() {},
+      indexReset() {},
+      indexRemove() {},
+      content() {},
+      invalidate() {},
+      bootstrapComplete() {},
+      indexUpsert(row) {
+        rows.push(row);
+      },
+    });
+    await entered.promise;
+    assertEquals(rows.at(-1)?.activity?.work?.keys.includes("sh_dead"), true);
+    release.resolve();
+    const final = await waitFor(
+      () => rows.at(-1),
+      (row) =>
+        row?.activity?.work?.terminalShells?.includes("sh_dead") === true &&
+        row.activity.work.items?.some((item) =>
+            item.stalledSince !== undefined
+          ) === true,
+    );
+    assertEquals(removed, ["/api/shell/sh_dead"]);
+    assertEquals(
+      final?.activity?.work?.items?.filter((item) => item.kind === "shell"),
+      [{
+        id: "sh_stalled",
+        kind: "shell",
+        label: "Shell",
+        title: "python3 stalled.py",
+        command: "python3 stalled.py",
+        startedAt: now - 1_000_000,
+        stalledSince: now - 900_000,
+      }],
+    );
+  } finally {
+    release.resolve();
     await host.core.stop();
     await server.shutdown();
   }

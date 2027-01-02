@@ -1721,6 +1721,8 @@ test("D79: shell-only work supplies its live clock to its checkout, project and 
     label: "Shell",
     title: "A",
     startedAt: 10,
+    command: "python3 job.py",
+    stalledSince: 50,
   } as const;
   const newest = { ...oldest, id: "shell-b", startedAt: 30 };
   const execution = {
@@ -1752,6 +1754,24 @@ test("D79: shell-only work supplies its live clock to its checkout, project and 
   assertEquals(o.get(base.id)?.state, "working");
   assertEquals(o.get(base.id)?.evidence?.nativeRun, undefined);
   assertEquals(o.get(base.id)?.evidence?.run, undefined);
+  assertEquals(o.get(base.id)?.shells?.items, [
+    {
+      id: oldest.id,
+      label: oldest.label,
+      title: oldest.title,
+      startedAt: oldest.startedAt,
+      command: oldest.command,
+      stalledSince: oldest.stalledSince,
+    },
+    {
+      id: newest.id,
+      label: newest.label,
+      title: newest.title,
+      startedAt: newest.startedAt,
+      command: newest.command,
+      stalledSince: newest.stalledSince,
+    },
+  ]);
   assertEquals(o.get(helper.id)?.state, "none");
   assertEquals(starts(), [10, 10, 10]);
   update([oldest.id, execution.id, newest.id]);

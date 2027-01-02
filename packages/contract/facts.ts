@@ -80,6 +80,8 @@ export interface WorkEvidenceFact {
     label: string;
     title: string;
     startedAt?: number;
+    command?: string;
+    stalledSince?: number;
   }[];
 }
 

@@ -9,6 +9,12 @@ import {
 } from "./client.ts";
 import { opencodeV2SessionID as ids } from "./ids.ts";
 import { interrupt } from "./interrupt.ts";
+import {
+  evaluateShellProcessLiveness,
+  evaluateShellStall,
+  shellCommandPreview,
+  type ShellEnvironmentProbe,
+} from "./shell-liveness.ts";
 import { runBoundedConcurrency } from "./startup-chunks.ts";
 import type { V2Event } from "./stream.ts";
 
@@ -66,6 +72,10 @@ export interface RunningShell {
   location: Location;
   started: number;
   title?: string;
+  pid?: number;
+  file?: string;
+  command?: string;
+  stalledSince?: number;
 }
 
 function missingShell(): OperationFailure {
@@ -81,6 +91,11 @@ export class V2Shells {
   #running = new Map<string, RunningShell>();
   #bySession = new Map<string, Map<string, RunningShell>>();
   #ended = new Map<string, Set<string>>();
+  #progress = new Map<string, {
+    size?: number;
+    mtimeMs?: number;
+    lastProgressAt: number;
+  }>();
   #observeEnd(sessionID: string, id: string): void {
     const ended = this.#ended.get(sessionID) ?? new Set<string>();
     ended.add(id);
@@ -96,6 +111,7 @@ export class V2Shells {
     rows.set(shell.id, shell);
   }
   #remove(id: string): void {
+    this.#progress.delete(id);
     const shell = this.#running.get(id);
     if (!shell) return;
     this.#running.delete(id);
@@ -120,6 +136,8 @@ export class V2Shells {
     label: string;
     title: string;
     startedAt: number;
+    command?: string;
+    stalledSince?: number;
   }[] {
     return [...(this.#bySession.get(sessionID)?.values() ?? [])]
       .map((shell) => ({
@@ -128,12 +146,17 @@ export class V2Shells {
         label: "Shell",
         title: shell.title ?? "Shell",
         startedAt: shell.started,
+        ...(shell.command === undefined ? {} : { command: shell.command }),
+        ...(shell.stalledSince === undefined
+          ? {}
+          : { stalledSince: shell.stalledSince }),
       }));
   }
   clear(): void {
     this.#running.clear();
     this.#bySession.clear();
     this.#ended.clear();
+    this.#progress.clear();
   }
   retire(sessionID: string): void {
     for (const id of this.keys(sessionID)) this.#remove(id);
@@ -168,8 +191,18 @@ export class V2Shells {
     return perLocation.flat();
   }
   replace(rows: readonly RunningShell[]): void {
+    const progress = new Map(this.#progress);
+    const stalled = new Map(
+      [...this.#running.values()].map((
+        shell,
+      ) => [shell.id, shell.stalledSince]),
+    );
     this.clear();
-    for (const shell of rows) this.#add(shell);
+    for (const shell of rows) {
+      this.#add({ ...shell, stalledSince: stalled.get(shell.id) });
+      const previous = progress.get(shell.id);
+      if (previous) this.#progress.set(shell.id, previous);
+    }
   }
   /** Review previously observed shells without waking historical locations. */
   async reconcile(
@@ -177,6 +210,13 @@ export class V2Shells {
     signal: AbortSignal,
     current: () => boolean,
     lane: Parameters<V2Client["read"]>[2] = "activity",
+    options?: {
+      probe: ShellEnvironmentProbe;
+      service: V2Client["service"];
+      sessionRunning(sessionID: string): boolean;
+      now?: number;
+      thresholdMs?: number;
+    },
   ): Promise<Set<string>> {
     const captured = [...this.#running.values()];
     const locations = new Map(captured.map((shell) => [
@@ -198,6 +238,71 @@ export class V2Shells {
       this.#remove(shell.id);
       dirty.add(shell.sessionID);
     }
+    if (!options) return dirty;
+    const remaining = [...this.#running.values()];
+    const probed = await options.probe(remaining, options.service, signal);
+    const now = options.now ?? Date.now();
+    for (const shell of remaining) {
+      if (!current() || signal.aborted) return dirty;
+      if (this.#running.get(shell.id) !== shell) continue;
+      const result = probed.get(shell.id);
+      if (
+        evaluateShellProcessLiveness(result?.process, shell.started) === "dead"
+      ) {
+        await client.boundedEffect(
+          async (api) => {
+            await api.shell.remove({ id: shell.id, location: shell.location });
+            return true;
+          },
+          5_000,
+          { signal, beforeEffect: () => Promise.resolve() },
+        ).catch(() => false);
+        if (!current() || signal.aborted) return dirty;
+        if (this.#running.get(shell.id) !== shell) continue;
+        this.#observeEnd(shell.sessionID, shell.id);
+        this.#remove(shell.id);
+        dirty.add(shell.sessionID);
+        continue;
+      }
+      if (
+        options.sessionRunning(shell.sessionID) &&
+        shell.stalledSince !== undefined
+      ) {
+        shell.stalledSince = undefined;
+        dirty.add(shell.sessionID);
+      }
+      const file = result?.file;
+      if (!file?.exists) continue;
+      let progress = this.#progress.get(shell.id);
+      if (!progress) {
+        progress = {
+          size: file.size,
+          mtimeMs: file.mtimeMs,
+          lastProgressAt:
+            file.mtimeMs !== undefined && Number.isFinite(file.mtimeMs)
+              ? Math.min(file.mtimeMs, now)
+              : now,
+        };
+        this.#progress.set(shell.id, progress);
+      } else if (
+        progress.size !== file.size || progress.mtimeMs !== file.mtimeMs
+      ) {
+        progress.size = file.size;
+        progress.mtimeMs = file.mtimeMs;
+        progress.lastProgressAt = now;
+      }
+      const stalledSince = evaluateShellStall({
+        sessionRunning: options.sessionRunning(shell.sessionID),
+        fileExists: file.exists,
+        lastProgressAt: progress.lastProgressAt,
+        now,
+        thresholdMs: options.thresholdMs,
+      });
+      if (shell.stalledSince !== stalledSince) {
+        shell.stalledSince = stalledSince;
+        dirty.add(shell.sessionID);
+      }
+    }
     return dirty;
   }
   #map(info: Info, location: Location): RunningShell | undefined {
@@ -211,6 +316,9 @@ export class V2Shells {
       sessionID,
       location,
       started: info.time.started,
+      pid: info.pid,
+      file: info.file,
+      command: shellCommandPreview(info.command),
       title: typeof info.metadata.description === "string"
         ? info.metadata.description
         : info.command,
