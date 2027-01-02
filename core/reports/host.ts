@@ -14,6 +14,7 @@ import type {
   ReaderReadInput,
   Registration,
   ReportPort,
+  RequestFact,
   SessionFact,
   SessionID,
   SessionIdentitiesInput,
@@ -47,6 +48,7 @@ import {
   type ModelCatalog,
   type OperationContext,
   OperationFailure,
+  type PermissionRequest,
   type PromptBlocked,
   type PromptInput,
   promptPost,
@@ -63,6 +65,7 @@ import {
   messageFactToMessage,
   type ReportBridge,
   type ReportBridgeOptions,
+  requestFactToOp,
   sessionFactToMetadata,
 } from "./bridge.ts";
 import {
@@ -119,6 +122,18 @@ import {
 } from "./instance-storage.ts";
 
 type HostedContextPorts = Pick<Context, "storage" | "catalogSnapshots">;
+
+/** Convert live contract permission facts without filtering through retained views. */
+export function permissionFactsToRequests(
+  session: SessionID,
+  items: readonly RequestFact[],
+  now: number,
+): PermissionRequest[] {
+  return items.flatMap(function permission(fact) {
+    const op = requestFactToOp(fact.ownerSessionID ?? session, fact, now);
+    return op?.op === "permission.upsert" ? [omitUndefined(op.request)] : [];
+  });
+}
 
 export interface ContractHostOptions {
   adapterStorage?(): Storage;
@@ -2355,6 +2370,66 @@ export function hostContractAdapter(
               },
             );
           },
+          ...(permissions.current && declared("permissions.current") && {
+            async currentPermissions(id: string, signal?: AbortSignal) {
+              signal?.throwIfAborted();
+              const owner = bridge;
+              if (
+                !owner || life.signal.aborted ||
+                !isDeclared("permissions.current")
+              ) {
+                throw new OperationFailure(
+                  "unavailable",
+                  "native.unavailable",
+                  undefined,
+                  { reason: "The native permission inventory is unavailable." },
+                );
+              }
+              const session = id as SessionID;
+              const owned = signal
+                ? AbortSignal.any([life.signal, signal])
+                : life.signal;
+              const { token } = owner.markRequests({
+                session,
+                kind: "permission",
+              });
+              let items: readonly RequestFact[];
+              try {
+                ({ items } = await contractResult(
+                  permissions.current!({ id: session }, call(owned)),
+                ));
+              } catch (error) {
+                if (
+                  !signal?.aborted && (life.signal.aborted || bridge !== owner)
+                ) {
+                  throw new OperationFailure(
+                    "unavailable",
+                    "native.unavailable",
+                    error,
+                    {
+                      reason: "The native permission inventory is unavailable.",
+                    },
+                  );
+                }
+                throw error;
+              }
+              signal?.throwIfAborted();
+              if (!bridge || bridge !== owner || life.signal.aborted) {
+                throw new OperationFailure(
+                  "unavailable",
+                  "native.unavailable",
+                  undefined,
+                  { reason: "The native permission inventory is unavailable." },
+                );
+              }
+              owner.applyPulledRequests({ session, token, items: [...items] });
+              return permissionFactsToRequests(
+                session,
+                items,
+                bridgeDeps.now(),
+              );
+            },
+          }),
           async replyPermission(input, operation, verifySettlement) {
             const { requestID, optionId, message: note, sessionID } = input;
             await contractResult(

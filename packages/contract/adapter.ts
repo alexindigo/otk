@@ -371,6 +371,11 @@ export interface PermissionsCapability {
     input: PermissionsListInput,
     call: Call,
   ): Promise<PermissionsListResult>;
+  /** Authoritative live native permission inventory, never a retained cache. */
+  current?(
+    input: PermissionsListInput,
+    call: Call,
+  ): Promise<PermissionsListResult>;
   reply?(
     input: PermissionReplyInput,
     call: Call,

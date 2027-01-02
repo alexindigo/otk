@@ -678,8 +678,9 @@ export class OpencodeV2ServerAdapter implements Adapter {
     const readPendingClient = () => this.stream.readClient;
     this.pending = new V2Pending(
       () => this.stream.client,
-      function directRequestOnly() {
-        return undefined;
+      (id) => {
+        const directory = this.#cache.directory(id);
+        return directory ? { directory } : undefined;
       },
       this.#reportPending.bind(this),
       // Inventory-first requests keep their facts for a later outcome.
