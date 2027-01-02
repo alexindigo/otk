@@ -175,6 +175,113 @@ type PreparationPhase =
 type Preparation<T> = Generator<PreparationPhase, T, void>;
 const preparationRows = 128;
 export const seedPreparationBudgetMs = 4;
+
+export type IdentityPreparationPriority = "foreground" | "background";
+
+type PreparationQueueEntry = {
+  readonly run: () => Promise<void> | void;
+};
+
+/** Pick the next queued preparation task, always preferring foreground over
+ * background while preserving FIFO order within each lane. */
+export function dequeuePreparationEntry<T>(
+  foreground: T[],
+  background: T[],
+): T | undefined {
+  if (foreground.length > 0) return foreground.shift();
+  if (background.length > 0) return background.shift();
+  return undefined;
+}
+
+/** Exclusive priority-ordered async queue for multi-turn identity preparations
+ * and commits. Foreground work (native seeds) runs ahead of queued background
+ * work (Git evidence batches) without overlapping `#generation` mutations. */
+export class IdentityPreparationQueue {
+  #foreground: PreparationQueueEntry[] = [];
+  #background: PreparationQueueEntry[] = [];
+  #scheduled = false;
+  #active = false;
+
+  get active(): boolean {
+    return this.#active;
+  }
+
+  get pendingForeground(): number {
+    return this.#foreground.length;
+  }
+
+  get pendingBackground(): number {
+    return this.#background.length;
+  }
+
+  enqueue<T>(
+    priority: IdentityPreparationPriority,
+    work: () => Promise<T>,
+    current?: () => boolean,
+  ): Promise<T | undefined> {
+    if (current) {
+      try {
+        if (!current()) return Promise.resolve(undefined);
+      } catch (error) {
+        return Promise.reject(error);
+      }
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
+    const entry: PreparationQueueEntry = {
+      run: () => {
+        try {
+          if (current && !current()) {
+            resolve(undefined);
+            return;
+          }
+          return work().then(
+            (value) => resolve(value),
+            (error) => reject(error),
+          );
+        } catch (error) {
+          reject(error);
+          return;
+        }
+      },
+    };
+    if (priority === "foreground") {
+      this.#foreground.push(entry);
+    } else {
+      this.#background.push(entry);
+    }
+    this.#schedule();
+    return promise;
+  }
+
+  #schedule(): void {
+    if (this.#scheduled || this.#active) return;
+    this.#scheduled = true;
+    void Promise.resolve().then(() => this.#drain());
+  }
+
+  async #drain(): Promise<void> {
+    this.#scheduled = false;
+    if (this.#active) return;
+    this.#active = true;
+    try {
+      for (;;) {
+        const entry = dequeuePreparationEntry(
+          this.#foreground,
+          this.#background,
+        );
+        if (!entry) break;
+        const pending = entry.run();
+        if (pending) await pending;
+      }
+    } finally {
+      this.#active = false;
+      if (this.#foreground.length > 0 || this.#background.length > 0) {
+        this.#schedule();
+      }
+    }
+  }
+}
+
 export type PreparedProjectTopology = Pick<
   ProjectIdentity,
   | "leaf"
@@ -374,6 +481,7 @@ export class ProjectIdentity {
   #listeners = new Set<(directories: ReadonlySet<string>) => void>();
   #pendingChanges?: Set<string>;
   #preparedLearn = new WeakMap<PreparedProjectIdentityLearn, LearnCandidate>();
+  #preparationQueue = new IdentityPreparationQueue();
   #repoInventories = new Map<
     string,
     { canonicalRoot: string; inventory: InventoryRows | undefined }
@@ -558,6 +666,18 @@ export class ProjectIdentity {
     return this.#saveAcceptance(
       finishPreparation(this.#prepareLearn(seeds, instance)),
     );
+  }
+
+  /** Serialize multi-turn preparation and commit transactions against this
+   * identity owner so concurrent sliced producers never abort each other's
+   * generation in a livelock. Foreground work runs ahead of queued background
+   * work. */
+  serializePreparation<T>(
+    priority: IdentityPreparationPriority,
+    work: () => Promise<T>,
+    current?: () => boolean,
+  ): Promise<T | undefined> {
+    return this.#preparationQueue.enqueue(priority, work, current);
   }
 
   /** Prepare only; seeds must remain immutable while this computation is suspended. */

@@ -552,3 +552,48 @@ Deno.test("flushBatch failure on size-triggered and tail flushes reports diagnos
     await Deno.remove(root, { recursive: true });
   }
 });
+
+Deno.test("flushBatch breaks and marks entries unavailable instead of spinning when reconcileEvidenceBatch returns undefined while items remain fresh", async () => {
+  const root = await Deno.makeTempDir();
+  const dirs = [
+    `${root}/missing/a`,
+    `${root}/missing/b`,
+    `${root}/missing/c`,
+  ];
+  let calls = 0;
+  const settled = Promise.withResolvers<void>();
+  const owner = new ProjectEvidenceReconciler(
+    {
+      evidenceRequest: (directory) => ({ directory }),
+      reconcileEvidence: () => ({ repos: new Set(), directories: new Set() }),
+      reconcileEvidenceBatch: (_batch, current) => {
+        calls++;
+        assertEquals(current?.(), true);
+        return undefined;
+      },
+    },
+    (input) =>
+      Promise.resolve({
+        directory: input.directory,
+        directoryPresent: false,
+        repository: null,
+      }),
+    () => {},
+    () => settled.resolve(),
+  );
+  try {
+    owner.roster(dirs);
+    await settled.promise;
+    assertEquals(
+      calls,
+      1,
+      `expected exactly 1 reconcileEvidenceBatch call without spinning, got ${calls}`,
+    );
+    for (const dir of dirs) {
+      assertEquals(owner.state(dir), "unavailable");
+    }
+  } finally {
+    await owner.close();
+    await Deno.remove(root, { recursive: true });
+  }
+});

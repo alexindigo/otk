@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals, assertThrows } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import { projectTree } from "@otk/client";
 import type { ProjectSeed } from "@otk/harness";
 import { projectTopologyGroup } from "@otk/protocol";
 import { Checkouts, checkoutsMigrations, OtkDb } from "@otk/store";
 import {
   affectsRemoteGroupAnchor,
+  dequeuePreparationEntry,
   dotPrefixRosterCandidates,
   durableRecordForSave,
+  type IdentityPreparationPriority,
+  IdentityPreparationQueue,
   type IdentityRecord,
   isAvailabilityOnlyRecordChange,
   needsDurableRecordSave,
@@ -1740,4 +1743,239 @@ test("cold-start persistence preserves persisted availability, skips redundant S
   } finally {
     await db.close();
   }
+});
+
+test("dequeuePreparationEntry prefers foreground over background with FIFO order per lane", () => {
+  const foreground = ["fg-1", "fg-2"];
+  const background = ["bg-1", "bg-2"];
+
+  assertEquals(dequeuePreparationEntry(foreground, background), "fg-1");
+  assertEquals(dequeuePreparationEntry(foreground, background), "fg-2");
+  assertEquals(dequeuePreparationEntry(foreground, background), "bg-1");
+  assertEquals(dequeuePreparationEntry(foreground, background), "bg-2");
+  assertEquals(dequeuePreparationEntry(foreground, background), undefined);
+});
+
+test("IdentityPreparationQueue enforces mutual exclusion, foreground priority, same-tick coalescing, cancellation, and error isolation", async () => {
+  // 1. Same-tick coalescing: background then foreground while idle runs foreground first.
+  const queue = new IdentityPreparationQueue();
+  const sameTickOrder: string[] = [];
+  const priorities: IdentityPreparationPriority[] = [
+    "background",
+    "foreground",
+  ];
+  const bgSameTick = queue.enqueue(priorities[0], () => {
+    sameTickOrder.push("bg-same-tick");
+    return Promise.resolve("bg");
+  });
+  const fgSameTick = queue.enqueue(priorities[1], () => {
+    sameTickOrder.push("fg-same-tick");
+    return Promise.resolve("fg");
+  });
+  assertEquals(queue.pendingForeground, 1);
+  assertEquals(queue.pendingBackground, 1);
+  assertEquals(await Promise.all([bgSameTick, fgSameTick]), ["bg", "fg"]);
+  assertEquals(sameTickOrder, ["fg-same-tick", "bg-same-tick"]);
+  assertEquals(queue.active, false);
+
+  // 2. Mutual exclusion + priority ordering while a background task is active.
+  const order: string[] = [];
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const bg1Started = Promise.withResolvers<void>();
+  const releaseBg1 = Promise.withResolvers<void>();
+  const bg1 = queue.enqueue("background", async () => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    order.push("bg-1-start");
+    bg1Started.resolve();
+    await releaseBg1.promise;
+    order.push("bg-1-end");
+    inFlight--;
+    return 1;
+  });
+  await bg1Started.promise;
+  assertEquals(queue.active, true);
+
+  let cancelledWhileQueued = true;
+  const bg2 = queue.enqueue("background", async () => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    order.push("bg-2");
+    await Promise.resolve();
+    inFlight--;
+    return 2;
+  });
+  const bgCancelled = queue.enqueue(
+    "background",
+    () => {
+      order.push("bg-cancelled");
+      return Promise.resolve(99);
+    },
+    () => cancelledWhileQueued,
+  );
+  const fg1 = queue.enqueue("foreground", async () => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    order.push("fg-1");
+    await Promise.resolve();
+    inFlight--;
+    return 3;
+  });
+  const fg2 = queue.enqueue("foreground", async () => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    order.push("fg-2");
+    await Promise.resolve();
+    inFlight--;
+    return 4;
+  });
+  const bg3 = queue.enqueue("background", async () => {
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    order.push("bg-3");
+    await Promise.resolve();
+    inFlight--;
+    return 5;
+  });
+  // Already-cancelled before enqueue resolves undefined immediately without running.
+  let immediateRan = false;
+  const immediateCancelled = await queue.enqueue(
+    "foreground",
+    () => {
+      immediateRan = true;
+      return Promise.resolve(100);
+    },
+    () => false,
+  );
+  assertEquals(immediateCancelled, undefined);
+  assertEquals(immediateRan, false);
+
+  // Cancel queued background entry before dequeue.
+  cancelledWhileQueued = false;
+  assertEquals(queue.pendingForeground, 2);
+  assertEquals(queue.pendingBackground, 3);
+
+  releaseBg1.resolve();
+  assertEquals(await Promise.all([bg1, bg2, bgCancelled, fg1, fg2, bg3]), [
+    1,
+    2,
+    undefined,
+    3,
+    4,
+    5,
+  ]);
+  assertEquals(maxInFlight, 1);
+  assertEquals(order, [
+    "bg-1-start",
+    "bg-1-end",
+    "fg-1",
+    "fg-2",
+    "bg-2",
+    "bg-3",
+  ]);
+  assertEquals(queue.active, false);
+
+  // 3. Error isolation: throwing current() at enqueue, throwing current() at
+  // dequeue, synchronous throw in work(), and async rejection in work() never
+  // wedge subsequent entries.
+  await assertRejects(
+    () =>
+      queue.enqueue(
+        "foreground",
+        () => Promise.resolve("never"),
+        () => {
+          throw new Error("enqueue current boom");
+        },
+      ),
+    Error,
+    "enqueue current boom",
+  );
+
+  const gate = Promise.withResolvers<void>();
+  const holderStarted = Promise.withResolvers<void>();
+  const holder = queue.enqueue("background", async () => {
+    holderStarted.resolve();
+    await gate.promise;
+    return "held";
+  });
+  await holderStarted.promise;
+
+  let failOnDequeue = false;
+  const dequeueCurrentErr = queue.enqueue(
+    "foreground",
+    () => Promise.resolve("never"),
+    () => {
+      if (failOnDequeue) throw new Error("dequeue current boom");
+      return true;
+    },
+  );
+  failOnDequeue = true;
+
+  const workReject = queue.enqueue(
+    "foreground",
+    () => Promise.reject(new Error("async work boom")),
+  );
+  const workSyncThrow = queue.enqueue("background", () => {
+    throw new Error("sync work boom");
+  });
+  const afterErrorsFg = queue.enqueue(
+    "foreground",
+    () => Promise.resolve("fg-ok"),
+  );
+  const afterErrorsBg = queue.enqueue(
+    "background",
+    () => Promise.resolve("bg-ok"),
+  );
+
+  gate.resolve();
+  assertEquals(await holder, "held");
+  await assertRejects(() => dequeueCurrentErr, Error, "dequeue current boom");
+  await assertRejects(() => workReject, Error, "async work boom");
+  await assertRejects(() => workSyncThrow, Error, "sync work boom");
+  assertEquals(await afterErrorsFg, "fg-ok");
+  assertEquals(await afterErrorsBg, "bg-ok");
+  assertEquals(queue.active, false);
+});
+
+test("ProjectIdentity.serializePreparation shares one priority-ordered queue per owner", async () => {
+  const identity = new ProjectIdentity();
+  const order: string[] = [];
+  const bg1Started = Promise.withResolvers<void>();
+  const releaseBg1 = Promise.withResolvers<void>();
+
+  const bg1 = identity.serializePreparation("background", async () => {
+    order.push("bg-1-start");
+    bg1Started.resolve();
+    await releaseBg1.promise;
+    order.push("bg-1-end");
+    return "bg-1";
+  });
+  await bg1Started.promise;
+
+  const bg2 = identity.serializePreparation("background", () => {
+    order.push("bg-2");
+    return Promise.resolve("bg-2");
+  });
+  const fg = identity.serializePreparation("foreground", () => {
+    order.push("fg");
+    return Promise.resolve("fg");
+  });
+  const skipped = identity.serializePreparation(
+    "foreground",
+    () => {
+      order.push("skipped");
+      return Promise.resolve("skipped");
+    },
+    () => false,
+  );
+
+  releaseBg1.resolve();
+  assertEquals(await Promise.all([bg1, bg2, fg, skipped]), [
+    "bg-1",
+    "bg-2",
+    "fg",
+    undefined,
+  ]);
+  assertEquals(order, ["bg-1-start", "bg-1-end", "fg", "bg-2"]);
 });

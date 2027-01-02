@@ -1322,36 +1322,43 @@ export class InboxFeature implements FrameSource {
         batch: readonly ProjectEvidence[],
         current = () => true,
       ): Promise<IdentityChange | undefined> => {
-        while (current()) {
-          const plan = await identityOwner.prepareEvidenceBatch(batch, {
-            current,
-          });
-          if (!plan) {
-            if (!current()) return undefined;
-            continue;
-          }
-          const change = await runServingTurn(() => {
-            if (!current() || !identityOwner.isPreparedLearnCurrent(plan)) {
-              return undefined;
-            }
-            let applied!: IdentityChange;
-            applyingEvidence++;
-            try {
-              this.states.publicationPacket(() => {
-                applied = identityOwner.finishPreparedLearn(plan);
-                for (const entry of this.summaries.evidence(applied)) {
-                  this.index.hierarchy.entry(entry);
-                  this.#observe(entry);
-                }
-                if (applied.directories.size && !applied.availabilityOnly) {
-                  this.index.hierarchy.invalidate();
-                }
+        const active = () => !this.#closed && current();
+        while (active()) {
+          const change = await identityOwner.serializePreparation(
+            "background",
+            async () => {
+              if (!active()) return undefined;
+              const plan = await identityOwner.prepareEvidenceBatch(batch, {
+                current: active,
               });
-            } finally {
-              applyingEvidence--;
-            }
-            return applied;
-          });
+              if (!plan || !identityOwner.isPreparedLearnCurrent(plan)) {
+                return undefined;
+              }
+              return await runServingTurn(() => {
+                if (!active() || !identityOwner.isPreparedLearnCurrent(plan)) {
+                  return undefined;
+                }
+                let applied!: IdentityChange;
+                applyingEvidence++;
+                try {
+                  this.states.publicationPacket(() => {
+                    applied = identityOwner.finishPreparedLearn(plan);
+                    for (const entry of this.summaries.evidence(applied)) {
+                      this.index.hierarchy.entry(entry);
+                      this.#observe(entry);
+                    }
+                    if (applied.directories.size && !applied.availabilityOnly) {
+                      this.index.hierarchy.invalidate();
+                    }
+                  });
+                } finally {
+                  applyingEvidence--;
+                }
+                return applied;
+              });
+            },
+            active,
+          );
           if (change) return change;
         }
         return undefined;

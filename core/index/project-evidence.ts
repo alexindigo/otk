@@ -268,6 +268,10 @@ export class ProjectEvidenceReconciler {
               snapCurrent,
             );
             if (applied !== undefined) break;
+            if (snapCurrent()) {
+              markUnavailable(fresh);
+              break;
+            }
           }
         } catch (cause) {
           if (!this.#closed) this.diagnostic(cause);

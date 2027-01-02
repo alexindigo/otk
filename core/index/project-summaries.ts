@@ -252,53 +252,56 @@ export class ProjectSummaries {
     );
   }
 
-  #seedQueue: Promise<void> = Promise.resolve();
   #installingSeed?: string;
   // Accepted identity and contributor updates survive cancellation.
   // An interrupted producer leaves their unfinished projection for the next
   // inventory; it must not replay the cancelled producer's remaining inputs.
   #pendingSeedProjection?: PendingSeedProjection;
 
-  /** Scope work to the producer's lifetime. Serialize concurrent calls so they
-   * do not race and invalidate each other; retry only on a real external change. */
-  seedNative(
+  /** Scope work to the producer's lifetime. Serialize on the shared identity
+   * preparation queue with foreground priority so background evidence batches
+   * cannot abort native seed preparation or projection; retry only on a real
+   * synchronous external mutation. */
+  async seedNative(
     values: readonly ProjectSeed[],
     instance: string,
     current: () => boolean,
     publishHierarchy: (entries: readonly IndexMetadata[]) => void,
     section?: SectionObserver,
   ): Promise<void> {
-    const run = async (): Promise<void> => {
-      while (current()) {
-        const plan = await this.identity.prepareLearn(values, instance, {
-          current,
-          startSlice: section &&
-            (() => beginSeedSlice(section, "prepare", seedPreparationBudgetMs)),
-        });
-        if (!plan || !this.identity.isPreparedLearnCurrent(plan)) continue;
-        const accepted = await runServingTurn(() => {
-          if (!current() || !this.identity.isPreparedLearnCurrent(plan)) {
-            return;
-          }
-          const epoch = this.#mutationEpoch;
-          const change = this.identity.finishPreparedLearn(plan);
-          return { epoch, change };
-        });
-        if (!accepted) continue;
-        await this.#publishNativeSeeds(
-          values,
-          instance,
-          accepted,
-          current,
-          publishHierarchy,
-          section,
-        );
-        return;
-      }
-    };
-    const next = this.#seedQueue.then(run, run);
-    this.#seedQueue = next.catch(() => {});
-    return next;
+    await this.identity.serializePreparation(
+      "foreground",
+      async () => {
+        while (current()) {
+          const plan = await this.identity.prepareLearn(values, instance, {
+            current,
+            startSlice: section &&
+              (() =>
+                beginSeedSlice(section, "prepare", seedPreparationBudgetMs)),
+          });
+          if (!plan || !this.identity.isPreparedLearnCurrent(plan)) continue;
+          const accepted = await runServingTurn(() => {
+            if (!current() || !this.identity.isPreparedLearnCurrent(plan)) {
+              return;
+            }
+            const epoch = this.#mutationEpoch;
+            const change = this.identity.finishPreparedLearn(plan);
+            return { epoch, change };
+          });
+          if (!accepted) continue;
+          await this.#publishNativeSeeds(
+            values,
+            instance,
+            accepted,
+            current,
+            publishHierarchy,
+            section,
+          );
+          return;
+        }
+      },
+      current,
+    );
   }
 
   async #publishNativeSeeds(
