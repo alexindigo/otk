@@ -3,7 +3,11 @@ import { tooltip } from "./tooltip.ts";
 import { randomID } from "@otk/protocol";
 import "./SessionView.css" with { type: "text" };
 import ScrollRegion from "./ScrollRegion.tsx";
-import { isCancellation, isRealPrompt } from "@otk/protocol";
+import {
+  isAssistantTerminal,
+  isCancellation,
+  isRealPrompt,
+} from "@otk/protocol";
 import {
   createEffect,
   createMemo,
@@ -40,8 +44,12 @@ import {
   turnPathRowConnectionsByKey,
 } from "./turn-path.ts";
 import {
+  activeTurnKey,
+  createSessionActivityCut,
   overlayTurnPathCollapse,
+  projectTurnActivity,
   resolveTranscriptAnchor,
+  type SessionActivityCut,
   silentTurnFoldRowKeys,
   turnPathRevealOwner,
   visibleTurnPathKeys,
@@ -201,6 +209,7 @@ export default function SessionView(props: {
   branchHistory?: import("@otk/client").BranchHistory;
   strip?: import("@otk/client").RevertStrip;
   busy: boolean;
+  activityCut?: SessionActivityCut;
   resumingQueue?: boolean;
   onOlder(): Promise<void>;
   onDraft(value: DraftChange): Draft;
@@ -262,14 +271,25 @@ export default function SessionView(props: {
   // The selected facade can release its resource before this view and its
   // commands unmount. Keep the compatibility projection valid independently.
   const fallbackProjection = createTranscriptProjection();
+  const cut = () =>
+    props.activityCut ??
+      createSessionActivityCut(undefined, undefined, props.busy);
   const fallback = createMemo(() => {
     fallbackProjection.reset(props.messages ?? []);
-    fallbackProjection.busy(props.busy);
+    fallbackProjection.busy(cut().ownExecution.active);
     return fallbackProjection.state;
   });
   const interaction = props.transcript?.interaction ??
     createTranscriptInteraction();
   const projection = () => props.transcript?.state ?? fallback();
+  const liveReplyKey = createMemo(() =>
+    activeTurnKey(
+      cut(),
+      projection().replyIDs,
+      projection().repliesByID,
+      projection().queuedIDs,
+    )
+  );
   const messageIDs = createMemo(() => new Set(projection().messageIDs));
   const hasRecord = (id: string) => messageIDs().has(id);
   const rollbackState = () => rollbackPresentation().recordState;
@@ -295,12 +315,14 @@ export default function SessionView(props: {
   };
   // One in-flow progress per active turn: an unfinished reply owns it;
   // otherwise the turn's newest active native record does.
-  const progressRecord = createMemo(() => activeProgressRecord(projection()));
+  const progressRecord = createMemo(() =>
+    cut().ownExecution.active ? activeProgressRecord(projection()) : undefined
+  );
   const tailNewer = createMemo(() =>
     tailNewerPresentation({
       newerMessages: props.transcript?.state.newerMessages,
       messageCount: count(),
-      liveStreaming: progressRecord() !== undefined,
+      liveStreaming: cut().ownExecution.active,
       hasPageError: !!(failures().emptyPage || failures().earlierPage),
     })
   );
@@ -442,6 +464,10 @@ export default function SessionView(props: {
     const state = liveState();
     const staged = revertKey();
     return overlayTurnPathCollapse(projection().turnPathCollapse, {
+      authoritativeActivity: {
+        state: cut().ownExecution.state,
+        liveReplyKey: liveReplyKey(),
+      },
       recovery: state?.content.recovering?.length || state?.recovering.length
         ? (reply) => !!recovery(reply)
         : undefined,
@@ -589,6 +615,8 @@ export default function SessionView(props: {
                   projectIntervalStops(
                     group(),
                     projection().repliesByID,
+                    undefined,
+                    cut().ownExecution.active,
                   )
                 );
                 const bookkeeping = createMemo(() =>
@@ -787,7 +815,8 @@ export default function SessionView(props: {
     showingLive() && props.connected &&
       !props.entry?.deleted &&
       props.transcript?.state.view !== "deleted" &&
-      !props.busy && !props.revert && !props.info?.parentID
+      cut().ownExecution.state === "settled" && !props.revert &&
+      !props.info?.parentID
       ? projection().queuedInboxIDs.size
       : 0;
   const noticed = () =>
@@ -957,9 +986,11 @@ export default function SessionView(props: {
   function replySliceWork(
     turn: string,
     segments: import("@otk/client").TranscriptReply["segments"],
+    isTailSlice?: boolean,
   ) {
     const target = workTarget(turn);
-    return target && props.work?.sliceRuns?.(target, turn, segments);
+    return target &&
+      props.work?.sliceRuns?.(target, turn, segments, isTailSlice);
   }
   const controls = new Map<string, MessageControl>();
   function bindMessageControls(
@@ -1055,6 +1086,7 @@ export default function SessionView(props: {
           (member, stop) => {
             if (member === key) intervalStop = stop;
           },
+          cut().ownExecution.active,
         );
         if (
           intervalStop && turnPathCollapse().compactedIntervals.has(recordOwner)
@@ -1124,7 +1156,7 @@ export default function SessionView(props: {
     },
   });
   let releaseHighlighting: (() => void) | undefined;
-  createEffect(() => props.busy, (busy) => {
+  createEffect(() => cut().ownExecution.active, (busy) => {
     if (busy) releaseHighlighting ||= highlightingScope();
     else {
       releaseHighlighting?.();
@@ -1717,6 +1749,31 @@ export default function SessionView(props: {
                                                           0}
                                                         fallback={
                                                           <Message
+                                                            turnActivity={projectTurnActivity(
+                                                              cut(),
+                                                              {
+                                                                isActiveTurn:
+                                                                  reply()
+                                                                      .key ===
+                                                                    liveReplyKey() ||
+                                                                  progressRecord() ===
+                                                                    message()
+                                                                      .id,
+                                                                isTailSlice:
+                                                                  isTailRun(),
+                                                                messageTerminal:
+                                                                  message()
+                                                                      .role !==
+                                                                    "assistant" ||
+                                                                  isAssistantTerminal(
+                                                                    message(),
+                                                                  ),
+                                                                hasActiveRecord:
+                                                                  progressRecord() ===
+                                                                    message()
+                                                                      .id,
+                                                              },
+                                                            )}
                                                             sidecarId={props
                                                               .sidecarId}
                                                             sessionTitle={props
@@ -1846,8 +1903,10 @@ export default function SessionView(props: {
                                                               .has(
                                                                 message().id,
                                                               )}
-                                                            sessionIdle={!props
-                                                              .busy}
+                                                            sessionIdle={cut()
+                                                              .ownExecution
+                                                              .state ===
+                                                              "settled"}
                                                             control={(
                                                               control,
                                                             ) =>
@@ -1861,14 +1920,22 @@ export default function SessionView(props: {
                                                         }
                                                       >
                                                         <QuestionTurnMessages
+                                                          activityCut={cut()}
+                                                          isActiveTurn={reply()
+                                                            .key ===
+                                                            liveReplyKey()}
                                                           turns={questionTurns()}
                                                           isTailRun={isTailRun()}
                                                           fullSegments={reply()
                                                             .segments}
-                                                          sliceWork={(turn) =>
+                                                          sliceWork={(
+                                                            turn,
+                                                            isTailSlice,
+                                                          ) =>
                                                             replySliceWork(
                                                               key,
                                                               turn.segments,
+                                                              isTailSlice,
                                                             )}
                                                           connectAbove={links()
                                                             .connectAbove}

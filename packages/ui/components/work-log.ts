@@ -136,6 +136,7 @@ interface RunInput {
   parts: readonly Part[];
   presentation: (part: Part) => PartPresentation;
   terminal: boolean;
+  turnLive?: boolean;
   segments?: TranscriptReply["segments"];
   retryEvidence?: TranscriptReply["retryEvidence"];
   runStatus?: TranscriptReply["runStatus"];
@@ -147,6 +148,7 @@ interface ModelInput {
   replyKeys: () => readonly string[];
   /** The transcript publication revision changes for a new or revised reply. */
   replyRevision?: () => number;
+  turnLive?: (key: string) => boolean;
   presentation: (part: Part) => PartPresentation;
   /** Change when preferences that affect the part presentation change. */
   presentationRevision?: () => unknown;
@@ -189,16 +191,17 @@ export function createWorkModel(
   sliceRuns(
     key: string,
     segments: TranscriptReply["segments"],
+    isTailSlice?: boolean,
   ): WorkRuns | undefined;
   turns(): string[];
 } {
   const cache = new WeakMap<
     TranscriptReply,
-    { revision: number; presentation: unknown; value: WorkRuns }
+    { revision: number; presentation: unknown; live: boolean; value: WorkRuns }
   >();
   const sliceCache = new WeakMap<
     TranscriptReply["segments"],
-    { revision: number; presentation: unknown; value: WorkRuns }
+    { revision: number; presentation: unknown; live: boolean; value: WorkRuns }
   >();
   const runs = (key: string) => {
     const reply = input.reply(key);
@@ -207,9 +210,10 @@ export function createWorkModel(
         reply.runStatus?.state !== "failed")
     ) return;
     const presentation = input.presentationRevision?.();
+    const live = input.turnLive?.(key) ?? !isAssistantTerminal(reply.message);
     const cached = cache.get(reply);
     if (
-      cached?.revision === reply.revision &&
+      cached?.revision === reply.revision && cached.live === live &&
       Object.is(cached.presentation, presentation)
     ) return cached.value;
     const value = deriveWorkRuns(
@@ -217,6 +221,7 @@ export function createWorkModel(
         parts: reply.message.parts,
         presentation: input.presentation,
         terminal: isAssistantTerminal(reply.message),
+        turnLive: live,
         segments: reply.segments,
         retryEvidence: reply.retryEvidence,
         runStatus: reply.runStatus,
@@ -226,24 +231,31 @@ export function createWorkModel(
       input.clock.now,
       input.clock.retain,
     );
-    cache.set(reply, { revision: reply.revision, presentation, value });
+    cache.set(reply, { revision: reply.revision, presentation, live, value });
     return value;
   };
-  const sliceRuns = (key: string, segments: TranscriptReply["segments"]) => {
+  const sliceRuns = (
+    key: string,
+    segments: TranscriptReply["segments"],
+    isTailSlice?: boolean,
+  ) => {
     const reply = input.reply(key);
     if (
       !reply || (reply.message.role !== "assistant" &&
         reply.runStatus?.state !== "failed")
     ) return;
     const presentation = input.presentationRevision?.();
+    const live = (isTailSlice ?? true) &&
+      (input.turnLive?.(key) ?? !isAssistantTerminal(reply.message));
     const cached = sliceCache.get(segments);
     if (
-      cached?.revision === reply.revision &&
+      cached?.revision === reply.revision && cached.live === live &&
       Object.is(cached.presentation, presentation)
     ) return cached.value;
     const value = deriveWorkRuns(
       {
         ...projectSliceWorkInput(reply, segments),
+        turnLive: live,
         presentation: input.presentation,
         panelPresentation: input.panelPresentation,
         prepareTool: input.prepareTool,
@@ -254,6 +266,7 @@ export function createWorkModel(
     sliceCache.set(segments, {
       revision: reply.revision,
       presentation,
+      live,
       value,
     });
     return value;
@@ -355,6 +368,7 @@ function deriveWorkRuns(
     parts,
     presentation,
     terminal,
+    turnLive,
     segments: sources,
     retryEvidence = [],
     runStatus,
@@ -431,7 +445,7 @@ function deriveWorkRuns(
   let previous: WorkRecord | undefined, actions = 0;
   let live: WorkRun | undefined;
   for (const record of records) {
-    const { id, time: { start, end }, facts, failed, failure } = record;
+    const { id, time, time: { start, end }, facts, failed, failure } = record;
     const {
       lane = "action",
       label,
@@ -442,7 +456,8 @@ function deriveWorkRuns(
       toolError,
     } = facts;
     if (merge?.keep === "latest" && latest.get(merge.key)?.id !== id) continue;
-    const active = !terminal && start !== undefined && end === undefined;
+    const active = (turnLive ?? !terminal) &&
+      (time.liveEligible ?? (start !== undefined && end === undefined));
     if (lane === "thinking") {
       const run: WorkRun = {
         key: id,

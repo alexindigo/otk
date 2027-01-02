@@ -42,7 +42,7 @@ type Report = NonNullable<Parameters<typeof ActionButton>[0]["onFeedback"]>;
 function WorkTurnHeader(props: {
   title: string;
   work: WorkRuns;
-  time: ReturnType<typeof messageTimeValue>;
+  time?: ReturnType<typeof messageTimeValue>;
   at?: number;
   previous: ActionControl;
   next: ActionControl;
@@ -88,11 +88,15 @@ function WorkTurnHeader(props: {
               </Show>
             </ChromeMeta>
           </MetaItem>
-          <MetaItem rank={2}>
-            <ChromeMeta>
-              <TimeValue value={props.time} />
-            </ChromeMeta>
-          </MetaItem>
+          <Show when={props.time}>
+            {(time) => (
+              <MetaItem rank={2}>
+                <ChromeMeta>
+                  <TimeValue value={time()} />
+                </ChromeMeta>
+              </MetaItem>
+            )}
+          </Show>
           <Show when={props.at !== undefined}>
             <MetaItem rank={3}>
               <Clock at={props.at!} />
@@ -118,7 +122,10 @@ export default function WorkPanelView(props: {
     | "prepareSource"
     | "residentSource"
   >;
-  read?: Pick<WorkRead, "shown" | "reply" | "runs" | "title" | "mountKey">;
+  read?: Pick<
+    WorkRead,
+    "shown" | "reply" | "runs" | "title" | "mountKey" | "turnActivity"
+  >;
   entry?: IndexEntry;
   answered: boolean;
   exhausted: boolean;
@@ -138,7 +145,14 @@ export default function WorkPanelView(props: {
   const display = createMemo(() => {
     const message = reply()?.message;
     return message &&
-      messagePresentation(message, sessionResult(entry(), message));
+      messagePresentation(
+        message,
+        sessionResult(entry(), message),
+        "live",
+        false,
+        undefined,
+        read()?.turnActivity,
+      );
   });
   const run = (id: string, args?: unknown) =>
     void commands.run(id, args).catch((cause) => props.reportFailure?.(cause));
@@ -248,7 +262,9 @@ export default function WorkPanelView(props: {
             <WorkTurnHeader
               title={read()!.title}
               work={work()!}
-              time={messageTimeValue(display()?.time)}
+              time={display()?.time?.timing || display()?.time?.fallback
+                ? messageTimeValue(display()?.time)
+                : undefined}
               at={messageOutcomeAt(display()?.time)}
               previous={step(-1, "Previous reply")}
               next={step(1, "Next reply")}
@@ -281,6 +297,7 @@ export default function WorkPanelView(props: {
                         directory={entry()?.directory}
                         permissions={props.permissions}
                         streaming={!!display()?.streaming}
+                        turnLive={read()?.turnActivity?.live ?? false}
                         onOpenChild={(id) => run("session.child", id)}
                         childAction={child}
                         onFeedback={onFeedback}

@@ -70,6 +70,7 @@ export default function PartsView(
               onOpenChild={props.onOpenChild}
               user={props.user}
               streaming={props.streaming}
+              turnLive={props.turnLive}
               pending={props.pending}
               sourceID={props.sourceID?.(part())}
               recordTime={props.recordTime?.(part())}

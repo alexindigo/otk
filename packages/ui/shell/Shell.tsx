@@ -279,11 +279,7 @@ import {
   sessionMapSummary,
 } from "../components/session-map-presentation.ts";
 import type { TaskNameInput } from "../features/tasks.tsx";
-import {
-  deletedFacts,
-  placeInstanceStatuses,
-  sessionRunning,
-} from "@otk/client";
+import { deletedFacts, placeInstanceStatuses } from "@otk/client";
 import { ProgramSigningPort, SigningSettingsPort } from "./signing.tsx";
 import { TargetSettingsPort } from "./targets.tsx";
 import { entityKey } from "@otk/protocol";
@@ -340,6 +336,7 @@ export default function Shell(
     listInteraction,
     disclosures,
     work,
+    activityCut,
     liveClock,
     toggles,
     textSize,
@@ -2411,16 +2408,9 @@ export default function Shell(
                                       strip={rollbackTarget()
                                         ? revert.strip(session.state.content)
                                         : undefined}
-                                      busy={(() => {
-                                        const t = liveTarget();
-                                        return t
-                                          ? sessionRunning(
-                                            resources.inbox(t.sidecarId)
-                                              .entities,
-                                            entityKey("session", t.sessionID),
-                                          )
-                                          : false;
-                                      })()}
+                                      activityCut={activityCut(liveTarget())}
+                                      busy={activityCut(liveTarget())
+                                        .ownExecution.active}
                                       resumingQueue={(() => {
                                         const t = liveTarget();
                                         return t

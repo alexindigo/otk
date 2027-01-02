@@ -1021,6 +1021,9 @@ Deno.test("question-split turns project per-slice work without stray folds and w
   assertMatch(branch, /sliceWork=\{/);
   assertMatch(question, /questionSliceFooterProps\(/);
   assertMatch(question, /isTailRun=\{sliceIsTailRun\(\)\}/);
-  assertMatch(question, /stepWork=\{props\.sliceWork\?\.\(turn\(\)\)\}/);
+  assertMatch(
+    question,
+    /stepWork=\{props\.sliceWork\?\.\(turn\(\), sliceIsTailRun\(\)\)\}/,
+  );
   assertMatch(question, /fullSegments=\{props\.fullSegments\}/);
 });

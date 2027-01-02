@@ -4,6 +4,7 @@ import { externalToolTarget } from "@otk/client";
 export interface WorkTime {
   start?: number;
   end?: number;
+  liveEligible?: boolean;
 }
 /** Alternate headings can borrow the existing record body and disclosure. */
 export interface PartRowSlots {
@@ -76,6 +77,8 @@ import type {
 /** Inputs passed to every tool renderer; behavior belongs to injected callbacks. */
 export interface ToolProps {
   call: ToolCall;
+  turnLive?: boolean;
+  live?: boolean;
   row?: PartRowSlots;
   genericOutput: boolean;
   directory?: string;
@@ -216,6 +219,7 @@ export interface PartProps {
   part: Part;
   prefs: Preferences;
   streaming: boolean;
+  turnLive?: boolean;
   directory?: string;
   permissions: PermissionRequest[];
   preparedTool?: { call: ToolCall; waiting: boolean };

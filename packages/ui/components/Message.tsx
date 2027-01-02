@@ -4,7 +4,9 @@ import { useOptionalSessionPorts } from "../registries/session.tsx";
 import { scopedEntityFacts } from "../entity-facts.ts";
 import "./Message.css" with { type: "text" };
 import {
+  applyTurnTimingOverride,
   formatAssistantModelLabel,
+  isAnimatingPromptView,
   isReplyTurnSettled,
   isUncommittedPromptView,
   messageOutcomeAt,
@@ -14,7 +16,6 @@ import {
   shouldCompactTurnSteps,
   shouldShowEmptyProsePlaceholder,
   shouldShowReplyRow,
-  summarizeReplyCollapseFacts,
   workFailureFeedback,
 } from "@otk/client";
 import FeedbackStatus from "./FeedbackStatus.tsx";
@@ -126,6 +127,7 @@ export function MessageBodyFrame(props: {
   transcript?: boolean;
   user?: boolean;
   uncommitted?: boolean;
+  glimmer?: boolean;
   created?: boolean;
   focusable?: boolean;
   ref?(element: HTMLDivElement): void;
@@ -144,7 +146,7 @@ export function MessageBodyFrame(props: {
           "is-uncommitted": props.user && !props.transcript &&
             props.uncommitted,
           "otk-surface-glimmer": props.user && !props.transcript &&
-            !!props.uncommitted,
+            (props.glimmer ?? !!props.uncommitted),
         },
       ]}
       ref={(element) => props.ref?.(element)}
@@ -169,6 +171,7 @@ export default function Message(
     answerLabel?: string;
     questionCalls?: readonly QuestionCall[];
     turnTiming?: import("@otk/protocol").TurnTiming;
+    turnActivity?: import("@otk/client").TurnActivityProjection;
     sourceTime?(messageID: string): number | undefined;
     sourceOutcomeTime?(
       messageID: string,
@@ -436,29 +439,21 @@ export default function Message(
         "live",
         props.activeRecord,
         { segments: segments() },
+        props.turnActivity,
       );
-      const timing = props.turnTiming;
-      if (!timing) return value;
-      const settled = timing.state === "known" ||
-        timing.state === "unknown" && timing.terminal;
-      const end = timing.state === "active" ? undefined : timing.end;
-      return {
-        ...value,
-        streaming: settled ? false : value.streaming,
-        progress: settled ? false : value.progress,
-        time: {
-          timing,
-          ...(end !== undefined
-            ? { outcome: { state: "known", at: end, source: "part" } }
-            : {}),
-        },
-      };
+      return applyTurnTimingOverride(
+        value,
+        props.turnTiming,
+        props.turnActivity,
+      );
     },
   );
   const agents = createMemo(() =>
     presentation().agentSummary ?? replyAgentSummary(props.message, segments())
   );
   const streaming = () => presentation().streaming;
+  const turnLive = () =>
+    props.turnActivity ? props.turnActivity.live : streaming();
   const progress = () => presentation().progress;
   const outcomeAt = () => messageOutcomeAt(presentation().time);
   const runLine = () => (
@@ -520,10 +515,10 @@ export default function Message(
     });
   };
   const settledSteps = createMemo(() =>
-    props.settledSteps ?? isReplyTurnSettled(
-      props,
-      summarizeReplyCollapseFacts(segments()).live,
-    )
+    props.settledSteps ??
+      (props.turnActivity
+        ? !props.turnActivity.live
+        : isReplyTurnSettled(props, false))
   );
   function canCompactSteps(stops: readonly TurnPathStop[]): boolean {
     return !props.inSilentFold && shouldCompactTurnSteps(settledSteps(), stops);
@@ -722,6 +717,7 @@ export default function Message(
               transcript={frame().transcript}
               user={userBubble()}
               uncommitted={isUncommittedPromptView(promptBubble())}
+              glimmer={isAnimatingPromptView(promptBubble())}
               created={!frame().transcript && userBubble()}
               ref={(element) => {
                 // Parts may arrive after this frame mounts. Keep its reference
@@ -757,6 +753,7 @@ export default function Message(
                         onOpenChild={props.onOpenChild}
                         user={props.message.role === "user"}
                         streaming={streaming()}
+                        turnLive={turnLive()}
                         pending={props.pending}
                         sourceID={sourceID}
                         recordTime={recordTime}
@@ -783,6 +780,7 @@ export default function Message(
                         onOpenChild={props.onOpenChild}
                         user={props.message.role === "user"}
                         streaming={streaming()}
+                        turnLive={turnLive()}
                         pending={props.pending}
                         sourceID={sourceID}
                         recordTime={recordTime}

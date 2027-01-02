@@ -2,6 +2,8 @@
 import { For } from "solid-js";
 import type { ComponentProps } from "solid-js";
 import type { QuestionTranscriptTurn, TranscriptReply } from "@otk/client";
+import { projectTurnActivity, type SessionActivityCut } from "@otk/client";
+import { isAssistantTerminal } from "@otk/protocol";
 import Message from "./Message.tsx";
 import { isSettledQuestion } from "./question-answers.ts";
 import { questionSliceSpine } from "./turn-path.ts";
@@ -14,6 +16,8 @@ import type { WorkRuns } from "./work-log.ts";
 
 export default function QuestionTurnMessages(props: {
   turns: readonly QuestionTranscriptTurn[];
+  activityCut: SessionActivityCut;
+  isActiveTurn: boolean;
   isTailRun?: boolean;
   connectAbove?: boolean;
   connectBelow?: boolean;
@@ -21,7 +25,10 @@ export default function QuestionTurnMessages(props: {
   inSilentFold?: boolean;
   completion?: ComponentProps<typeof Message>["completion"];
   fullSegments?: readonly TranscriptReply["segments"][number][];
-  sliceWork?: (turn: QuestionTranscriptTurn) => WorkRuns | undefined;
+  sliceWork?: (
+    turn: QuestionTranscriptTurn,
+    isTailSlice: boolean,
+  ) => WorkRuns | undefined;
   leadingOwner?: string;
   leadingStops?: ComponentProps<typeof Message>["leadingStops"];
   renderLeadingRows?: ComponentProps<typeof Message>["renderLeadingRows"];
@@ -68,6 +75,13 @@ export default function QuestionTurnMessages(props: {
             connectAbove: props.connectAbove,
             connectBelow: props.connectBelow,
           });
+        const sliceActivity = () =>
+          projectTurnActivity(props.activityCut, {
+            isActiveTurn: props.isActiveTurn,
+            isTailSlice: sliceIsTailRun(),
+            messageTerminal: isAssistantTerminal(turn().message),
+            hasActiveRecord: false,
+          });
         return (
           <Message
             {...props.messageProps}
@@ -83,14 +97,15 @@ export default function QuestionTurnMessages(props: {
               `question-turn:${turn().boundary.firstID}`,
             )}
             isTailRun={sliceIsTailRun()}
-            stepWork={props.sliceWork?.(turn())}
+            turnActivity={sliceActivity()}
+            stepWork={props.sliceWork?.(turn(), sliceIsTailRun())}
             fullSegments={props.fullSegments}
             message={turn().message}
             segments={turn().segments}
             lastID={turn().boundary.lastID}
             connectAbove={slice().connectAbove}
             connectBelow={slice().connectBelow}
-            settledSteps={props.settledSteps}
+            settledSteps={props.settledSteps || !sliceIsTailRun()}
             inSilentFold={props.inSilentFold}
             completion={sliceIsTailRun() ? props.completion : undefined}
             turnTiming={turn().boundary.timing}

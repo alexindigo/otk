@@ -5,6 +5,8 @@ import {
   assertStrictEquals,
 } from "@std/assert";
 import {
+  createTranscriptProjection,
+  isToolCallLive,
   projectQuestionTranscript,
   projectReplyTurnPath,
   type RetryEvidence,
@@ -12,8 +14,13 @@ import {
   toolFailureEvidence,
   type TranscriptReply,
 } from "@otk/client";
-import type { ExternalCall, Part } from "@otk/protocol";
-import type { PartPresentation } from "../registries/renderers.ts";
+import { DEFAULT_PREFS, type ExternalCall, type Part } from "@otk/protocol";
+import {
+  type PartPresentation,
+  PartRegistry,
+  ToolRegistry,
+} from "../registries/renderers.ts";
+import ts from "typescript";
 import {
   createWorkModel,
   projectSliceWorkInput,
@@ -920,4 +927,160 @@ Deno.test("createWorkModel.sliceRuns projects per-slice question work without pr
   revision++;
   const afterRevision = model.sliceRuns(reply.key, turns[0].segments)!;
   assertNotStrictEquals(afterRevision, afterPresentation);
+});
+
+/** Evaluate the real registry presenter without loading the DOM/CSS renderer graph. */
+async function toolPartRegistry(): Promise<PartRegistry> {
+  const source = await Deno.readTextFile(
+    new URL("../components/parts/ToolPart.tsx", import.meta.url),
+  );
+  const file = ts.createSourceFile(
+    "ToolPart.tsx",
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.TSX,
+  );
+  const declarations = file.statements.filter((node) =>
+    ts.isFunctionDeclaration(node) && node.name?.text === "registerToolPart" ||
+    ts.isVariableStatement(node) &&
+      node.declarationList.declarations.some((item) =>
+        ts.isIdentifier(item.name) && item.name.text === "admitsTool"
+      )
+  ).map((node) => node.getText(file).replace("export ", "")).join("\n");
+  const { outputText } = ts.transpileModule(declarations, {
+    compilerOptions: {
+      target: ts.ScriptTarget.ESNext,
+      jsx: ts.JsxEmit.React,
+    },
+  });
+  const register = new Function(
+    "isToolCallLive",
+    "toolFailureEvidence",
+    `${outputText}\nreturn registerToolPart;`,
+  )(isToolCallLive, toolFailureEvidence) as (
+    parts: PartRegistry,
+    tools: ToolRegistry,
+  ) => void;
+  const parts = new PartRegistry();
+  register(parts, new ToolRegistry());
+  return parts;
+}
+
+Deno.test("2.481b: full and slice caches invalidate on activity changes without a reply revision", async () => {
+  const part: Part = {
+    id: "tool",
+    kind: "tool",
+    call: {
+      tool: "read",
+      callID: "call",
+      status: "running",
+      path: "plan.md",
+      loaded: [],
+      time: { start: 0 },
+    },
+  };
+  const projection = createTranscriptProjection();
+  projection.reset([{
+    id: "a",
+    sessionID: "s",
+    role: "assistant",
+    time: { created: 0, completed: 1 },
+    agent: "build",
+    cost: null,
+    interrupted: false,
+    parts: [part],
+    tokens: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cache: { read: null, write: null },
+    },
+  }]);
+  const reply = projection.state.repliesByID["reply:a"];
+  const parts = await toolPartRegistry();
+  let live = true;
+  const model = createWorkModel({
+    reply: () => reply,
+    replyKeys: () => [reply.key],
+    turnLive: () => live,
+    clock: { now: () => 10, retain: () => () => {} },
+    presentation: (part) =>
+      parts.presentation(part, { ...DEFAULT_PREFS, toolDetails: true }),
+  });
+  const running = model.runs(reply.key)!;
+  const tail = model.sliceRuns(reply.key, reply.segments, true)!;
+  assertEquals(
+    running.live?.key,
+    part.id,
+    "a completed model call does not settle its live turn",
+  );
+  assertEquals(tail.live?.key, part.id);
+  assertStrictEquals(model.runs(reply.key), running);
+  assertStrictEquals(model.sliceRuns(reply.key, reply.segments, true), tail);
+  const historical = model.sliceRuns(reply.key, reply.segments, false)!;
+  assertEquals(historical.live, undefined);
+  assertNotStrictEquals(historical, tail);
+  live = false;
+  const settled = model.runs(reply.key)!;
+  const settledSlice = model.sliceRuns(reply.key, reply.segments, true)!;
+  assertNotStrictEquals(settled, running);
+  assertEquals(settled.live, undefined);
+  assertEquals(settledSlice.live, undefined);
+  live = true;
+  assertEquals(model.runs(reply.key)?.live?.key, part.id);
+  assertEquals(
+    model.sliceRuns(reply.key, reply.segments, true)?.live?.key,
+    part.id,
+  );
+});
+
+Deno.test("2.481b: tool presenters declare terminal eligibility and WorkRuns consumes it without part dispatch", async () => {
+  const parts = await toolPartRegistry();
+  for (
+    const status of [
+      "running",
+      "pending",
+      "completed",
+      "error",
+      "denied",
+    ] as const
+  ) {
+    const part: Part = {
+      id: "tool",
+      kind: "tool",
+      call: {
+        tool: "read",
+        callID: "c",
+        status,
+        time: { start: 0 },
+        path: "x",
+        loaded: [],
+      },
+    };
+    const present = (part: Part) =>
+      parts.presentation(part, { ...DEFAULT_PREFS, toolDetails: true });
+    const eligible = status === "running" || status === "pending";
+    assertEquals(present(part).work?.liveEligible, eligible);
+    assertEquals(
+      !!workRuns({
+        parts: [part],
+        terminal: true,
+        turnLive: true,
+        now: 10,
+        presentation: present,
+      }).live,
+      eligible,
+    );
+    assertEquals(
+      workRuns({
+        parts: [part],
+        terminal: false,
+        turnLive: false,
+        now: 10,
+        presentation: present,
+      }).live,
+      undefined,
+    );
+  }
 });

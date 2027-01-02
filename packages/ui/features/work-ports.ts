@@ -1,5 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { Selection, TranscriptReply, WorkShown } from "@otk/client";
+import type {
+  Selection,
+  TranscriptReply,
+  TurnActivityProjection,
+  WorkShown,
+} from "@otk/client";
 import type { WorkRuns } from "../components/work-log.ts";
 
 export interface WorkRead {
@@ -9,6 +14,7 @@ export interface WorkRead {
   shown: WorkShown;
   visible: boolean;
   reply?: TranscriptReply;
+  turnActivity?: TurnActivityProjection;
   runs?: WorkRuns;
   title: string;
   mountKey?: object;
@@ -20,6 +26,7 @@ export interface WorkSessionActions {
     session: Selection,
     turn: string,
     segments: TranscriptReply["segments"],
+    isTailSlice?: boolean,
   ): WorkRuns | undefined;
   shows(session: Selection, turn: string): boolean;
 }
