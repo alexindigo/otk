@@ -159,6 +159,10 @@ type ServerMessage =
       version: string;
       build: string;
       instance: string;
+      /** Display name for this OTK server (`[server].name` or OS hostname fallback). */
+      name?: string;
+      /** Present when `name` came from explicit server config (`[server].name` / `OTK_SERVER_NAME`). */
+      nameConfigured?: true;
       harness: {
         kind: string;
         version: string;

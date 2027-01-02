@@ -3116,7 +3116,7 @@ async function proveDockerOwnerLoss() {
       "--allow-net",
       "--allow-env",
       "--allow-run",
-      "--allow-sys=systemMemoryInfo",
+      "--allow-sys=systemMemoryInfo,hostname",
       fromFileUrl(new URL("./owner-loss.ts", import.meta.url)),
     ],
     stdout: "inherit",

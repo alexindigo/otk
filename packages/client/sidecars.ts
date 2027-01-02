@@ -34,6 +34,8 @@ export interface SidecarSpec {
   id: string;
   baseUrl: string;
   label: string;
+  /** True when the remote label was derived automatically (Name left blank). */
+  autoLabel?: true;
 }
 export interface SidecarState extends SidecarSpec {
   status: ConnectionState;
@@ -63,12 +65,94 @@ export function connectionGeneration(
     (server.attaching && server.status !== "connected" ? 1 : 0);
 }
 export const LOCAL_SIDECAR = "local";
+export const DEFAULT_LOCAL_SIDECAR_LABEL = "This server";
+const LOCAL_LABEL_PREFIX = "otk.local-sidecar.v1:";
+
+export interface CachedLocalLabel {
+  label: string;
+  configured?: true;
+}
+
+export interface SidecarLabelInput {
+  /** Server display name advertised by `welcome.sidecar.name`. */
+  serverName?: string;
+  /** True when `serverName` came from explicit server config (`[server].name` / `OTK_SERVER_NAME`). */
+  nameConfigured?: boolean;
+  /** Hostname from the URL used to reach this server. */
+  urlHostname?: string;
+  /** Cached last-known label from a prior welcome (only used before live welcome). */
+  cached?: CachedLocalLabel;
+  /** Final fallback when no name, named host, or cached label exists. */
+  fallback?: string;
+}
+
+/** True when a URL hostname is a meaningful machine/domain name rather than
+ * localhost, loopback, or a raw IP literal. */
+export function isNamedHostname(hostname: string): boolean {
+  const host = hostname.trim().replace(/\.$/, "").toLowerCase();
+  if (!host) return false;
+  if (host === "localhost" || host.endsWith(".localhost")) return false;
+  if (host.startsWith("[") || host.includes(":")) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host) || /^\d+$/.test(host)) {
+    return false;
+  }
+  return true;
+}
+
+/** Single deterministic display-name resolver shared by local and auto-labelled
+ * remote sidecars. */
+export function resolveSidecarLabel(input: SidecarLabelInput): string {
+  const serverName = input.serverName?.trim() || undefined;
+  if (serverName && input.nameConfigured) return serverName;
+  const cachedLabel = input.cached?.label.trim() || undefined;
+  if (!serverName && cachedLabel && input.cached?.configured) {
+    return cachedLabel;
+  }
+  const urlHost = input.urlHostname?.trim().replace(/\.$/, "") || undefined;
+  if (urlHost && isNamedHostname(urlHost)) return urlHost;
+  if (serverName) return serverName;
+  if (cachedLabel) return cachedLabel;
+  return input.fallback ?? DEFAULT_LOCAL_SIDECAR_LABEL;
+}
+
+export function readCachedLocalLabel(
+  storage: Pick<Storage, "getItem"> | null,
+  apiHref: string | undefined,
+): CachedLocalLabel | undefined {
+  if (!storage || !apiHref) return undefined;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(`${LOCAL_LABEL_PREFIX}${apiHref}`);
+  } catch {
+    return undefined;
+  }
+  if (!raw) return undefined;
+  try {
+    const parsed = parseJson<unknown>(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.label !== "string") return undefined;
+    const label = record.label.trim();
+    if (!label) return undefined;
+    return record.configured === true ? { label, configured: true } : { label };
+  } catch {
+    return undefined;
+  }
+}
+
 export function readSidecars(
   storage: Pick<Storage, "getItem"> | null,
   report: (error: unknown) => void = (error) =>
     console.error("Saved sidecar configuration rejected", error),
+  localLabel: string = DEFAULT_LOCAL_SIDECAR_LABEL,
 ): SidecarSpec[] {
-  const implicit = { id: LOCAL_SIDECAR, baseUrl: "", label: "This server" };
+  const implicit: SidecarSpec = {
+    id: LOCAL_SIDECAR,
+    baseUrl: "",
+    label: localLabel,
+  };
   if (!storage) return [implicit];
   let raw: unknown;
   try {
@@ -92,7 +176,12 @@ export function readSidecars(
       if (urls.has(baseUrl)) throw new Error("Duplicate saved sidecar URL");
       seen.add(item.id);
       urls.add(baseUrl);
-      remote.push({ id: item.id, baseUrl, label: item.label });
+      remote.push({
+        id: item.id,
+        baseUrl,
+        label: item.label,
+        ...(item.autoLabel === true ? { autoLabel: true as const } : {}),
+      });
     } catch (error) {
       reportDiagnostic(
         report,
@@ -137,7 +226,24 @@ export function createSidecars(
   const storage = options.storage === undefined
     ? browserStorage("localStorage", environment)
     : options.storage;
-  const initial = readSidecars(storage, options.diagnostic);
+  const localApiHref = options.connection?.api?.href;
+  const localHostname = options.connection?.api?.hostname;
+  const localLabelKey = localApiHref
+    ? `${LOCAL_LABEL_PREFIX}${localApiHref}`
+    : undefined;
+  let lastPersistedLocal: string | null = null;
+  if (storage && localLabelKey) {
+    try {
+      lastPersistedLocal = storage.getItem(localLabelKey);
+    } catch {
+      lastPersistedLocal = null;
+    }
+  }
+  const initialLocalLabel = resolveSidecarLabel({
+    urlHostname: localHostname,
+    cached: readCachedLocalLabel(storage, localApiHref),
+  });
+  const initial = readSidecars(storage, options.diagnostic, initialLocalLabel);
   const initialSidecar = (item: SidecarSpec): SidecarState => ({
     ...item,
     status: "connecting",
@@ -184,6 +290,18 @@ export function createSidecars(
     );
     tryStorageOperation(
       () => storage?.setItem("otk.sidecars", bytes),
+      "localStorage",
+      environment,
+    );
+  };
+  const persistLocalLabel = (entry: CachedLocalLabel | undefined) => {
+    if (!localLabelKey) return;
+    const serialized = entry ? JSON.stringify(entry) : "";
+    if (serialized === "" && lastPersistedLocal === null) return;
+    if (serialized === lastPersistedLocal) return;
+    lastPersistedLocal = serialized;
+    tryStorageOperation(
+      () => storage?.setItem(localLabelKey, serialized),
       "localStorage",
       environment,
     );
@@ -238,9 +356,47 @@ export function createSidecars(
         },
         frame(frame) {
           if (frame.t === "welcome") {
+            const serverName = typeof frame.sidecar?.name === "string"
+              ? frame.sidecar.name.trim() || undefined
+              : undefined;
+            const nameConfigured = frame.sidecar?.nameConfigured === true &&
+              serverName !== undefined;
+            const currentSpec = specs.get(spec.id);
+            let nextLabel: string | undefined;
+            if (spec.id === LOCAL_SIDECAR) {
+              nextLabel = resolveSidecarLabel({
+                serverName,
+                nameConfigured,
+                urlHostname: localHostname,
+              });
+              if (currentSpec) currentSpec.label = nextLabel;
+              persistLocalLabel(
+                serverName
+                  ? {
+                    label: nextLabel,
+                    ...(nameConfigured ? { configured: true as const } : {}),
+                  }
+                  : undefined,
+              );
+            } else if (currentSpec?.autoLabel) {
+              const parsed = new URL(currentSpec.baseUrl);
+              nextLabel = resolveSidecarLabel({
+                serverName,
+                nameConfigured,
+                urlHostname: parsed.hostname,
+                fallback: parsed.host,
+              });
+              if (nextLabel !== currentSpec.label) {
+                currentSpec.label = nextLabel;
+                queueMicrotask(persist);
+              }
+            }
             setState((draft) => {
               const item = draft.list.find((item) => item.id === spec.id);
               if (item) {
+                if (nextLabel !== undefined && item.label !== nextLabel) {
+                  item.label = nextLabel;
+                }
                 if (frame.viewAcknowledgements) item.attaching = true;
               }
             });
@@ -254,7 +410,7 @@ export function createSidecars(
           requests: {
             ...options.connection?.requests,
             sidecarId: spec.id,
-            serverLabel: spec.label,
+            serverLabel: () => specs.get(spec.id)?.label ?? spec.label,
             sessionTitle: (id) => options.sessionTitle?.(spec.id, id),
           },
         }
@@ -272,7 +428,7 @@ export function createSidecars(
           requests: {
             reconcileStorage: options.connection?.requests?.reconcileStorage,
             sidecarId: spec.id,
-            serverLabel: spec.label,
+            serverLabel: () => specs.get(spec.id)?.label ?? spec.label,
             sessionTitle: (id) => options.sessionTitle?.(spec.id, id),
           },
         },
@@ -358,11 +514,19 @@ export function createSidecars(
           throw new FeedbackFailure(result.feedback);
         }
         if (stopped) throw new Error("Sidecar collection is stopped");
-        const spec = {
-          id: randomID(),
-          baseUrl,
-          label: label.trim() || new URL(baseUrl).host,
-        };
+        const explicitLabel = label.trim();
+        const parsed = new URL(baseUrl);
+        const spec: SidecarSpec = explicitLabel
+          ? { id: randomID(), baseUrl, label: explicitLabel }
+          : {
+            id: randomID(),
+            baseUrl,
+            label: resolveSidecarLabel({
+              urlHostname: parsed.hostname,
+              fallback: parsed.host,
+            }),
+            autoLabel: true,
+          };
         specs.set(spec.id, spec);
         install(spec);
         setState((draft) => {

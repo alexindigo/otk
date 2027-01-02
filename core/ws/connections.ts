@@ -295,7 +295,12 @@ export class Connections {
     readonly rpc: RpcRegistry,
     readonly messages: MessagePolicy,
     readonly requests: ConnectionRequests & {
-      server: Readonly<{ build: string; instance: string }>;
+      server: Readonly<{
+        build: string;
+        instance: string;
+        name?: string;
+        nameConfigured?: true;
+      }>;
     },
     readonly sources: readonly FrameSource[] = [],
     readonly diagnostics?: SectionObserver,
@@ -1498,6 +1503,7 @@ export class Connections {
           c.welcomed = true;
           clearTimeout(helloDeadline);
           const roster = this.#harnessRoster();
+          const serverName = this.requests.server.name?.trim() || undefined;
           this.#send(c, {
             t: "welcome",
             protocol: PROTOCOL_VERSION,
@@ -1528,7 +1534,12 @@ export class Connections {
             },
             sidecar: {
               version: SIDECAR_VERSION,
-              ...this.requests.server,
+              build: this.requests.server.build,
+              instance: this.requests.server.instance,
+              ...(serverName ? { name: serverName } : {}),
+              ...(serverName && this.requests.server.nameConfigured
+                ? { nameConfigured: true as const }
+                : {}),
               harness: {
                 kind: this.backend.core.kind,
                 version: this.backend.core.version,

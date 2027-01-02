@@ -32,7 +32,7 @@ import {
   RequestCoordinator,
 } from "./requests/coordinator.ts";
 import { BootstrapRequests } from "./http/bootstrap.ts";
-import { clientRequestPolicy } from "./config/schema.ts";
+import { clientRequestPolicy, resolveServerName } from "./config/schema.ts";
 import { StorageFeature } from "./features/storage.ts";
 import { StorageRequests } from "./requests/storage.ts";
 import type { TerminalSockets } from "./terminals/mux.ts";
@@ -579,6 +579,14 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       build: await servedBuild(staticRoot),
       instance: crypto.randomUUID(),
     };
+    const resolvedName = resolveServerName(cfg.server.name);
+    const serverIdentity = {
+      ...identity,
+      ...(resolvedName.name ? { name: resolvedName.name } : {}),
+      ...(resolvedName.name && resolvedName.configured
+        ? { nameConfigured: true as const }
+        : {}),
+    };
     check();
     const listener = bind(
       cfg,
@@ -600,7 +608,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
         coordinator,
         diagnostic: (operation, id, cause) =>
           operationDiagnostic(diagnostic, operation, id, cause),
-        server: identity,
+        server: serverIdentity,
         identity: () => cfg.auth.username.toLowerCase() || "local",
         policy: clientRequestPolicy(cfg),
         helloms: cfg.connection.helloms,

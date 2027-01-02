@@ -31,7 +31,7 @@ export function sourceSidecarArgs(container?: boolean): string[] {
     "--allow-env",
     // The Docker tier exercises production subprocesses, including the host PTY daemon.
     container ? "--allow-run" : "--allow-run=git",
-    "--allow-sys=systemMemoryInfo",
+    "--allow-sys=systemMemoryInfo,hostname",
     "main.ts",
   ];
 }

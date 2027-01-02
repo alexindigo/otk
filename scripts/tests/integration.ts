@@ -53,7 +53,7 @@ const args = [
   "--allow-write",
   "--allow-env",
   "--allow-run",
-  "--allow-sys=systemMemoryInfo",
+  "--allow-sys=systemMemoryInfo,hostname",
   ...Deno.args.slice(1).filter((_, i) =>
     areaAt < 0 || i + 1 !== areaAt && i + 1 !== areaAt + 1
   ),

@@ -114,7 +114,7 @@ export interface RequestTrackerOptions {
   server?: string;
   sidecarId?: string;
   /** Captured server wording supplied by its connection owner, not a selected view. */
-  serverLabel?: string;
+  serverLabel?: string | (() => string);
   /** Borrow canonical keyed metadata at admission, never a mutable selected session. */
   sessionTitle?(sessionID: string): string | undefined;
   /** Opaque authenticated identity supplied by the transport composition. */
@@ -638,11 +638,12 @@ export class RequestTracker {
     return { ...facts, target: this.#target(owned) };
   }
   #target(target: import("@otk/protocol").FailureTarget | undefined) {
+    const serverLabel = typeof this.options.serverLabel === "function"
+      ? this.options.serverLabel()
+      : this.options.serverLabel;
     const label = target?.label ||
       (target?.sessionID && this.options.sessionTitle?.(target.sessionID)) ||
-      (!target?.sessionID && !target?.directory
-        ? this.options.serverLabel
-        : undefined);
+      (!target?.sessionID && !target?.directory ? serverLabel : undefined);
     return label ? { ...target, label } : target;
   }
   start<M extends RpcMethod>(
