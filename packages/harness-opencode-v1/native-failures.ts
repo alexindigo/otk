@@ -1,4 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+const CORE_PROMPT_PREFLIGHT_CODES = new Set([
+  "prompt.branch-held",
+  "peer.branch-refused",
+  "automation.expired",
+]);
+/** Core prevented the POST; this is not a native transcript/session failure. */
+export function isCorePromptPreflightCode(code: string): boolean {
+  return CORE_PROMPT_PREFLIGHT_CODES.has(code);
+}
 import type { ContractFailure, PublicFailureFact } from "@otk/contract";
 
 export type FailureFacts = NonNullable<PublicFailureFact["facts"]>;

@@ -16,6 +16,134 @@ const keep = { release: false }, release = { release: true };
 const admitted: LedgerState = { phase: "admitted" };
 const handing: LedgerState = { phase: "handed", evidence: "in-flight" };
 
+Deno.test("migration 006 preserves all columns and indexes and generalizes only non-human custody", async () => {
+  const path = Deno.makeTempDirSync();
+  const schema = promptLedgerMigrations;
+  let db = new OtkDb(path, [{
+    ...schema,
+    migrations: schema.migrations.slice(0, 5),
+  }], { busyms: 1000 });
+  const origin = {
+    kind: "peer" as const,
+    senderSessionID: "sender",
+    label: "From Sender",
+    messageKind: "message" as const,
+    idempotencyKey: "once",
+  };
+  const automation = {
+    expires: "if-not-deliverable" as const,
+    source: "builtin" as const,
+    pluginId: "p",
+    controlId: "c",
+    occurrenceKey: "o",
+    settledTerminal: 1,
+    policyRevision: 1,
+    controlRevision: 1,
+  };
+  try {
+    const store = new PromptLedgerStore<LedgerState>(db);
+    store.admit({
+      sessionID: "s",
+      messageID: "m",
+      intent: "steer",
+      kind: "shell",
+      createdAt: 42,
+      payload: "exact",
+      fingerprint: "fp",
+      origin,
+      automation,
+      branchScope: { principal: "local", profile: "profile" },
+      consentBoundary: "consent",
+      linkedTo: "first",
+    });
+    store.apply(store.get("s", "m")!, { phase: "waiting", reason: "consent" }, {
+      release: false,
+      bind: "boundary",
+    });
+    const before = db.connection.prepare("SELECT * FROM prompt_ledger").all();
+    assertEquals(Object.keys(before[0]).length, 16);
+    await db.close();
+    db = new OtkDb(path, [schema], { busyms: 1000 });
+    assertEquals(
+      db.connection.prepare("SELECT * FROM prompt_ledger").all(),
+      before,
+    );
+    assertEquals(
+      db.connection.prepare(
+        "SELECT name FROM sqlite_master WHERE type='index' AND name LIKE 'prompt_ledger_%' ORDER BY name",
+      ).all().map((row) => row.name),
+      ["prompt_ledger_link", "prompt_ledger_live", "prompt_ledger_message"],
+    );
+    const upgraded = new PromptLedgerStore<LedgerState>(db);
+    assertEquals(upgraded.get("s", "m")?.origin, origin);
+    assertEquals(upgraded.originsByMessageIDs(["m"]).get("m"), origin);
+    assertEquals(upgraded.originsByMessageIDs([]).size, 0);
+    assertEquals(
+      upgraded.findPeerByIdempotency("s", "sender", "once")?.messageID,
+      "m",
+    );
+    assertEquals(
+      upgraded.findPeerByIdempotency("s", "other", "once"),
+      undefined,
+    );
+    assertEquals(
+      upgraded.findPeerByIdempotency("other", "sender", "once"),
+      undefined,
+    );
+    assertEquals(
+      upgraded.findPeerByIdempotency("s", "sender", "other"),
+      undefined,
+    );
+    for (const human of [true, false]) {
+      const messageID = human ? "human" : "peer";
+      upgraded.admit({
+        sessionID: "s",
+        messageID,
+        intent: "queue",
+        createdAt: 1,
+        payload: "private",
+        fingerprint: messageID,
+        ...(human ? {} : { origin }),
+      });
+      const row = upgraded.get("s", messageID)!;
+      if (human) {
+        assertThrows(() =>
+          upgraded.apply(
+            row,
+            { phase: "unknown", evidence: "no-receipt" },
+            release,
+          )
+        );
+      } else {
+        assertEquals(upgraded.apply(row, handing, keep), true);
+      }
+    }
+    upgraded.recoverInterrupted();
+    assertEquals(upgraded.get("s", "peer")?.payloadRef, null);
+    assertEquals(upgraded.get("s", "peer")?.state.phase, "unknown");
+    upgraded.apply(upgraded.get("s", "peer")!, {
+      phase: "accepted",
+      evidence: "native-inbox",
+    }, release);
+    assertEquals(
+      upgraded.live("s").some((row) => row.messageID === "peer"),
+      true,
+    );
+    upgraded.apply(upgraded.get("s", "peer")!, {
+      phase: "settled",
+      result: "failed",
+    }, release);
+    assertEquals(upgraded.get("s", "peer")?.origin, origin);
+    assertEquals(
+      upgraded.live("s").some((row) => row.messageID === "peer"),
+      false,
+    );
+  } finally {
+    await db.close();
+    Deno.removeSync(path, { recursive: true });
+  }
+});
+
 Deno.test("ledger keeps complete input outside SQLite and removes only unowned files", async () => {
   const path = Deno.makeTempDirSync();
   const files = join(path, "prompt-outbox");

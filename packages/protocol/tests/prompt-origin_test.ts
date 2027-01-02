@@ -2,17 +2,39 @@
 import { assertEquals } from "@std/assert";
 import {
   isRealPrompt,
-  type PromptOrigin,
+  type PeerPromptOrigin,
+  type PluginPromptOrigin,
   samePromptOrigin,
   type UserMessage,
 } from "../mod.ts";
 
-const origin: PromptOrigin = {
+const origin: PluginPromptOrigin = {
   kind: "plugin",
   source: "builtin",
   pluginId: "session-babysitter",
   label: "Session Babysitter",
 };
+
+Deno.test("peer attribution is a real prompt and compares every durable field", () => {
+  const peer: PeerPromptOrigin = {
+    kind: "peer",
+    senderSessionID: "test-sender",
+    label: "From Sender",
+    messageKind: "message",
+    idempotencyKey: "once",
+  };
+  assertEquals(isRealPrompt({ role: "user", origin: peer }), true);
+  assertEquals(samePromptOrigin(peer, { ...peer }), true);
+  assertEquals(samePromptOrigin(peer, origin), false);
+  for (
+    const patch of [
+      { senderSessionID: "other" },
+      { label: "Other" },
+      { messageKind: "handoff" as const },
+      { idempotencyKey: "twice" },
+    ]
+  ) assertEquals(samePromptOrigin(peer, { ...peer, ...patch }), false);
+});
 
 Deno.test("prompt origins compare structurally across wire serialization", () => {
   assertEquals(samePromptOrigin(undefined, undefined), true);

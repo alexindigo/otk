@@ -663,6 +663,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     "plugins.list",
     "plugins.setEnabled",
     "plugins.control.set",
+    "plugins.panel.call",
   ];
   // These are speculative/acquisition-only, not the result of a user control.
   const background = new Set([
@@ -730,7 +731,7 @@ test("the shipped registry inventory matches all feature conformance rows and ev
     }
     assertEquals(counts, {
       read: 67,
-      native: 35,
+      native: 36,
       local: 51,
       "prepared-local": 14,
       lease: 3,

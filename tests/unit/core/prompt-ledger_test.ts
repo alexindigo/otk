@@ -48,6 +48,7 @@ import {
 import type { RequestCoordinator } from "../../../core/requests/coordinator.ts";
 import { stub } from "./rpc_test.ts";
 import {
+  isNonHumanPrompt,
   ledgerCheckable,
   ledgerNativeCancellable,
   ledgerRecallable,
@@ -80,6 +81,262 @@ const v2: PromptDeliveryCapability = {
   commandIdentity: false,
   shellPrompt: false,
 };
+
+test("non-human custody includes all attributed input, not just expiring automation", () => {
+  const origin = {
+    kind: "peer" as const,
+    senderSessionID: "tstv1-sender",
+    label: "From Sender",
+    messageKind: "message" as const,
+  };
+  assertEquals(isNonHumanPrompt({}), false);
+  assertEquals(isNonHumanPrompt({ origin }), true);
+  assertEquals(stopCancelledFact({ origin }), {
+    type: "withdrawn",
+    by: "native-cancel",
+  });
+  assertEquals(
+    observedAbsenceFact({
+      origin,
+      state: { phase: "accepted", evidence: "native-inbox" },
+    }),
+    { type: "withdrawn", by: "native-cancel" },
+  );
+});
+
+test("peer admission deduplicates before effects, conflicts across senders, and respects Stop custody", async () => {
+  await using f = await composed(
+    v2,
+    () => Promise.reject(Error("must not POST")),
+  );
+  const sessionID = "tstv1-parent", messageID = "msg_12345678901234567890";
+  f.index.upsertMetadata(metadata(sessionID, "idle"));
+  const input = {
+    sessionID,
+    messageID,
+    text: "peer",
+    fingerprint: "same",
+    delivery: "queue" as const,
+    selection: {},
+    origin: {
+      kind: "peer" as const,
+      senderSessionID: "tstv1-sender",
+      label: "From Sender",
+      messageKind: "message" as const,
+      idempotencyKey: "once",
+    },
+  };
+  const frames: unknown[] = [];
+  const stop = f.ledger.open(() => ({ selected: sessionID }) as never).listen((
+    frame,
+  ) => frames.push(frame));
+  f.ledger.beginStop(sessionID);
+  try {
+    const result = f.db.write((tx) => f.ledger.admitPeerPromptInTx(input, tx));
+    assertEquals(result.state, { phase: "withdrawn", by: "native-cancel" });
+    assertEquals(f.store.get(sessionID, messageID)?.payloadRef, null);
+    assertEquals((frames.at(-1) as { settled: unknown }).settled, [{
+      messageID,
+      state: result.state,
+    }]);
+    const frameCount = frames.length;
+    const again = f.db.write((tx) =>
+      f.ledger.admitPeerPromptInTx({
+        ...input,
+        messageID: "msg_12345678901234567891",
+      }, tx)
+    );
+    assertEquals(again, { ...result, deduplicated: true });
+    assertEquals(frames.length, frameCount);
+    assertThrows(() =>
+      f.db.write((tx) =>
+        f.ledger.admitPeerPromptInTx({ ...input, fingerprint: "different" }, tx)
+      )
+    );
+    assertThrows(() =>
+      f.db.write((tx) =>
+        f.ledger.admitPeerPromptInTx({
+          ...input,
+          origin: { ...input.origin, senderSessionID: "tstv1-other" },
+        }, tx)
+      )
+    );
+    assertEquals(
+      await f.rpc.prepare("session.outbox.recall", { sessionID, messageID })
+        .run(),
+      { recalled: false },
+    );
+    assertEquals(
+      await f.rpc.prepare("session.outbox.stopped", { sessionID }).run(),
+      [],
+    );
+    assertEquals(
+      f.ledger.peerMessageStatus(sessionID, messageID, "tstv1-other"),
+      null,
+    );
+    assertEquals(
+      f.ledger.peerMessageStatus(sessionID, messageID, "tstv1-sender"),
+      result,
+    );
+    assertEquals(
+      await f.ledger.checkPeerMessage(
+        sessionID,
+        messageID,
+        "tstv1-sender",
+        new AbortController().signal,
+      ),
+      result,
+    );
+  } finally {
+    stop();
+    f.ledger.finishStop(sessionID);
+  }
+});
+
+for (
+  const scenario of ["staged", "late-staged", "archived", "subagent"] as const
+) {
+  test(`peer two-stage branch admission: ${scenario}`, async () => {
+    const sessionID = "tstv1-peer", messageID = "msg_12345678901234567890";
+    const called = Promise.withResolvers<void>();
+    let posts = 0, reads = 0;
+    await using f = await composed(v2, () => Promise.reject(Error("unused")), {
+      prompt: {
+        delivery: v2,
+        fencedPreflight: true,
+        async prompt(input, operation) {
+          try {
+            await operation!.beforeEffect();
+            await operation!.beforePrompt?.();
+            posts++;
+            return { messageID: input.messageID!, state: "queued" };
+          } finally {
+            called.resolve();
+          }
+        },
+        abort: () => Promise.resolve(),
+      },
+    });
+    f.native.core.getSession = () => {
+      reads++;
+      return Promise.resolve({
+        id: sessionID,
+        title: "Peer",
+        directory: "/repo",
+        projectID: "p",
+        archived: scenario === "archived",
+        time: { created: 1, updated: 1 },
+        ...(scenario === "subagent" ? { parentID: "tstv1-parent" } : {}),
+        ...(scenario === "staged" || scenario === "late-staged" && reads >= 2
+          ? { revert: { boundaryID: "old", messageIDs: [], files: [] } }
+          : {}),
+      });
+    };
+    f.index.upsertMetadata({
+      ...metadata(sessionID, "idle"),
+      ...(scenario === "subagent" ? { parentID: "tstv1-parent" } : {}),
+    });
+    const frames: { settled?: unknown }[] = [];
+    const unlisten = f.ledger.open(() => ({ selected: sessionID }) as never)
+      .listen((frame) => {
+        if (frame.t === "session.outbox") frames.push(frame);
+      });
+    f.db.write((tx) =>
+      f.ledger.admitPeerPromptInTx({
+        sessionID,
+        messageID,
+        delivery: "queue",
+        fingerprint: "peer",
+        text: "Peer body",
+        selection: {},
+        origin: {
+          kind: "peer",
+          senderSessionID: "tstv1-sender",
+          label: "From Sender",
+          messageKind: "message",
+        },
+      }, tx)
+    );
+    f.start();
+    const state = await until(
+      () => f.store.get(sessionID, messageID)?.state,
+      (state) => state?.phase === "settled" || state?.phase === "accepted",
+    );
+    assertEquals(
+      state?.phase,
+      scenario === "subagent" ? "accepted" : "settled",
+    );
+    assertEquals(posts, scenario === "subagent" ? 1 : 0);
+    if (scenario !== "subagent") {
+      assertEquals(f.store.get(sessionID, messageID)?.payloadRef, null);
+      assertEquals((frames.at(-1)?.settled as unknown[])?.length, 1);
+    }
+    if (scenario === "late-staged" || scenario === "subagent") {
+      await called.promise;
+    }
+    unlisten();
+  });
+}
+
+test("peer target preparation shares session admission, preserves selection, and Stop publishes local withdrawals", async () => {
+  await using f = await composed(
+    v2,
+    () => Promise.reject(Error("must not POST")),
+  );
+  const sessionID = "tstv1-parent", messageID = "msg_12345678901234567890";
+  f.index.upsertMetadata(metadata(sessionID, "idle"));
+  const selection = {
+    agent: "worker",
+    model: { provider: "fixture", model: "scripted" },
+    variant: "high",
+  };
+  f.native.core.getSession = () =>
+    Promise.resolve({
+      id: sessionID,
+      title: "Peer",
+      directory: "/repo",
+      projectID: "p",
+      time: { created: 1, updated: 1 },
+      archived: false,
+      selection,
+    });
+  assertEquals(await f.ledger.preparePeerTarget(sessionID), selection);
+  const frames: unknown[] = [];
+  const stop = f.ledger.open(() => ({ selected: sessionID }) as never).listen((
+    frame,
+  ) => frames.push(frame));
+  f.db.write((tx) =>
+    f.ledger.admitPeerPromptInTx({
+      sessionID,
+      messageID,
+      delivery: "queue",
+      fingerprint: "peer",
+      text: "Body",
+      selection,
+      origin: {
+        kind: "peer",
+        senderSessionID: "tstv1-sender",
+        label: "From Sender",
+        messageKind: "message",
+      },
+    }, tx)
+  );
+  await f.ledger.stopPending(sessionID);
+  assertEquals(f.store.get(sessionID, messageID)?.state, {
+    phase: "withdrawn",
+    by: "native-cancel",
+  });
+  assert(
+    frames.some((frame) =>
+      JSON.stringify(frame).includes('"settled":[{"messageID":"' + messageID)
+    ),
+  );
+  assertEquals(
+    await f.rpc.prepare("session.outbox.input", { sessionID, messageID }).run(),
+    null,
+  );
+  stop();
+});
 
 test("pending fences expire at a bounded deadline and only in-flight handoffs are recallable", () => {
   assertEquals(isFencedPendingActive(undefined, 10), false);

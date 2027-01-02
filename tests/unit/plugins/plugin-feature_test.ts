@@ -1022,7 +1022,7 @@ test("commitStopDecision joins record CAS, host-minted effect and preserved-sele
   );
   assertEquals(effect?.messageID, result.messageID);
   const row = f.store.get(sessionID, result.messageID)!;
-  assertEquals(row.origin?.pluginId, "example");
+  assertEquals(row.origin?.kind === "plugin" && row.origin.pluginId, "example");
   const payload = parseJson<Record<string, unknown>>(f.store.readPayload(row));
   assertEquals(payload.selectionEdits, []);
   assertEquals(payload.agent, "plan");

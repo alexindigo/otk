@@ -7,7 +7,7 @@ import {
   type IndexMetadata,
   type LedgerState,
   type OutboxPrompt,
-  type PromptOrigin,
+  type PluginPromptOrigin,
   type PromptSelection,
 } from "@otk/protocol";
 import type { LedgerRow, PluginPromptAutomation } from "@otk/store";
@@ -19,7 +19,7 @@ export interface PluginPrompt {
   text: string;
   /** Native current selection, resolved before the synchronous write. */
   selection: PromptSelection;
-  origin: PromptOrigin;
+  origin: PluginPromptOrigin;
   automation: PluginPromptAutomation;
 }
 export interface AutomationSnapshot {
@@ -134,10 +134,11 @@ export function automationSettlementState(
   }
 }
 
-export function automationReleasesPayload(state: LedgerState): boolean {
+export function nonHumanReleasesPayload(state: LedgerState): boolean {
   return state.phase === "unknown" || state.phase === "withdrawn" ||
     state.phase === "settled" && state.result === "failed";
 }
+export const automationReleasesPayload = nonHumanReleasesPayload;
 
 /** No metadata is ever mixed into the native payload. */
 export function automationMatches(
