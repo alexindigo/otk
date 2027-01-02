@@ -469,6 +469,7 @@ export class TranscriptPublication implements TranscriptIngress {
 
   stop(): void {
     this.ownerLost();
+    this.replay.clearSubscriptions();
     this.#text.stop();
   }
 }

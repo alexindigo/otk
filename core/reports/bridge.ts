@@ -54,7 +54,7 @@ import {
 } from "@otk/protocol";
 import { RequestAttention } from "../features/request-attention.ts";
 import { ReportedRevertBoundary } from "./revert-boundary.ts";
-import { TranscriptRepair } from "./transcript-repair.ts";
+import { type RepairTarget, TranscriptRepair } from "./transcript-repair.ts";
 import { type HelperLink, ReportedHelperProgress } from "./helper-progress.ts";
 import {
   acquiredHelperLinks,
@@ -112,7 +112,7 @@ type Publication =
     | "discardText"
     | "observeOutput"
   >
-  & Partial<Pick<TranscriptIngress, "part">>;
+  & Partial<Pick<TranscriptIngress, "part" | "overlay">>;
 type Diagnostic = {
   report: string;
   error?: unknown;
@@ -1191,6 +1191,20 @@ export function snapshotRemovals(
 }
 
 /** A native reply point is settled once it is terminal. */
+export function shouldRepairMissingMessage(input: {
+  subscribed: boolean;
+  deleted: boolean;
+  suspended: boolean;
+  streamCurrent: boolean;
+  hasKnownBody: boolean;
+  hasOpenRepair: boolean;
+  hasRepairOwner: boolean;
+}): boolean {
+  return input.subscribed && !input.deleted && !input.suspended &&
+    input.streamCurrent && !input.hasKnownBody && !input.hasOpenRepair &&
+    input.hasRepairOwner;
+}
+
 export function settledReplyFact(fact: MessageFact): boolean {
   return fact.role === "assistant" &&
     (fact.terminal === true || fact.time.completed !== undefined);
@@ -1345,8 +1359,8 @@ export function createReportBridge(
       read: function read({ session, messageID }, signal) {
         return readRepair(session, messageID, signal);
       },
-      apply: function apply({ session }, fact, parts) {
-        return applyRepair(session, fact, parts);
+      apply: function apply({ session }, fact, target) {
+        return applyRepair(session, fact, target);
       },
       settled: settledReplyFact,
       publish: function publish(
@@ -1890,6 +1904,28 @@ export function createReportBridge(
       observeAttention?.(session);
       if (state === "busy" && reply) publication.replyOpened(session, reply);
       if (state === "idle" || state === "ended") {
+        if (
+          state === "ended" && reply &&
+          shouldRepairMissingMessage({
+            subscribed: publication.subscribed(session),
+            deleted: deleted.has(session),
+            suspended: suspended.has(session),
+            streamCurrent: streams.has(streamID),
+            hasKnownBody: messages.get(session)?.get(reply)?.role !== undefined,
+            hasOpenRepair: repair?.has(session, reply) === true,
+            hasRepairOwner: !!repair,
+          })
+        ) {
+          ensureTranscriptView(session, streamID);
+          publication.replay.delivery.record({
+            sessionID: session,
+            operation: "transcript.repair",
+            messageID: reply,
+            state: "gap",
+            reason: "missing-message-body",
+          });
+          repair!.requestMessage(session, reply);
+        }
         repair?.terminal(session, state === "ended" ? reply : undefined);
         if (reply) publication.replyEnded(session, reply);
         if (state === "idle") publication.sessionEnded(session, "idle");
@@ -2532,17 +2568,39 @@ export function createReportBridge(
   }
 
   function releaseViewer(id: SessionID): void {
+    synchronizeStart();
     repair?.release(id);
     helpers.links(id, []);
   }
 
   function acquireViewer(id: SessionID): void {
+    synchronizeStart();
     if (!streams.size || !suspended.has(id)) return;
     for (const [key, part] of transcripts.get(id)?.parts ?? []) {
       if (!part.open) continue;
       const [messageID, partID]: [string, string] = parseJson(key);
       repair?.request(id, messageID, partID, true);
     }
+  }
+
+  function ensureTranscriptView(
+    session: SessionID,
+    streamID: StreamID,
+  ): Transcript {
+    let view = transcripts.get(session);
+    if (!view) {
+      view = {
+        stream: streamID,
+        parts: new Map(),
+        settling: new Map(),
+        invalid: false,
+        unkeyedInvalid: false,
+        blockedGaps: new Set(),
+        snapshot: false,
+      };
+      transcripts.set(session, view);
+    }
+    return view;
   }
 
   async function stopTranscript(): Promise<void> {
@@ -2622,14 +2680,31 @@ export function createReportBridge(
   function applyRepair(
     session: SessionID,
     fact: MessageFact,
-    parts?: ReadonlySet<string>,
+    target?: RepairTarget,
   ): boolean | "pending" {
     const view = transcripts.get(session);
+    const parts = target?.kind === "parts" ? target.parts : undefined;
     if (
-      !view || (!parts && suspended.has(session)) || deleted.has(session) ||
+      !view ||
+      !streams.size ||
+      (target?.kind === "parts"
+        ? (!streams.has(view.stream) && !suspended.has(session))
+        : (suspended.has(session) || !streams.has(view.stream))) ||
+      deleted.has(session) ||
       !publication.subscribed(session)
     ) return false;
-    if (!publishMessage(session, fact, view, true, false, undefined, parts)) {
+    if (
+      !publishMessage(
+        session,
+        fact,
+        view,
+        true,
+        false,
+        undefined,
+        parts,
+        target?.kind === "message",
+      )
+    ) {
       return false;
     }
     if (
@@ -2649,9 +2724,21 @@ export function createReportBridge(
         return "pending";
       }
     }
-    view.invalid = false;
-    view.unkeyedInvalid = false;
-    view.blockedGaps.clear();
+    if (target?.kind === "message") {
+      // Enforce bridge.ts's gap-resolution contract: a non-terminal empty-parts
+      // header read cannot clear an existing blockedGaps entry on fact.id.
+      if (settledReplyFact(fact) && fact.parts.length > 0) {
+        resolveGap(view, fact.id);
+      } else {
+        for (const part of fact.parts) resolveGap(view, fact.id, part.id);
+      }
+      return true;
+    }
+    resolveGap(view, fact.id);
+    if (target?.kind === "unkeyed" && view.blockedGaps.size === 0) {
+      view.unkeyedInvalid = false;
+      view.invalid = false;
+    }
     return true;
   }
   function publishMessage(
@@ -2662,6 +2749,7 @@ export function createReportBridge(
     fromSnapshot = false,
     replacing?: MessageFact,
     repairedParts?: ReadonlySet<string>,
+    preserveLiveText = false,
   ): boolean {
     const known = knownMessages(session);
     if (
@@ -2671,7 +2759,7 @@ export function createReportBridge(
       if (!repairing) ensureTrackedParts(session, fact, view);
       return false;
     }
-    const message = messageFactToMessage(session, fact);
+    let message = messageFactToMessage(session, fact);
     if (message.role !== "context" && message.agent !== undefined) {
       const color = agentColor?.(session, message.agent);
       if (color !== undefined) message.agentColor = color;
@@ -2712,10 +2800,14 @@ export function createReportBridge(
         }
       }
     }
-    const mode = terminal ? "terminal" : repairing ? "full-point" : "live";
+    const mode = terminal
+      ? "terminal"
+      : repairing && !preserveLiveText
+      ? "full-point"
+      : "live";
     // A committed prompt is literal input, never an appendable output.
     for (let i = 0; message.role !== "user" && i < fact.parts.length; i++) {
-      if (repairing) {
+      if (repairing && !preserveLiveText) {
         // The accepted point supersedes the append base that hit the gap.
         const partID = fact.parts[i].id;
         const id = key(fact.id, partID);
@@ -2730,6 +2822,43 @@ export function createReportBridge(
           ? track(session, view, fact.id, fact.parts[i], part, mode)
           : part,
       );
+    }
+    if (
+      !replacing && !terminal && message.role === "assistant" &&
+      (preserveLiveText || known.get(fact.id)?.role === undefined)
+    ) {
+      const prefix = `[${JSON.stringify(fact.id)},`;
+      let hasOpenText = false;
+      for (const [partKey, tracked] of view.parts) {
+        if (partKey.startsWith(prefix) && tracked.open) {
+          hasOpenText = true;
+          break;
+        }
+      }
+      if (!fromSnapshot && hasOpenText) {
+        // Flush lineBatch and align active.published === active.version before
+        // overlay() snapshots active StreamBuffers parts (avoids stream-gap on
+        // unterminated buffered deltas and avoids touching unrelated messages
+        // when fact.id has no open parts).
+        publication.checkpoint(session);
+      }
+      if (publication.overlay) {
+        message = publication.overlay(message);
+      }
+      const present = new Set(message.parts.map((part) => part.id));
+      const restored: Part[] = [];
+      for (const [partKey, tracked] of view.parts) {
+        if (!partKey.startsWith(prefix) || !tracked.settled) continue;
+        if (present.has(tracked.settled.id)) continue;
+        present.add(tracked.settled.id);
+        restored.push(withLiveHelper(tracked.settled));
+      }
+      if (restored.length) {
+        message = {
+          ...message,
+          parts: [...message.parts, ...restored],
+        };
+      }
     }
     if (
       fact.time.firstOutput !== undefined || fact.time.lastOutput !== undefined
@@ -2794,6 +2923,9 @@ export function createReportBridge(
     helpers.message(session, fact);
     for (const part of message.parts) {
       settleTrackedPart(session, view, message.id, part.id);
+    }
+    if (!repairing) {
+      repair?.supersedeMessage(session, fact.id);
     }
     if (terminal && !repairing) {
       if (fact.parts.length) {
@@ -2954,6 +3086,7 @@ export function createReportBridge(
     for (const message of input.remove?.messages ?? []) {
       bumpMessageVersion(input.session, message);
       repair?.supersede(input.session, message);
+      repair?.supersedeMessage(input.session, message);
       resolveGap(view, message);
       for (const id of view.parts.keys()) {
         if (id.startsWith(`[${JSON.stringify(message)},`)) {
@@ -3303,7 +3436,35 @@ export function createReportBridge(
       for (const reply of input.endedReplies ?? []) {
         publication.replyEnded(session, reply);
       }
+      const missingBodyLogged = new Set<string>();
       for (const { message, part } of input.repair ?? []) {
+        if (part === "") {
+          if (
+            shouldRepairMissingMessage({
+              subscribed: publication.subscribed(session),
+              deleted: deleted.has(session),
+              suspended: suspended.has(session),
+              streamCurrent: streams.has(input.stream),
+              hasKnownBody: messages.get(session)?.get(message)?.role !==
+                undefined,
+              hasOpenRepair: repair?.has(session, message) === true,
+              hasRepairOwner: !!repair,
+            })
+          ) {
+            if (!missingBodyLogged.has(message)) {
+              missingBodyLogged.add(message);
+              publication.replay.delivery.record({
+                sessionID: session,
+                operation: "transcript.repair",
+                messageID: message,
+                state: "gap",
+                reason: "missing-message-body",
+              });
+            }
+            repair!.requestMessage(session, message);
+          }
+          continue;
+        }
         repair?.requestReported(session, message, part);
       }
       for (const { message, lastOutput } of input.clocks ?? []) {

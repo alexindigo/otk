@@ -2,6 +2,11 @@
 import type { MessageFact, SessionID } from "@otk/contract";
 import type { MessagePage, MessagePolicy } from "@otk/protocol";
 
+export type RepairTarget =
+  | { kind: "parts"; parts: ReadonlySet<string> }
+  | { kind: "message" }
+  | { kind: "unkeyed" };
+
 type RepairState = "recovering" | "unavailable" | "ready";
 type RepairKey = { session: SessionID; messageID: string };
 type Repair = RepairKey & {
@@ -9,6 +14,7 @@ type Repair = RepairKey & {
   parts: Set<string>;
   state: RepairState;
   keyedParts?: true;
+  messageBody?: true;
   /** Armed by the reply's terminal edge; only this read can settle the work. */
   terminal?: true;
   /** A non-terminal point is applied; deltas wait for the terminal read. */
@@ -26,7 +32,7 @@ export interface TranscriptRepairOptions {
   apply(
     key: RepairKey,
     fact: MessageFact,
-    parts?: ReadonlySet<string>,
+    target?: RepairTarget,
   ): boolean | "pending";
   /** A settled native point ends repair without waiting for a terminal edge. */
   settled?(fact: MessageFact): boolean;
@@ -72,6 +78,57 @@ export class TranscriptRepair {
     queueMicrotask(this.#admitReported.bind(this));
   }
 
+  has(session: SessionID, messageID: string): boolean {
+    return this.#work.has(this.#key({ session, messageID }));
+  }
+
+  /** Schedule a deferred message-body repair when a missing message header is
+   * explicitly reported or a reply reaches its terminal edge without a body. */
+  requestMessage(session: SessionID, messageID: string): void {
+    if (!this.options.wanted(session) || this.#overflow.has(session)) return;
+    const key = this.#key({ session, messageID });
+    const previous = this.#work.get(key);
+    if (previous) {
+      previous.messageBody = true;
+      return;
+    }
+    let pending = 0;
+    for (const work of this.#work.values()) {
+      pending += Math.max(1, work.parts.size);
+    }
+    if (pending >= this.options.policy.recoverypending) {
+      this.release(session);
+      this.#overflow.set(session, { reconciledTerminal: false });
+      this.options.reconcile(session);
+      return;
+    }
+    const work: Repair = {
+      session,
+      messageID,
+      generation: ++this.#serial,
+      parts: new Set(),
+      state: "recovering",
+      messageBody: true,
+      deferred: true,
+    };
+    this.#work.set(key, work);
+    if (!this.#scheduled) {
+      this.#scheduled = true;
+      queueMicrotask(this.#admitReported.bind(this));
+    }
+  }
+
+  /** Cancel a pure message-body repair once a live message.upsert supplies
+   * the body or the message is removed. Part-scoped repairs remain owned until
+   * their parts settle. */
+  supersedeMessage(session: SessionID, messageID: string): void {
+    const key = this.#key({ session, messageID });
+    const work = this.#work.get(key);
+    if (!work?.messageBody || work.parts.size > 0) return;
+    this.#work.delete(key);
+    work.controller?.abort();
+  }
+
   #admitReported(): void {
     this.#scheduled = false;
     for (const work of this.#work.values()) work.deferred = undefined;
@@ -91,7 +148,9 @@ export class TranscriptRepair {
     if (previous && keyedParts) previous.keyedParts = true;
     if (previous?.parts.has(partID)) return;
     let pending = 0;
-    for (const work of this.#work.values()) pending += work.parts.size;
+    for (const work of this.#work.values()) {
+      pending += Math.max(1, work.parts.size);
+    }
     if (pending >= this.options.policy.recoverypending) {
       this.release(session);
       this.#overflow.set(session, { reconciledTerminal: false });
@@ -107,6 +166,7 @@ export class TranscriptRepair {
       keyedParts,
       deferred,
     };
+    if (!deferred) work.deferred = undefined;
     work.parts.add(partID);
     this.#work.set(key, work);
     this.options.publish(work, partID, work.generation, work.state);
@@ -140,6 +200,7 @@ export class TranscriptRepair {
       const next: Repair = {
         ...work,
         terminal: true,
+        deferred: undefined,
         checkpointed: undefined,
         awaitingEvidence: undefined,
         controller: undefined,
@@ -239,18 +300,37 @@ export class TranscriptRepair {
   }
 
   async #read(key: string, work: Repair, signal: AbortSignal): Promise<void> {
+    const target: RepairTarget = work.parts.size > 0
+      ? work.keyedParts
+        ? { kind: "parts", parts: work.parts }
+        : { kind: "unkeyed" }
+      : { kind: "message" };
+    const isPureMessage = () =>
+      work.messageBody === true && work.parts.size === 0;
     try {
       const fact = await this.options.read(work, signal);
       if (signal.aborted || this.#work.get(key) !== work) return;
       const acquired = fact?.id === work.messageID &&
-        this.options.apply(
-          work,
-          fact,
-          work.keyedParts ? work.parts : undefined,
-        );
+        this.options.apply(work, fact, target);
       if (acquired === "pending") work.awaitingEvidence = true;
-      else if (!acquired) this.#state(work, "unavailable");
-      else if (
+      else if (!acquired) {
+        if (isPureMessage()) {
+          if (this.#work.get(key) === work) this.#work.delete(key);
+          this.options.reconcile(work.session);
+        } else {
+          this.#state(work, "unavailable");
+        }
+      } else if (isPureMessage()) {
+        // Header delivered and live state seeded; no parts owned -> retire
+        // immediately so no lingering checkpointed entry can freeze later part
+        // gaps.
+        if (this.#work.get(key) === work) this.#work.delete(key);
+      } else if (target.kind === "message") {
+        // Part gaps (keyed or unkeyed) arrived while the header read was in
+        // flight: do not mark checkpointed; clear deferred so finally #admit()
+        // immediately runs a part-scoped or unkeyed read for work.parts.
+        work.deferred = undefined;
+      } else if (
         work.terminal ||
         (this.options.settled ? this.options.settled(fact) : true)
       ) {
@@ -259,7 +339,12 @@ export class TranscriptRepair {
       } else work.checkpointed = true;
     } catch (error) {
       if (signal.aborted || this.#work.get(key) !== work) return;
-      this.#state(work, "unavailable");
+      if (isPureMessage()) {
+        if (this.#work.get(key) === work) this.#work.delete(key);
+        this.options.reconcile(work.session);
+      } else {
+        this.#state(work, "unavailable");
+      }
       this.options.failed(work.session, error);
     } finally {
       if (work.controller?.signal === signal) work.controller = undefined;

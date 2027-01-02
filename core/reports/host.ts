@@ -626,6 +626,69 @@ export function createReaderHistoryGate(ports: {
   };
 }
 
+export interface HostDemandState {
+  viewerSubscriptions: ReadonlyMap<string, number>;
+  retainedHolds: ReadonlySet<string>;
+  childHolds: ReadonlySet<string>;
+  archiveHolds: ReadonlySet<string>;
+  captures: ReadonlyMap<string, unknown>;
+  nativeHolds: ReadonlyMap<
+    string,
+    { status: "holding" | "held" | "releasing" }
+  >;
+}
+
+export interface HostDemandSyncPlan {
+  publicationSubscriptions: { id: string; count: number }[];
+  holdIDs: string[];
+  releaseIDs: string[];
+}
+
+/** Single authoritative predicate for whether a session requires an active
+ * native sessions.live.hold lease. */
+export function desiredLiveDemandFor(
+  id: string,
+  state: HostDemandState,
+): boolean {
+  const status = state.nativeHolds.get(id)?.status ?? "released";
+  return (state.viewerSubscriptions.get(id) ?? 0) > 0 ||
+    state.retainedHolds.has(id) ||
+    state.childHolds.has(id) ||
+    state.archiveHolds.has(id) ||
+    (status !== "released" && state.captures.has(id));
+}
+
+/** Compute synchronized publication subscriptions (active viewers and
+ * prompt-armed leases only) plus unheld/releasable native live-demand IDs. */
+export function planHostDemandSync(
+  state: HostDemandState,
+): HostDemandSyncPlan {
+  const publicationSubscriptions: { id: string; count: number }[] = [];
+  for (const [id, count] of state.viewerSubscriptions) {
+    if (count > 0) publicationSubscriptions.push({ id, count });
+  }
+  const candidates = new Set<string>([
+    ...state.viewerSubscriptions.keys(),
+    ...state.retainedHolds,
+    ...state.childHolds,
+    ...state.archiveHolds,
+    ...state.captures.keys(),
+    ...state.nativeHolds.keys(),
+  ]);
+  const holdIDs: string[] = [];
+  const releaseIDs: string[] = [];
+  for (const id of candidates) {
+    const want = desiredLiveDemandFor(id, state);
+    const status = state.nativeHolds.get(id)?.status ?? "released";
+    if (want && status !== "held" && status !== "holding") {
+      holdIDs.push(id);
+    } else if (!want && status !== "released" && status !== "releasing") {
+      releaseIDs.push(id);
+    }
+  }
+  return { publicationSubscriptions, holdIDs, releaseIDs };
+}
+
 /** Present one contract instance to the current harness consumer. */
 export function hostContractAdapter(
   options: ContractHostOptions,
@@ -742,6 +805,7 @@ export function hostContractAdapter(
     status(value) {
       const current = activeReportBridge();
       if (!current) return;
+      const hadLiveHold = isDeclared("sessions.live.hold");
       if (value.capabilities !== undefined) {
         declaration = new Set(
           value.capabilities.map(function canonicalName(name) {
@@ -770,6 +834,13 @@ export function hostContractAdapter(
         );
       }
       current.status(value);
+      if (
+        !hadLiveHold && isDeclared("sessions.live.hold") && started &&
+        !life.signal.aborted
+      ) {
+        replaceRetainedHolds(sink?.retainedSessions);
+        synchronizeAllLiveDemand();
+      }
       if (managedReader) {
         if (readerAction.kind === "connect") {
           options.digest!.readerStatus!(
@@ -946,6 +1017,7 @@ export function hostContractAdapter(
     agentColors.clear();
     try {
       await bridge?.stopTranscript();
+      childHolds.clear();
       publication.stop();
       publication.resetClock();
       const previous = reader;
@@ -989,7 +1061,9 @@ export function hostContractAdapter(
   }
 
   const captures = new Map<string, { count: number; retire: boolean }>();
-  const directHolds = new Set<string>(), childHolds = new Set<string>();
+  const viewerSubscriptions = new Map<string, number>();
+  const retainedHolds = new Set<string>();
+  const childHolds = new Set<string>();
   const archiveHolds = new Set<string>();
   const archiveCounts = new Map<string, number>();
   const nativeHolds = new Map<
@@ -998,10 +1072,39 @@ export function hostContractAdapter(
   >();
   let liveHoldSeq = 0;
 
+  function demandState(): HostDemandState {
+    return {
+      viewerSubscriptions,
+      retainedHolds,
+      childHolds,
+      archiveHolds,
+      captures,
+      nativeHolds,
+    };
+  }
+
   function desiredLiveDemand(id: string): boolean {
-    const status = nativeHolds.get(id)?.status ?? "released";
-    return directHolds.has(id) || childHolds.has(id) ||
-      archiveHolds.has(id) || (status !== "released" && captures.has(id));
+    return desiredLiveDemandFor(id, demandState());
+  }
+
+  function replaceRetainedHolds(ids: readonly string[] | undefined): void {
+    retainedHolds.clear();
+    for (const id of ids ?? []) {
+      if (acceptsSession(id)) retainedHolds.add(id);
+    }
+  }
+
+  function restoreViewerSubscriptions(): void {
+    const { publicationSubscriptions } = planHostDemandSync(demandState());
+    for (const { id, count } of publicationSubscriptions) {
+      publication.subscriptions(id, count);
+      changePageDemand(id, count);
+    }
+  }
+
+  function synchronizeAllLiveDemand(): void {
+    const { holdIDs, releaseIDs } = planHostDemandSync(demandState());
+    for (const id of [...holdIDs, ...releaseIDs]) synchronizeLiveDemand(id);
   }
 
   function changeLiveDemand(id: string, held: boolean, owner: Set<string>) {
@@ -1011,7 +1114,7 @@ export function hostContractAdapter(
   }
 
   function synchronizeLiveDemand(id: string) {
-    if (life.signal.aborted || (placed && !started)) return;
+    if (life.signal.aborted || !started) return;
     const want = desiredLiveDemand(id);
     const current = nativeHolds.get(id)?.status ?? "released";
     const live = adapter.capabilities?.["sessions.live"];
@@ -1107,12 +1210,15 @@ export function hostContractAdapter(
       retained = false;
       witness.signal.removeEventListener("abort", release);
       witness.release();
-      const count = archiveCounts.get(id)! - 1;
-      if (count) archiveCounts.set(id, count);
-      else {
-        archiveCounts.delete(id);
-        changeLiveDemand(id, false, archiveHolds);
-        if (!publication.subscribed(id)) changePageDemand(id, 0);
+      const current = archiveCounts.get(id);
+      if (current !== undefined) {
+        const count = current - 1;
+        if (count > 0) archiveCounts.set(id, count);
+        else {
+          archiveCounts.delete(id);
+          changeLiveDemand(id, false, archiveHolds);
+          if (!publication.subscribed(id)) changePageDemand(id, 0);
+        }
       }
       releasePage();
     }
@@ -1387,6 +1493,8 @@ export function hostContractAdapter(
           );
         }
         await startDigest(life.signal);
+        replaceRetainedHolds(bound.retainedSessions);
+        restoreViewerSubscriptions();
         const terminalOnly = bound.retainedTerminalSessions?.(
           bound.retainedSessions ?? [],
         ) ?? [];
@@ -1395,6 +1503,7 @@ export function hostContractAdapter(
           ? [
             ...new Set([
               ...(bound.retainedSessions ?? []),
+              ...viewerSubscriptions.keys(),
               ...inventoryReferences(bound.index),
               ...terminalOnly,
             ]),
@@ -1402,11 +1511,14 @@ export function hostContractAdapter(
           : isDeclared("sessions.live.hold")
           ? [
             ...new Set([
+              ...viewerSubscriptions.keys(),
               ...inventoryReferences(bound.index),
               ...terminalOnly,
             ]),
           ]
-          : []).filter(acceptsSession) as SessionID[];
+          : [...viewerSubscriptions.keys()]).filter(
+            acceptsSession,
+          ) as SessionID[];
         if (
           options.startDigest && retainedSessions.length &&
           options.digest?.hydrate
@@ -1439,16 +1551,9 @@ export function hostContractAdapter(
         });
         replaceReader();
       }
+      replaceRetainedHolds(bound.retainedSessions);
       if (isDeclared("sessions.live.hold")) {
-        for (const id of bound.retainedSessions ?? []) directHolds.add(id);
-        const ids = [
-          ...new Set([...directHolds, ...childHolds, ...archiveHolds]),
-        ].filter(
-          function notHeld(id) {
-            const status = nativeHolds.get(id)?.status;
-            return status !== "held" && status !== "holding";
-          },
-        );
+        const { holdIDs: ids, releaseIDs } = planHostDemandSync(demandState());
         const hold = adapter.capabilities?.["sessions.live"]?.hold;
         if (ids.length && hold) {
           const batchEpoch = epoch;
@@ -1474,6 +1579,7 @@ export function hostContractAdapter(
             }
           }
         }
+        for (const id of releaseIDs) synchronizeLiveDemand(id);
       }
       if (bound.index) {
         refreshRequests([
@@ -1514,6 +1620,11 @@ export function hostContractAdapter(
       sink = undefined;
       life.abort();
       stopping = synchronizing.then(detach).finally(function releaseStart() {
+        viewerSubscriptions.clear();
+        retainedHolds.clear();
+        childHolds.clear();
+        archiveHolds.clear();
+        archiveCounts.clear();
         bridge = undefined;
         bridgeSink = undefined;
         readsView = undefined;
@@ -1601,9 +1712,17 @@ export function hostContractAdapter(
       }
     },
     subscriptions(id, count) {
+      if (count > 0) viewerSubscriptions.set(id, count);
+      else viewerSubscriptions.delete(id);
       publication.subscriptions(id, count);
       changePageDemand(id, count);
-      changeLiveDemand(id, count > 0, directHolds);
+      if (count <= 0 && sink) {
+        if (
+          acceptsSession(id) && (sink.retainedSessions ?? []).includes(id)
+        ) retainedHolds.add(id);
+        else retainedHolds.delete(id);
+      }
+      synchronizeLiveDemand(id);
       if (count > 0 && sink?.index) refreshRequests([id as SessionID]);
     },
     resumeTranscript(id, position) {
