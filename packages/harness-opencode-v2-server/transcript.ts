@@ -1071,7 +1071,10 @@ export class Transcript {
       } | LegacyTranscriptFixtureOptions),
   ) {
     this.#reports = options.reports && new V2TranscriptReports(options.reports);
-    this.requests = options.requests ?? new V2RequestRetention(options.storage);
+    this.requests = options.requests ??
+      new V2RequestRetention(options.storage, undefined, {
+        onMigrationError: options.diagnostic,
+      });
     this.helperEdges = new HelperEdges(options.diagnostic, options.storage);
     this.reader = new Messages(() => this.#client ?? options.client());
     if (

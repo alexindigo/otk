@@ -4,9 +4,14 @@ import { join } from "@std/path";
 import { DatabaseSync } from "node:sqlite";
 import { OtkDb, pluginStorageMigrations, PluginStore } from "@otk/store";
 import {
+  createReaderStorage,
   openInstanceStorage,
   openReaderStorage,
 } from "../../../core/digest/reader-storage.ts";
+import {
+  DEFAULT_READER_WAKE_PREFIXES,
+  shouldWakeReaderForStorageKeys,
+} from "../../../core/digest/bridge.ts";
 import { legacyRecordStorage } from "../../../core/reports/legacy-record-storage.ts";
 import { tempDir, test } from "../../support/resources.ts";
 import { importInstanceRecords } from "../../../core/reports/instance-storage.ts";
@@ -195,4 +200,154 @@ test("legacy provider-scoped settled request records migrate into reader storage
     await shared.close();
     await legacyDb.close();
   }
+});
+
+test("createReaderStorage retries SQLITE_BUSY on get and scan", async function testReadBusyRetry() {
+  const root = await tempDir("reader-storage-read-busy-");
+  const db = new OtkDb(root, [pluginStorageMigrations], { busyms: 0 });
+  const realScope = new PluginStore(db).scope("reader");
+  realScope.set("k/1", JSON.stringify({ n: 1 }));
+  realScope.set("k/2", JSON.stringify({ n: 2 }));
+  let getFailures = 1;
+  let scanFailures = 1;
+  let waits = 0;
+  const busyError = () =>
+    Object.assign(new Error("database is locked"), {
+      code: "ERR_SQLITE_ERROR",
+    });
+  const wrappedScope: ReturnType<PluginStore["scope"]> = {
+    get(key) {
+      if (getFailures > 0) {
+        getFailures--;
+        throw busyError();
+      }
+      return realScope.get(key);
+    },
+    set(key, value) {
+      realScope.set(key, value);
+    },
+    delete(key) {
+      realScope.delete(key);
+    },
+    scan(options) {
+      if (scanFailures > 0) {
+        scanFailures--;
+        throw busyError();
+      }
+      return realScope.scan(options);
+    },
+    transaction(fn) {
+      return realScope.transaction(fn);
+    },
+  };
+  const storage = createReaderStorage(wrappedScope, {
+    busy: { busyms: 1000, retryms: 1 },
+    async wait<T>(readiness: Promise<T>): Promise<T> {
+      waits++;
+      return await readiness;
+    },
+  });
+  const call = { signal: new AbortController().signal };
+  try {
+    assertEquals(await storage.get({ key: "k/1" }, call), { value: { n: 1 } });
+    assertEquals(waits, 1);
+    assertEquals(getFailures, 0);
+    const scanned = await storage.scan({ prefix: "k/", limit: 10 }, call);
+    assertEquals(scanned, {
+      items: [
+        { key: "k/1", value: { n: 1 } },
+        { key: "k/2", value: { n: 2 } },
+      ],
+    });
+    assertEquals(waits, 2);
+    assertEquals(scanFailures, 0);
+  } finally {
+    await db.close();
+  }
+});
+
+test("openReaderStorage forwards committed put keys and stays silent on delete-only batches", async function testCommittedKeys() {
+  const root = await tempDir("reader-storage-committed-keys-");
+  const seen: string[][] = [];
+  const area = openReaderStorage(root, {
+    committed(keys) {
+      seen.push([...keys]);
+    },
+  });
+  const call = { signal: new AbortController().signal };
+  try {
+    await area.storage.put(
+      { key: "native.delivery.t-1", value: { seq: 1 } },
+      call,
+    );
+    await area.storage.batch(
+      {
+        writes: [
+          { kind: "put", key: "requests/migration", value: "phase" },
+          { kind: "delete", key: "native.delivery.t-1" },
+        ],
+      },
+      call,
+    );
+    await area.storage.batch(
+      {
+        writes: [{ kind: "delete", key: "requests/migration" }],
+      },
+      call,
+    );
+    assertEquals(seen, [
+      ["native.delivery.t-1"],
+      ["requests/migration"],
+    ]);
+  } finally {
+    await area.close();
+  }
+});
+
+test("shouldWakeReaderForStorageKeys uses a positive allowlist with optional prefix override", function testReaderWakeAllowlist() {
+  assertEquals(DEFAULT_READER_WAKE_PREFIXES, ["native.delivery."]);
+  assertEquals(shouldWakeReaderForStorageKeys(["native.delivery.t-1"]), true);
+  assertEquals(
+    shouldWakeReaderForStorageKeys([
+      "requests/migration",
+      "native.delivery.t-2",
+    ]),
+    true,
+  );
+  assertEquals(shouldWakeReaderForStorageKeys([]), false);
+  assertEquals(
+    shouldWakeReaderForStorageKeys([
+      "requests/migration",
+      "requests/settled-count",
+      "requests/timeline/s/k",
+    ]),
+    false,
+  );
+  assertEquals(shouldWakeReaderForStorageKeys(["records/schema"]), false);
+  assertEquals(
+    shouldWakeReaderForStorageKeys(["helper-edges/1/s/m/c"]),
+    false,
+  );
+  assertEquals(shouldWakeReaderForStorageKeys(["native-session/s"]), false);
+  assertEquals(
+    shouldWakeReaderForStorageKeys(["catalogs.directory.config"]),
+    false,
+  );
+  assertEquals(
+    shouldWakeReaderForStorageKeys(["host/legacy-records-imported"]),
+    false,
+  );
+  assertEquals(
+    shouldWakeReaderForStorageKeys(["custom-plugin/state"]),
+    false,
+  );
+  const customPrefixes = ["native.delivery.", "custom.wake."];
+  assertEquals(
+    shouldWakeReaderForStorageKeys(["custom.wake.1"], customPrefixes),
+    true,
+  );
+  assertEquals(
+    shouldWakeReaderForStorageKeys(["requests/migration"], customPrefixes),
+    false,
+  );
 });
