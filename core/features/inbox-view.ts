@@ -419,6 +419,10 @@ export function openInboxView(
   const baseline = (): InboxBaseline => {
     o.flush();
     const scope = view(), leased = entries(), inbox = o.get(scope, leased);
+    const rawDirectory = o.directory(scope);
+    const taskDirectory = rawDirectory !== undefined
+      ? o.summaries.leaf(rawDirectory)
+      : null;
     const pureEntities = stripSelectionDecoration(inbox.entities);
     deliveredTasks = new Map(
       inbox.tasks.map((task) => [task.id, structuredClone(task)]),
@@ -451,7 +455,8 @@ export function openInboxView(
     return {
       generation: o.generation(),
       revision,
-      epoch: view().epoch,
+      epoch: scope.epoch,
+      taskDirectory,
       summaryRevision: o.summaryRevision(),
       taskRevision: o.taskRevision(),
       entityRevision: o.entityRevision(),

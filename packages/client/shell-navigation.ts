@@ -800,7 +800,8 @@ export function createShellNavigation(o: {
     sessions(id, sessionIDs) {
       if (
         pendingRoute?.target.sidecarId === id &&
-        sessionIDs.includes(pendingRoute.target.sessionID)
+        (!pendingRoute.previewed || pendingRoute.placed) &&
+        sessionIDs.length > 0
       ) previewCachedSessionRoute(pendingRoute);
       previewPendingProject(id);
     },

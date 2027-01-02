@@ -613,10 +613,13 @@ export interface InboxModel {
   clearSeed?(): void;
   /** Merge background-hydrated project tasks without overwriting fenced live rows. */
   mergeProjectTasks?(directory: string, tasks: readonly TaskRecord[]): void;
+  /** True when the live baseline currently owns this directory's task scope. */
+  hasLiveTaskScope?(directory: string): boolean;
   /** Merge cached or fast-path opened session marks for a project before its live inbox.snapshot lands. */
   mergeProjectOpenedMarks?(
     directory: string,
     opened: Readonly<Record<string, number | null>>,
+    options?: { source?: "cached" | "live" },
   ): void;
   taskProjection(
     facts: import("@otk/protocol").TaskProjectionReceipt["inbox"],
@@ -736,6 +739,66 @@ export function mergeRetainedOpenedMarks(input: {
   }
   return marks;
 }
+/** Determine the single project directory whose task list an InboxBaseline
+ * authoritatively replaces. `taskDirectory: null` is explicitly unscoped and
+ * must never be attributed to `currentScope`. */
+export function resolveInboxBaselineTaskScope(input: {
+  taskDirectory?: string | null;
+  epoch?: number;
+  currentEpoch: number;
+  currentScope?: string;
+}): string | undefined {
+  if (input.taskDirectory === null) return undefined;
+  if (typeof input.taskDirectory === "string") {
+    return input.epoch === undefined || input.epoch >= input.currentEpoch
+      ? input.taskDirectory
+      : undefined;
+  }
+  return input.epoch !== undefined && input.epoch >= input.currentEpoch
+    ? input.currentScope
+    : undefined;
+}
+
+/** Guard merging cached or fast-path opened session marks so stale cache reads
+ * never overwrite live-answered or live-recorded project marks. */
+export function canMergeProjectOpenedMarks(input: {
+  hasLiveTasks: boolean;
+  hasLiveOpened: boolean;
+  source: "cached" | "live";
+}): boolean {
+  if (input.hasLiveTasks) return false;
+  if (input.source === "cached" && input.hasLiveOpened) return false;
+  return true;
+}
+
+/** Delete every key in `map` whose canonical directory resolves to `scope`'s
+ * canonical leaf, eliminating Map insertion-order alias shadowing. */
+export function deleteCanonicalTaskAnswer(
+  map: Map<string, TaskRecord[]>,
+  scope: string,
+  resolve: (directory: string) => string,
+): string {
+  const leaf = resolve(scope);
+  for (const key of [...map.keys()]) {
+    if (resolve(key) === leaf) map.delete(key);
+  }
+  return leaf;
+}
+
+/** Delete every key in `map` resolving to `scope`'s canonical leaf, then store
+ * `tasks` under the raw `scope` key so later summary rekeys continue to follow
+ * the original scope (see inbox-patches_test.ts). */
+export function setCanonicalTaskAnswer(
+  map: Map<string, TaskRecord[]>,
+  scope: string,
+  tasks: TaskRecord[],
+  resolve: (directory: string) => string,
+): string {
+  const leaf = deleteCanonicalTaskAnswer(map, scope, resolve);
+  map.set(scope, tasks);
+  return leaf;
+}
+
 /** Demote live per-directory task answers into stale-while-revalidate storage
  * across reconnects without evicting previously cached sibling directories. */
 export function retainProjectTasks(
@@ -749,8 +812,9 @@ export function retainProjectTasks(
       : createProjectDirectoryIndex(
         summaries as Readonly<Record<string, ProjectSummary>>,
       );
+  const resolve = (directory: string) => index.resolve(directory);
   for (const [scope, tasks] of live) {
-    retained.set(index.resolve(scope), tasks);
+    setCanonicalTaskAnswer(retained, scope, tasks, resolve);
   }
 }
 
@@ -881,6 +945,7 @@ export function createInbox(
   const clock = factory({ revision: 0 });
   const retainedTaskAnswers = new Map<string, TaskRecord[]>();
   const retainedOpenedMarks = new Map<string, Map<string, OpenedMark>>();
+  const liveOpenedScopes = new Set<string>();
   const taskAnswers = new Map<string, TaskRecord[]>();
   const liveProjectTasks = new Map<string, TaskRecord[]>();
   const projectTasks = new Map<string, TaskRecord[]>();
@@ -897,7 +962,20 @@ export function createInbox(
     liveProjectTasks.clear();
     const index = currentDirectoryIndex();
     for (const [scope, tasks] of retainedTaskAnswers) {
-      projectTasks.set(index.resolve(scope), tasks);
+      const leaf = index.resolve(scope);
+      const existing = projectTasks.get(leaf);
+      if (!existing) {
+        projectTasks.set(leaf, tasks);
+      } else if (tasks.length) {
+        const byID = new Map(existing.map((task) => [task.id, task]));
+        for (const task of tasks) byID.set(task.id, task);
+        projectTasks.set(
+          leaf,
+          [...byID.values()].sort((a, b) =>
+            a.order - b.order || a.id.localeCompare(b.id)
+          ),
+        );
+      }
     }
     for (const [scope, tasks] of taskAnswers) {
       const leaf = index.resolve(scope);
@@ -905,12 +983,28 @@ export function createInbox(
       projectTasks.set(leaf, tasks);
     }
   };
-  const answerTasks = (scope: string) => {
+  const answerTasks = (scope: string, tasks?: TaskRecord[]) => {
     const leaf = resolveDirectory(scope);
-    retainedTaskAnswers.delete(scope);
-    retainedTaskAnswers.delete(leaf);
-    taskAnswers.delete(scope);
-    taskAnswers.set(scope, current.inbox.tasks);
+    const existingIDs = new Set(
+      (liveProjectTasks.get(leaf) ?? projectTasks.get(leaf) ?? []).map((t) =>
+        t.id
+      ),
+    );
+    deleteCanonicalTaskAnswer(
+      retainedTaskAnswers,
+      scope,
+      resolveDirectory,
+    );
+    setCanonicalTaskAnswer(
+      taskAnswers,
+      scope,
+      tasks ??
+        current.inbox.tasks.filter((task) =>
+          resolveDirectory(task.directory) === leaf ||
+          existingIDs.has(task.id)
+        ),
+      resolveDirectory,
+    );
     resolveTasks();
   };
   const advance = () => {
@@ -1147,6 +1241,7 @@ export function createInbox(
       collectOpenedSessionMarks(current.inbox.entities),
     );
     retainedOpenedMarks.set(leaf, marks);
+    liveOpenedScopes.add(leaf);
   };
   const syncRetainedSessionOpened = (
     value: NonNullable<InboxSnapshot["entities"]>[string],
@@ -1220,35 +1315,6 @@ export function createInbox(
     settlementGeneration = value.generation;
     generation = value.generation;
     revision = value.revision;
-    if (taskGeneration !== value.generation) {
-      resetTaskEvidence(value.generation);
-    }
-    const baseTaskStamp = value.taskRevision ?? -1;
-    baselineTaskRevision = Math.max(baselineTaskRevision, baseTaskStamp);
-    const taskCut = { generation: value.generation, cut: value.revision };
-    const incomingTasks = new Map(value.inbox.tasks.map((t) => [t.id, t]));
-    const nextTasks: TaskRecord[] = [];
-    for (const task of value.inbox.tasks) {
-      const accepted = acceptTaskEvidence(task.id, baseTaskStamp, taskCut);
-      const protectedReceipt = !accepted
-        ? taskReceipts.get(task.id)
-        : undefined;
-      nextTasks.push(protectedReceipt ? protectedReceipt.task : task);
-    }
-    for (const prev of current.inbox.tasks) {
-      if (incomingTasks.has(prev.id)) continue;
-      if (!acceptTaskEvidence(prev.id, baseTaskStamp, taskCut)) {
-        const protectedReceipt = taskReceipts.get(prev.id);
-        nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
-      }
-    }
-    for (const [id, receipt] of taskReceipts) {
-      if (receipt.revision <= baseTaskStamp) {
-        taskReceipts.delete(id);
-      } else if (!nextTasks.some((t) => t.id === id)) {
-        nextTasks.push(receipt.task);
-      }
-    }
     if (decision.applySummaries) {
       summaryRevision = value.summaryRevision ?? 0;
     }
@@ -1262,6 +1328,90 @@ export function createInbox(
         ? inboxRecords(previous.summaries, incomingSummaries)
         : undefined)
       : previous.summaries;
+    const nextDirIndex = createProjectDirectoryIndex(nextSummaries ?? {});
+    if (taskGeneration !== value.generation) {
+      resetTaskEvidence(value.generation);
+    }
+    const baseTaskStamp = value.taskRevision ?? -1;
+    const taskCut = { generation: value.generation, cut: value.revision };
+    const incomingTasks = new Map(value.inbox.tasks.map((t) => [t.id, t]));
+    const nextTasks: TaskRecord[] = [];
+    if (value.taskDirectory === null) {
+      // Unscoped view snapshots carry zero task-removal proof: preserve
+      // existing tasks without advancing baselineTaskRevision or tombstoning.
+      for (const task of value.inbox.tasks) {
+        const accepted = acceptTaskEvidence(task.id, baseTaskStamp, taskCut);
+        const protectedReceipt = !accepted
+          ? taskReceipts.get(task.id)
+          : undefined;
+        nextTasks.push(protectedReceipt ? protectedReceipt.task : task);
+      }
+      for (const prev of current.inbox.tasks) {
+        if (incomingTasks.has(prev.id)) continue;
+        const protectedReceipt = taskReceipts.get(prev.id);
+        nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
+      }
+      for (const [id, receipt] of taskReceipts) {
+        if (!nextTasks.some((t) => t.id === id)) {
+          nextTasks.push(receipt.task);
+        }
+      }
+    } else if (typeof value.taskDirectory === "string") {
+      const scopeLeaf = nextDirIndex.resolve(value.taskDirectory);
+      baselineTaskRevision = Math.max(baselineTaskRevision, baseTaskStamp);
+      for (const task of value.inbox.tasks) {
+        const accepted = acceptTaskEvidence(task.id, baseTaskStamp, taskCut);
+        const protectedReceipt = !accepted
+          ? taskReceipts.get(task.id)
+          : undefined;
+        nextTasks.push(protectedReceipt ? protectedReceipt.task : task);
+      }
+      for (const prev of current.inbox.tasks) {
+        if (incomingTasks.has(prev.id)) continue;
+        if (nextDirIndex.resolve(prev.directory) !== scopeLeaf) {
+          const protectedReceipt = taskReceipts.get(prev.id);
+          nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
+          continue;
+        }
+        if (!acceptTaskEvidence(prev.id, baseTaskStamp, taskCut)) {
+          const protectedReceipt = taskReceipts.get(prev.id);
+          nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
+        }
+      }
+      for (const [id, receipt] of taskReceipts) {
+        const inScope =
+          nextDirIndex.resolve(receipt.task.directory) === scopeLeaf ||
+          incomingTasks.has(id);
+        if (inScope && receipt.revision <= baseTaskStamp) {
+          taskReceipts.delete(id);
+        } else if (!nextTasks.some((t) => t.id === id)) {
+          nextTasks.push(receipt.task);
+        }
+      }
+    } else {
+      baselineTaskRevision = Math.max(baselineTaskRevision, baseTaskStamp);
+      for (const task of value.inbox.tasks) {
+        const accepted = acceptTaskEvidence(task.id, baseTaskStamp, taskCut);
+        const protectedReceipt = !accepted
+          ? taskReceipts.get(task.id)
+          : undefined;
+        nextTasks.push(protectedReceipt ? protectedReceipt.task : task);
+      }
+      for (const prev of current.inbox.tasks) {
+        if (incomingTasks.has(prev.id)) continue;
+        if (!acceptTaskEvidence(prev.id, baseTaskStamp, taskCut)) {
+          const protectedReceipt = taskReceipts.get(prev.id);
+          nextTasks.push(protectedReceipt ? protectedReceipt.task : prev);
+        }
+      }
+      for (const [id, receipt] of taskReceipts) {
+        if (receipt.revision <= baseTaskStamp) {
+          taskReceipts.delete(id);
+        } else if (!nextTasks.some((t) => t.id === id)) {
+          nextTasks.push(receipt.task);
+        }
+      }
+    }
     const entityFloor = Math.max(entityBaselineRevision, entityStreamRevision);
     const shouldApplyEntities =
       (value.entityRevision === undefined && entityStreamRevision < 0) ||
@@ -1331,13 +1481,43 @@ export function createInbox(
     directoryIndex = undefined;
     const equal = equalRecordContent(previous, current.inbox);
     if (equal) current.inbox = previous;
-    if (value.epoch !== undefined && value.epoch >= (currentEpoch?.() ?? 0)) {
-      taskScope = currentScope?.();
-      if (taskScope) {
-        answerTasks(taskScope);
-        recordScopeOpened(taskScope);
-      } else resolveTasks();
-    } else resolveTasks();
+    const nextTaskScope = resolveInboxBaselineTaskScope({
+      taskDirectory: value.taskDirectory,
+      epoch: value.epoch,
+      currentEpoch: currentEpoch?.() ?? 0,
+      currentScope: currentScope?.(),
+    });
+    if (value.taskDirectory === null) {
+      taskScope = undefined;
+      resolveTasks();
+    } else if (typeof value.taskDirectory === "string") {
+      if (nextTaskScope !== undefined) {
+        const scopeLeaf = nextDirIndex.resolve(value.taskDirectory);
+        const active = currentScope?.();
+        const effectiveScope = active !== undefined &&
+            nextDirIndex.resolve(active) === scopeLeaf
+          ? active
+          : nextTaskScope;
+        taskScope = effectiveScope;
+        const scopedTasks = current.inbox.tasks.filter((task) =>
+          nextDirIndex.resolve(task.directory) === scopeLeaf ||
+          incomingTasks.has(task.id)
+        );
+        answerTasks(effectiveScope, scopedTasks);
+        recordScopeOpened(effectiveScope);
+      } else {
+        resolveTasks();
+      }
+    } else if (nextTaskScope !== undefined) {
+      taskScope = nextTaskScope;
+      answerTasks(nextTaskScope, current.inbox.tasks);
+      recordScopeOpened(nextTaskScope);
+    } else {
+      if (value.epoch !== undefined && value.epoch >= (currentEpoch?.() ?? 0)) {
+        taskScope = undefined;
+      }
+      resolveTasks();
+    }
     current.ready = true;
     projectsConfirmed = true;
     const overlayChanged = recomputeOverlay();
@@ -1694,6 +1874,7 @@ export function createInbox(
           : null;
         if (paintEntity(key, nextValue)) serverEntities.push(key);
       }
+      const paintedLeaves = new Set<string>();
       for (const task of facts.tasks) {
         if (
           !acceptTaskEvidence(task.id, facts.revision, {
@@ -1702,11 +1883,29 @@ export function createInbox(
         ) continue;
         if (!paintTask(task)) continue;
         taskReceipts.set(task.id, { revision: facts.revision, task });
+        paintedLeaves.add(resolveDirectory(task.directory));
         changed = true;
       }
       if (changed || serverEntities.length) {
-        const scope = currentScope?.() ?? taskScope;
-        if (changed && scope) answerTasks(scope);
+        for (const leaf of paintedLeaves) {
+          if (liveProjectTasks.has(leaf)) {
+            const liveScope = taskScope !== undefined &&
+                resolveDirectory(taskScope) === leaf
+              ? taskScope
+              : leaf;
+            answerTasks(liveScope);
+          } else if (projectTasks.has(leaf)) {
+            setCanonicalTaskAnswer(
+              retainedTaskAnswers,
+              leaf,
+              current.inbox.tasks.filter((task) =>
+                resolveDirectory(task.directory) === leaf
+              ),
+              resolveDirectory,
+            );
+            resolveTasks();
+          }
+        }
         const overlayChanged = recomputeOverlay();
         const observedKeys = mergeObservedEntityKeys(
           serverEntities,
@@ -1774,9 +1973,11 @@ export function createInbox(
           byProject.set(leaf, list);
         }
         for (const [leaf, list] of byProject) {
-          retainedTaskAnswers.set(
+          setCanonicalTaskAnswer(
+            retainedTaskAnswers,
             leaf,
             list.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id)),
+            (dir) => index.resolve(dir),
           );
         }
       }
@@ -1802,36 +2003,64 @@ export function createInbox(
     seedProjects(entries) {
       if (current.ready || generation !== undefined || !entries.length) return;
       const index = currentDirectoryIndex();
+      const resolve = (dir: string) => index.resolve(dir);
       const byLeaf = new Map<string, TaskRecord[]>();
+      const affected = new Set<string>();
+      let openedChanged = false;
       for (const entry of entries) {
-        const leaf = index.resolve(entry.directory);
-        const sorted = [...entry.tasks].sort((a, b) =>
-          a.order - b.order || a.id.localeCompare(b.id)
-        );
-        byLeaf.set(leaf, sorted);
-        if (entry.openedSessions) {
-          retainedOpenedMarks.set(leaf, openedMarkMap(entry.openedSessions));
+        const leaf = resolve(entry.directory);
+        if (!projectTasks.has(leaf)) {
+          const sorted = [...entry.tasks].sort((a, b) =>
+            a.order - b.order || a.id.localeCompare(b.id)
+          );
+          byLeaf.set(leaf, sorted);
+          affected.add(leaf);
+        }
+        if (
+          entry.openedSessions &&
+          canMergeProjectOpenedMarks({
+            hasLiveTasks: liveProjectTasks.has(leaf),
+            hasLiveOpened: liveOpenedScopes.has(leaf),
+            source: "cached",
+          })
+        ) {
+          const nextMarks = openedMarkMap(entry.openedSessions);
+          const previousMarks = retainedOpenedMarks.get(leaf);
+          const sameMarks = previousMarks &&
+            previousMarks.size === nextMarks.size &&
+            [...nextMarks].every(([id, mark]) =>
+              previousMarks.has(id) &&
+              previousMarks.get(id)?.openedAt === mark.openedAt
+            );
+          if (!sameMarks) {
+            retainedOpenedMarks.set(leaf, nextMarks);
+            openedChanged = true;
+            affected.add(leaf);
+          }
         }
       }
-      const kept = current.inbox.tasks.filter((existing) =>
-        !byLeaf.has(index.resolve(existing.directory))
-      );
-      const next = [...kept, ...[...byLeaf.values()].flat()].sort((a, b) =>
-        a.order - b.order || a.id.localeCompare(b.id)
-      );
-      const reconciled = reconcileKeyed(
-        current.inbox.tasks,
-        next,
-        (task) => task.id,
-      );
-      current.inbox = serializableInbox({
-        ...current.inbox,
-        tasks: reconciled,
-      });
-      for (const [leaf, sorted] of byLeaf) {
-        retainedTaskAnswers.set(leaf, sorted);
+      if (!byLeaf.size && !openedChanged) return;
+      if (byLeaf.size) {
+        const kept = current.inbox.tasks.filter((existing) =>
+          !byLeaf.has(resolve(existing.directory))
+        );
+        const next = [...kept, ...[...byLeaf.values()].flat()].sort((a, b) =>
+          a.order - b.order || a.id.localeCompare(b.id)
+        );
+        const reconciled = reconcileKeyed(
+          current.inbox.tasks,
+          next,
+          (task) => task.id,
+        );
+        current.inbox = serializableInbox({
+          ...current.inbox,
+          tasks: reconciled,
+        });
+        for (const [leaf, sorted] of byLeaf) {
+          setCanonicalTaskAnswer(retainedTaskAnswers, leaf, sorted, resolve);
+        }
+        resolveTasks();
       }
-      resolveTasks();
       const overlayChanged = recomputeOverlay();
       advance();
       if (overlayChanged.length) {
@@ -1839,9 +2068,9 @@ export function createInbox(
       }
       publish({
         baseline: false,
-        projects: [...byLeaf.keys()],
+        projects: [...affected],
         sessions: [],
-        tasks: true,
+        tasks: byLeaf.size > 0,
         discovery: false,
       });
     },
@@ -1853,6 +2082,7 @@ export function createInbox(
       projectsConfirmed = false;
       retainedTaskAnswers.clear();
       retainedOpenedMarks.clear();
+      liveOpenedScopes.clear();
       taskAnswers.clear();
       taskScope = undefined;
       projectTasks.clear();
@@ -1911,9 +2141,11 @@ export function createInbox(
       const leafTasks = reconciled.filter((task) =>
         index.resolve(task.directory) === leaf
       );
-      const hadAnswer = projectTasks.has(leaf);
+      const hadMatchingAnswer = liveProjectTasks.has(leaf) ||
+        (projectTasks.has(leaf) &&
+          equalRecordContent(projectTasks.get(leaf), leafTasks));
       const unchanged = equalRecordContent(current.inbox.tasks, reconciled);
-      if (unchanged && hadAnswer) return;
+      if (unchanged && hadMatchingAnswer) return;
       if (!unchanged) {
         current.inbox = serializableInbox({
           ...current.inbox,
@@ -1921,7 +2153,12 @@ export function createInbox(
         });
       }
       if (!liveProjectTasks.has(leaf)) {
-        retainedTaskAnswers.set(leaf, leafTasks);
+        setCanonicalTaskAnswer(
+          retainedTaskAnswers,
+          leaf,
+          leafTasks,
+          (dir) => index.resolve(dir),
+        );
       }
       resolveTasks();
       const overlayChanged = recomputeOverlay();
@@ -1937,8 +2174,23 @@ export function createInbox(
         discovery: false,
       });
     },
-    mergeProjectOpenedMarks(directory, opened) {
+    hasLiveTaskScope(directory) {
+      void clock.state.revision;
       const leaf = resolveDirectory(directory);
+      return current.ready && !!taskScope &&
+        resolveDirectory(taskScope) === leaf && liveProjectTasks.has(leaf);
+    },
+    mergeProjectOpenedMarks(directory, opened, options) {
+      const leaf = resolveDirectory(directory);
+      const source = options?.source ?? "live";
+      if (
+        !canMergeProjectOpenedMarks({
+          hasLiveTasks: liveProjectTasks.has(leaf),
+          hasLiveOpened: liveOpenedScopes.has(leaf),
+          source,
+        })
+      ) return;
+      if (source === "live") liveOpenedScopes.add(leaf);
       const next = openedMarkMap(opened);
       const previous = retainedOpenedMarks.get(leaf);
       if (
@@ -1954,6 +2206,7 @@ export function createInbox(
     stop() {
       alive = false;
       projectsConfirmed = false;
+      liveOpenedScopes.clear();
       listeners.clear();
       epoch++;
       recoveryController?.abort();
@@ -2199,12 +2452,16 @@ export function createInbox(
         }
         if (!content.length) return;
         if (
-          taskScope && taskScope === currentScope?.() &&
+          canRecordOpenedInScope(
+            taskScope,
+            currentScope?.(),
+            resolveDirectory,
+          ) &&
           content.some((op) =>
             op.op === "task.upsert" || op.op === "task.remove"
           )
         ) {
-          answerTasks(taskScope);
+          answerTasks(taskScope!);
         }
         const overlayChanged = recomputeOverlay();
         advance();

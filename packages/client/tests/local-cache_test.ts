@@ -15,19 +15,25 @@ import { onBrowserStorageUnavailable } from "../browser-storage.ts";
 import {
   buildCachedDisplayCatalog,
   buildCachedTranscript,
+  type CachedProject,
   type CachedTranscript,
   createMemoryCacheStorage,
   estimateTranscriptBytes,
   fitTranscriptBodies,
+  hasCachedProjectTasks,
+  isProvenCachedSessionPreview,
   isTransientInboxMessage,
   joinTranscriptUse,
   LocalCache,
+  type LocalCacheStorage,
   MAX_CACHED_CATALOGS,
   MAX_CACHED_TRANSCRIPT_ITEMS,
   mergeUpsertOnlyProject,
   mergeUpsertOnlyRoster,
+  patchCachedProject,
   readCachedTranscript,
   selectCachedProjectPreview,
+  selectCachedSessionPreview,
   selectTranscriptEvictions,
   selectWarmTranscripts,
   stripTransientInboxMessages,
@@ -1068,5 +1074,487 @@ Deno.test("2.453b: buildCachedDisplayCatalog, toRetainedDisplayCatalog, and Loca
   assertEquals(reloaded.catalog("host", "/dir-1"), undefined);
   assert(
     reloaded.catalog("host", `/dir-${MAX_CACHED_CATALOGS + 1}`) !== undefined,
+  );
+});
+
+Deno.test("2.471: hasCachedProjectTasks and isProvenCachedSessionPreview enforce complete ancestry and task inventory", () => {
+  const placeholder: CachedProject = {
+    directory: "/p",
+    tasks: [],
+    recentSessions: [],
+    taskVersion: -1,
+    tasksPageSize: 0,
+    tasksComplete: false,
+    tasksCursor: null,
+    lastActivity: null,
+    sessionCount: null,
+    scopesKey: "/p",
+    recentLimit: 0,
+    savedAt: 1,
+  };
+  assertEquals(hasCachedProjectTasks(undefined), false);
+  assertEquals(hasCachedProjectTasks(placeholder), false);
+  assertEquals(
+    hasCachedProjectTasks({ ...placeholder, taskVersion: 0 }),
+    true,
+  );
+  assertEquals(
+    hasCachedProjectTasks({ ...placeholder, tasksComplete: true }),
+    true,
+  );
+  assertEquals(
+    hasCachedProjectTasks({
+      ...placeholder,
+      tasks: [{
+        id: "t1",
+        directory: "/p",
+        name: "T1",
+        order: 0,
+        sessions: ["s1"],
+      }],
+    }),
+    true,
+  );
+
+  const task = {
+    id: "t1",
+    directory: "/p",
+    name: "T1",
+    order: 0,
+    sessions: ["s-root"],
+  };
+  const baseNode = (
+    overrides: Partial<import("@otk/protocol").SessionHierarchyNode>,
+  ): import("@otk/protocol").SessionHierarchyNode => ({
+    familyID: "s-root",
+    rootID: "s-root",
+    anchorID: "s-root",
+    projectDirectory: "/p",
+    ancestry: "complete",
+    mandatory: false,
+    followParent: true,
+    membership: {
+      kind: "assigned",
+      taskID: "t1",
+      taskDirectory: "/p",
+      rootID: "s-root",
+    },
+    taskID: "t1",
+    ...overrides,
+  });
+  const assignedComplete = {
+    sessionID: "s-helper",
+    destination: {
+      directory: "/p",
+      task,
+      hierarchy: baseNode({}),
+    },
+  };
+  assertEquals(
+    isProvenCachedSessionPreview(assignedComplete, "s-helper", false),
+    true,
+  );
+  assertEquals(
+    isProvenCachedSessionPreview(assignedComplete, "other", true),
+    false,
+  );
+  assertEquals(
+    isProvenCachedSessionPreview(
+      {
+        ...assignedComplete,
+        destination: {
+          ...assignedComplete.destination,
+          hierarchy: baseNode({ ancestry: "unresolved" }),
+        },
+      },
+      "s-helper",
+      true,
+    ),
+    false,
+  );
+  const unassignedComplete = {
+    sessionID: "s-legacy",
+    destination: {
+      directory: "/p",
+      hierarchy: baseNode({
+        familyID: "s-legacy",
+        rootID: "s-legacy",
+        anchorID: "s-legacy",
+        ancestry: "complete",
+        membership: { kind: "unassigned", rootID: "s-legacy" },
+        taskID: undefined,
+      }),
+    },
+  };
+  assertEquals(
+    isProvenCachedSessionPreview(unassignedComplete, "s-legacy", false),
+    false,
+  );
+  assertEquals(
+    isProvenCachedSessionPreview(unassignedComplete, "s-legacy", true),
+    true,
+  );
+  const pendingIncomplete = {
+    sessionID: "s-orphan",
+    destination: {
+      directory: "/p",
+      hierarchy: baseNode({
+        familyID: "s-missing",
+        rootID: undefined,
+        anchorID: "s-missing",
+        ancestry: "unresolved",
+        membership: { kind: "pending" },
+        taskID: undefined,
+      }),
+    },
+  };
+  assertEquals(
+    isProvenCachedSessionPreview(pendingIncomplete, "s-orphan", true),
+    false,
+  );
+});
+
+Deno.test("2.471: LocalCache loadRoster principal guard, hardened loadProject/deleteProject, updateProject serialization, and warmProjects memory hits", async () => {
+  const base = createMemoryCacheStorage();
+  const origin = "http://localhost:1599";
+  let getGate: PromiseWithResolvers<void> | undefined;
+  let delGate: PromiseWithResolvers<void> | undefined;
+  let putGate: PromiseWithResolvers<void> | undefined;
+  let projectGets = 0;
+  const storage: LocalCacheStorage = {
+    async get<T>(store: "sidebar" | "transcripts", key: readonly string[]) {
+      if (store === "sidebar" && key[2] === "project") {
+        projectGets++;
+      }
+      if (getGate) await getGate.promise;
+      return await base.get<T>(store, key);
+    },
+    async put(
+      store: "sidebar" | "transcripts",
+      key: readonly string[],
+      value: unknown,
+    ) {
+      if (putGate) await putGate.promise;
+      return await base.put(store, key, value);
+    },
+    async del(store: "sidebar" | "transcripts", key: readonly string[]) {
+      if (delGate) await delGate.promise;
+      return await base.del(store, key);
+    },
+    listTranscriptMeta: base.listTranscriptMeta,
+    listSessions: base.listSessions,
+    putSessions: base.putSessions,
+    listCatalogs: base.listCatalogs,
+    close: base.close,
+  };
+
+  // Seed principal A roster and project.
+  const seed = new LocalCache(origin, {
+    storage: base,
+    principalStore: fakePrincipalStore(),
+    now: () => 10,
+  });
+  seed.setPrincipal("A");
+  await seed.saveRoster({
+    projects: [{ directory: "/p", added: true, inactive: false, lastVisit: 1 }],
+    summaries: { "/p": summary("/p", 1) },
+  });
+  await seed.saveProject(
+    patchCachedProject("/p", undefined, {
+      tasks: [{
+        id: "t1",
+        directory: "/p",
+        name: "One",
+        order: 0,
+        sessions: ["s1"],
+      }],
+      taskVersion: 1,
+      tasksComplete: true,
+    }),
+  );
+
+  // 1. loadRoster aborts cleanly on principal switch without mutating #roster.
+  const cache = new LocalCache(origin, {
+    storage,
+    principalStore: fakePrincipalStore(),
+    now: () => 20,
+  });
+  cache.setPrincipal("A");
+  getGate = Promise.withResolvers<void>();
+  const rosterRead = cache.loadRoster();
+  cache.setPrincipal("B");
+  getGate.resolve();
+  getGate = undefined;
+  assertEquals(await rosterRead, undefined);
+  assertEquals(cache.roster, undefined);
+
+  // 2. loadProject deduplicates concurrent IDB reads and does not overwrite fresher saveProject.
+  cache.setPrincipal("A");
+  projectGets = 0;
+  getGate = Promise.withResolvers<void>();
+  const r1 = cache.loadProject("/p");
+  const r2 = cache.loadProject("/p");
+  assertEquals(projectGets, 1);
+  await cache.saveProject(
+    patchCachedProject("/p", undefined, {
+      tasks: [{
+        id: "t2",
+        directory: "/p",
+        name: "Fresher",
+        order: 0,
+        sessions: ["s2"],
+      }],
+      taskVersion: 2,
+      tasksComplete: true,
+    }),
+  );
+  getGate.resolve();
+  getGate = undefined;
+  const [v1, v2] = await Promise.all([r1, r2]);
+  assertEquals(v1?.tasks.map((t) => t.id), ["t2"]);
+  assertEquals(v2?.tasks.map((t) => t.id), ["t2"]);
+  assertEquals(cache.project("/p")?.tasks.map((t) => t.id), ["t2"]);
+
+  // 3. deleteProject clears in-flight loadProject started BEFORE and DURING storage.del (no resurrection).
+  const cacheDel = new LocalCache(origin, {
+    storage,
+    principalStore: fakePrincipalStore(),
+    now: () => 30,
+  });
+  cacheDel.setPrincipal("A");
+  getGate = Promise.withResolvers<void>();
+  const loadBefore = cacheDel.loadProject("/p");
+  delGate = Promise.withResolvers<void>();
+  const deleting = cacheDel.deleteProject("/p");
+  // Let deleteProject reach storage.del, then start another loadProject during del.
+  await Promise.resolve();
+  await Promise.resolve();
+  const loadDuring = cacheDel.loadProject("/p");
+  getGate.resolve();
+  getGate = undefined;
+  await Promise.all([loadBefore, loadDuring]);
+  delGate.resolve();
+  delGate = undefined;
+  await deleting;
+  assertEquals(cacheDel.project("/p"), undefined);
+  assertEquals(await cacheDel.loadProject("/p"), undefined);
+
+  // 4. updateProject serializes overlapping mutations preserving sibling fields,
+  // and guards principal switch during saveProject.
+  const cacheUpd = new LocalCache(origin, {
+    storage,
+    principalStore: fakePrincipalStore(),
+    now: () => 40,
+  });
+  cacheUpd.setPrincipal("A");
+  const u1 = cacheUpd.updateProject(
+    "/u",
+    (existing) =>
+      patchCachedProject("/u", existing, {
+        tasks: [{
+          id: "t-u",
+          directory: "/u",
+          name: "U",
+          order: 0,
+          sessions: ["su"],
+        }],
+        taskVersion: 1,
+        tasksComplete: true,
+      }),
+  );
+  const u2 = cacheUpd.updateProject(
+    "/u",
+    (existing) =>
+      patchCachedProject("/u", existing, {
+        openedSessions: { su: 100 },
+      }),
+  );
+  await Promise.all([u1, u2]);
+  assertEquals(cacheUpd.project("/u")?.tasks.map((t) => t.id), ["t-u"]);
+  assertEquals(cacheUpd.project("/u")?.openedSessions, { su: 100 });
+
+  putGate = Promise.withResolvers<void>();
+  const switchedWrite = cacheUpd.updateProject(
+    "/u",
+    (existing) =>
+      patchCachedProject("/u", existing, {
+        openedSessions: { su: 200 },
+      }),
+  );
+  await Promise.resolve();
+  await Promise.resolve();
+  cacheUpd.setPrincipal("B");
+  putGate.resolve();
+  putGate = undefined;
+  assertEquals(await switchedWrite, undefined);
+  assertEquals(cacheUpd.project("/u"), undefined);
+
+  // 5. warmProjects delivers already-in-memory projects to onProject.
+  const cacheWarm = new LocalCache(origin, {
+    storage: base,
+    principalStore: fakePrincipalStore(),
+    now: () => 50,
+  });
+  cacheWarm.setPrincipal("A");
+  await cacheWarm.saveProject(
+    patchCachedProject("/mem", undefined, {
+      tasks: [{
+        id: "tm",
+        directory: "/mem",
+        name: "Mem",
+        order: 0,
+        sessions: [],
+      }],
+      taskVersion: 1,
+      tasksComplete: true,
+    }),
+  );
+  const delivered: string[] = [];
+  await cacheWarm.warmProjects(["/mem"], () => true, (project) => {
+    delivered.push(project.directory);
+  });
+  assertEquals(delivered, ["/mem"]);
+});
+
+Deno.test("2.471: selectCachedSessionPreview resolves offline helpers without ?root=, worktree tasks via cachedDirectory, and legacy sessions while rejecting incomplete/placeholder hits", () => {
+  const wtTask = {
+    id: "t-wt",
+    directory: "/wt",
+    name: "Worktree Task",
+    order: 0,
+    sessions: ["ses-root"],
+  };
+  const project: CachedProject = {
+    directory: "/repo",
+    tasks: [wtTask],
+    recentSessions: [],
+    taskVersion: 2,
+    tasksPageSize: 50,
+    tasksComplete: true,
+    tasksCursor: null,
+    lastActivity: 100,
+    sessionCount: 3,
+    scopesKey: "/repo\0/wt",
+    recentLimit: 10,
+    savedAt: 1,
+  };
+  const facts = new Map([
+    [
+      "ses-helper",
+      {
+        id: "ses-helper",
+        directory: "/wt",
+        parentID: "ses-root",
+        title: "Helper",
+        time: { created: 2, updated: 2 },
+      },
+    ],
+    [
+      "ses-orphan",
+      {
+        id: "ses-orphan",
+        directory: "/repo",
+        parentID: "ses-missing",
+        title: "Orphan",
+        time: { created: 3, updated: 3 },
+      },
+    ],
+    [
+      "ses-legacy-old",
+      {
+        id: "ses-legacy-old",
+        directory: "/repo",
+        title: "Legacy Older Than Recent",
+        time: { created: 1, updated: 1 },
+      },
+    ],
+  ]);
+
+  // 1. Offline helper without ?root= resolves through seeded openTasks root and carries cachedDirectory: "/repo".
+  const helperPreview = selectCachedSessionPreview(
+    [project],
+    "ses-helper",
+    [],
+    undefined,
+    (id) => facts.get(id),
+  );
+  assertEquals(helperPreview?.sessionID, "ses-helper");
+  assertEquals(helperPreview?.cachedDirectory, "/repo");
+  assertEquals(helperPreview?.destination.task?.id, "t-wt");
+  assertEquals(helperPreview?.destination.hierarchy.ancestry, "complete");
+  assertEquals(
+    helperPreview?.destination.hierarchy.membership?.kind,
+    "assigned",
+  );
+
+  // 2. Worktree extraTasks match canonical project via resolveDirectory.
+  const emptyCanonical: CachedProject = {
+    ...project,
+    tasks: [],
+    tasksComplete: false,
+    taskVersion: -1,
+  };
+  const wtExtraPreview = selectCachedSessionPreview(
+    [emptyCanonical],
+    "ses-helper",
+    [wtTask],
+    undefined,
+    (id) => facts.get(id),
+    (dir) => (dir === "/wt" ? "/repo" : dir),
+  );
+  assertEquals(wtExtraPreview?.cachedDirectory, "/repo");
+  assertEquals(wtExtraPreview?.destination.task?.id, "t-wt");
+
+  // 3. Legacy taskless session older than recentSessions resolves as unassigned when task inventory exists.
+  const legacyPreview = selectCachedSessionPreview(
+    [project],
+    "ses-legacy-old",
+    [],
+    undefined,
+    (id) => facts.get(id),
+  );
+  assertEquals(legacyPreview?.sessionID, "ses-legacy-old");
+  assertEquals(legacyPreview?.cachedDirectory, "/repo");
+  assertEquals(legacyPreview?.destination.task, undefined);
+  assertEquals(legacyPreview?.destination.hierarchy.ancestry, "complete");
+  assertEquals(
+    legacyPreview?.destination.hierarchy.membership?.kind,
+    "unassigned",
+  );
+
+  // 4. Unresolved helper ancestry is rejected (never misclassified as Discovered).
+  assertEquals(
+    selectCachedSessionPreview(
+      [project],
+      "ses-orphan",
+      [],
+      undefined,
+      (id) => facts.get(id),
+    ),
+    undefined,
+  );
+
+  // 5. Taskless placeholder project rejects unassigned session.
+  const placeholder: CachedProject = {
+    ...project,
+    tasks: [],
+    tasksComplete: false,
+    taskVersion: -1,
+    recentSessions: [{
+      id: "ses-legacy-old",
+      directory: "/repo",
+      title: "Legacy Older Than Recent",
+      timeCreated: 1,
+    }],
+  };
+  assertEquals(
+    selectCachedSessionPreview(
+      [placeholder],
+      "ses-legacy-old",
+      [],
+      undefined,
+      (id) => facts.get(id),
+    ),
+    undefined,
   );
 });

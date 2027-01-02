@@ -393,6 +393,12 @@ export class MetadataHydrator {
   }
 
   reset(): void {
+    this.#controller.abort();
+    if (!this.#stopped) this.#controller = new AbortController();
+    this.#inFlight = undefined;
+    this.#summaries = {};
+    this.#tasks = [];
+    this.#currentDirectory = undefined;
     this.#attemptedTaskSessions.clear();
     this.#attemptedSessions.clear();
     this.#attemptedTasks.clear();
@@ -426,22 +432,30 @@ export class MetadataHydrator {
     summary: ProjectSummary,
     entry: DeliveredProjectTasks,
   ): Promise<void> {
+    const expectedPrincipal = this.#cache.principal;
+    if (!expectedPrincipal) return;
     try {
-      const existing = await this.#ensureLoaded(entry.directory);
-      if (
-        this.#stopped ||
-        this.#deliveredTasks.get(entry.directory) !== entry.taskVersion ||
-        !shouldOverwriteDeliveredTasks(existing, entry, this.#settings)
-      ) return;
-      await this.#savePatch(entry.directory, summary, existing, {
-        tasks: [...entry.tasks].sort((a, b) =>
-          a.order - b.order || a.id.localeCompare(b.id)
-        ),
-        taskVersion: entry.taskVersion,
-        tasksPageSize: this.#settings.tasksPageSize,
-        tasksComplete: true,
-        tasksCursor: null,
-      });
+      await this.#updateProject(
+        entry.directory,
+        summary,
+        expectedPrincipal,
+        (current) => {
+          if (
+            this.#stopped ||
+            this.#deliveredTasks.get(entry.directory) !== entry.taskVersion ||
+            !shouldOverwriteDeliveredTasks(current, entry, this.#settings)
+          ) return undefined;
+          return {
+            tasks: [...entry.tasks].sort((a, b) =>
+              a.order - b.order || a.id.localeCompare(b.id)
+            ),
+            taskVersion: entry.taskVersion,
+            tasksPageSize: this.#settings.tasksPageSize,
+            tasksComplete: true,
+            tasksCursor: null,
+          };
+        },
+      );
     } catch {
       // The cache is an optimization; the delivered snapshot stays live.
     }
@@ -464,7 +478,7 @@ export class MetadataHydrator {
     if (!step) return;
     const key = hydrationStepKey(step);
     const promise = this.#run(step).finally(() => {
-      if (this.#inFlight?.key === key) this.#inFlight = undefined;
+      if (this.#inFlight?.promise === promise) this.#inFlight = undefined;
       if (!this.#stopped) this.#schedule();
     });
     this.#inFlight = { key, promise };
@@ -496,12 +510,18 @@ export class MetadataHydrator {
   }
 
   async #run(step: HydrationStep): Promise<void> {
+    const expectedPrincipal = this.#cache.principal;
     const signal = this.#controller.signal;
-    if (signal.aborted) return;
+    if (!expectedPrincipal || signal.aborted) return;
     try {
       const existing = await this.#ensureLoaded(step.directory);
       const summary = this.#summaries[step.directory];
-      if (!summary || signal.aborted) return;
+      if (
+        !summary || signal.aborted ||
+        this.#cache.principal !== expectedPrincipal
+      ) {
+        return;
+      }
 
       if (step.kind === "task-sessions") {
         const task = this.#tasks.find((t) => t.id === step.taskID);
@@ -518,14 +538,33 @@ export class MetadataHydrator {
         }
         this.#attemptedTaskSessions.set(step.taskID, stamp);
         const sessions = await this.#rpc.taskSessions(step.taskID, signal);
-        if (signal.aborted) return;
-        await this.#savePatch(step.directory, summary, existing, {
-          taskSessions: {
-            ...existing?.taskSessions,
-            [step.taskID]: sessions,
+        if (signal.aborted || this.#cache.principal !== expectedPrincipal) {
+          return;
+        }
+        const written = await this.#updateProject(
+          step.directory,
+          summary,
+          expectedPrincipal,
+          (current) => {
+            if (signal.aborted) return undefined;
+            return {
+              taskSessions: {
+                ...current?.taskSessions,
+                [step.taskID]: sessions,
+              },
+            };
           },
-        });
-        this.#callbacks.onTaskSessions?.(step.directory, step.taskID, sessions);
+        );
+        if (
+          written && !signal.aborted &&
+          this.#cache.principal === expectedPrincipal
+        ) {
+          this.#callbacks.onTaskSessions?.(
+            step.directory,
+            step.taskID,
+            sessions,
+          );
+        }
       } else if (step.kind === "project-sessions") {
         if (isProjectSessionsFresh(existing, summary, this.#settings)) return;
         const stamp = sessionsHydrationStamp(
@@ -539,21 +578,40 @@ export class MetadataHydrator {
           step.limit,
           signal,
         );
-        if (signal.aborted) return;
-        await this.#savePatch(step.directory, summary, existing, {
-          recentSessions: page.items,
-          lastActivity: summary.lastActivity,
-          sessionCount: summary.sessionCount,
-          scopesKey: projectScopesKey(summary),
-          recentLimit: step.limit,
-        });
-        this.#callbacks.onProjectSessions?.(step.directory, page.items);
+        if (signal.aborted || this.#cache.principal !== expectedPrincipal) {
+          return;
+        }
+        const written = await this.#updateProject(
+          step.directory,
+          summary,
+          expectedPrincipal,
+          (current) => {
+            const latestSummary = this.#summaries[step.directory] ?? summary;
+            if (
+              signal.aborted ||
+              isProjectSessionsFresh(current, latestSummary, this.#settings)
+            ) return undefined;
+            return {
+              recentSessions: page.items,
+              lastActivity: summary.lastActivity,
+              sessionCount: summary.sessionCount,
+              scopesKey: projectScopesKey(summary),
+              recentLimit: step.limit,
+            };
+          },
+        );
+        if (
+          written && !signal.aborted &&
+          this.#cache.principal === expectedPrincipal
+        ) {
+          this.#callbacks.onProjectSessions?.(step.directory, page.items);
+        }
       } else {
         if (isProjectTasksFresh(existing, summary, this.#settings)) return;
-        if (
-          this.#deliveredTasks.get(step.directory) ===
-            (summary.taskVersion ?? 0)
-        ) return;
+        const expectedVersion = summary.taskVersion ?? 0;
+        if (this.#deliveredTasks.get(step.directory) === expectedVersion) {
+          return;
+        }
         const taskStamp = tasksAttemptStamp(
           summary,
           this.#settings,
@@ -566,32 +624,59 @@ export class MetadataHydrator {
           step.limit,
           signal,
         );
-        if (signal.aborted) return;
-        const version = summary.taskVersion ?? 0;
-        const continuing = existing && existing.taskVersion === version &&
-          existing.tasksPageSize === step.limit && step.cursor !== undefined;
-        const merged = continuing ? [...existing.tasks] : [];
-        const byID = new Map(merged.map((t) => [t.id, t]));
-        for (const task of page) byID.set(task.id, task);
-        const tasks = [...byID.values()].sort((a, b) =>
-          a.order - b.order || a.id.localeCompare(b.id)
+        if (signal.aborted || this.#cache.principal !== expectedPrincipal) {
+          return;
+        }
+        let writtenTasks: TaskRecord[] | undefined;
+        const written = await this.#updateProject(
+          step.directory,
+          summary,
+          expectedPrincipal,
+          (current) => {
+            const latestSummary = this.#summaries[step.directory] ?? summary;
+            if (
+              signal.aborted ||
+              (latestSummary.taskVersion ?? 0) !== expectedVersion ||
+              isProjectTasksFresh(current, latestSummary, this.#settings) ||
+              this.#deliveredTasks.get(step.directory) === expectedVersion
+            ) return undefined;
+            const continuing = current &&
+              current.taskVersion === expectedVersion &&
+              current.tasksPageSize === step.limit &&
+              step.cursor !== undefined;
+            const merged = continuing ? [...current.tasks] : [];
+            const byID = new Map(merged.map((t) => [t.id, t]));
+            for (const task of page) byID.set(task.id, task);
+            const tasks = [...byID.values()].sort((a, b) =>
+              a.order - b.order || a.id.localeCompare(b.id)
+            );
+            const complete = page.length < step.limit;
+            const nextCursor = !complete && page.length > 0
+              ? encodeTaskCursor(page[page.length - 1])
+              : null;
+            writtenTasks = tasks;
+            return {
+              tasks,
+              taskVersion: expectedVersion,
+              tasksPageSize: step.limit,
+              tasksComplete: complete,
+              tasksCursor: nextCursor,
+            };
+          },
         );
-        const complete = page.length < step.limit;
-        const nextCursor = !complete && page.length > 0
-          ? encodeTaskCursor(page[page.length - 1])
-          : null;
-        await this.#savePatch(step.directory, summary, existing, {
-          tasks,
-          taskVersion: version,
-          tasksPageSize: step.limit,
-          tasksComplete: complete,
-          tasksCursor: nextCursor,
-        });
-        this.#callbacks.onProjectTasks?.(step.directory, tasks);
+        if (
+          written && writtenTasks && !signal.aborted &&
+          this.#cache.principal === expectedPrincipal
+        ) {
+          this.#callbacks.onProjectTasks?.(step.directory, writtenTasks);
+        }
       }
     } catch (error) {
       if (
-        step.kind === "project-sessions" && isNonRetryableAuthFailure(error)
+        !signal.aborted &&
+        this.#cache.principal === expectedPrincipal &&
+        step.kind === "project-sessions" &&
+        isNonRetryableAuthFailure(error)
       ) {
         this.#authBlockedSessions = true;
       }
@@ -599,19 +684,29 @@ export class MetadataHydrator {
     }
   }
 
-  async #savePatch(
+  async #updateProject(
     directory: string,
     summary: ProjectSummary,
-    existing: CachedProject | undefined,
-    patch: Partial<CachedProject>,
-  ): Promise<void> {
-    await this.#cache.saveProject(
-      patchCachedProject(
+    expectedPrincipal: string,
+    buildPatch: (
+      current: CachedProject | undefined,
+    ) => Partial<CachedProject> | undefined,
+  ): Promise<CachedProject | undefined> {
+    if (this.#stopped || this.#cache.principal !== expectedPrincipal) {
+      return undefined;
+    }
+    return await this.#cache.updateProject(directory, (current) => {
+      if (this.#stopped || this.#cache.principal !== expectedPrincipal) {
+        return undefined;
+      }
+      const patch = buildPatch(current);
+      if (!patch) return undefined;
+      return patchCachedProject(
         directory,
-        existing,
+        current,
         patch,
         projectScopesKey(summary),
-      ),
-    );
+      );
+    });
   }
 }
