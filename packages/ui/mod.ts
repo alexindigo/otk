@@ -1,4 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+export type {
+  PluginModuleLoader,
+  PluginPanelContext,
+  PluginPanelModule,
+} from "./features/plugin-panels.tsx";
 export { default as ProgressStatus } from "./components/ProgressStatus.tsx";
 export { default as ControlValue } from "./components/ControlValue.tsx";
 export { TreeItem, TreeNode } from "./components/Tree.tsx";

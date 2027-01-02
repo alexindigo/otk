@@ -977,6 +977,7 @@ export async function startApplication(
       terminals: terminalSockets,
       inlineImages,
       localFiles,
+      pluginAssets: plugins.assetHandler(),
       peerTransport,
       bindInstanceLifecycle: containers?.configured() || adapterSettings?.live
         ? (lifecycle) => {

@@ -867,6 +867,33 @@ export class RequestTracker {
       }
     }
   }
+  #refuseAutoReplay(item: Pending): boolean {
+    // Admission is pinned at #send before transport invocation. An offline
+    // capture has never submitted input, so its first dispatch is not a replay.
+    if (
+      !item.submitted || !requestMetadata.get(item.state.method)?.noAutoReplay
+    ) return false;
+    if (!item.settled) {
+      const error: PublicFailure = {
+        code: "request.unconfirmed",
+        retry: "none",
+        diagnosticID: randomID(),
+        facts: {
+          ...item.state.facts,
+          outcome: "unknown",
+          reason: "The plugin action could not be confirmed after reconnect.",
+        },
+      };
+      item.state = { ...item.state, phase: "failed", error };
+      item.settled = true;
+      item.reject(new RequestFailure(error));
+      item.cleanup();
+      item.params = undefined;
+      item.canonical = undefined;
+      this.#publish(item);
+    }
+    return true;
+  }
   receive(event: RequestEvent): void {
     if (this.#stopped) return;
     const item = this.#pending.get(event.ref.key);
@@ -936,6 +963,7 @@ export class RequestTracker {
         event.error.code === "request.input-required" &&
         event.error.retry === "same-intent"
       ) {
+        if (this.#refuseAutoReplay(item)) return;
         item.state = {
           ...item.state,
           phase: "waiting",
@@ -969,6 +997,10 @@ export class RequestTracker {
       item.snapshot = false;
       item.state = { ...item.state, seq: event.seq };
       if (event.t === "request.progress") {
+        if (
+          event.progress.code === "input-required" &&
+          this.#refuseAutoReplay(item)
+        ) return;
         item.state = {
           ...item.state,
           phase: event.progress.phase,

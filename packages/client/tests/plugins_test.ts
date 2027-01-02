@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assert, assertEquals } from "@std/assert";
+import { assert, assertEquals, assertRejects, assertThrows } from "@std/assert";
 import type {
   PluginCatalogSnapshot,
   PluginControlReceipt,
@@ -9,9 +9,13 @@ import type {
 import {
   createPlugins,
   joinPluginControls,
+  pluginAssetUrl,
   pluginChoiceKey,
+  pluginPanels,
   shouldClearPluginControlsOnWelcome,
 } from "../plugins.ts";
+import { RequestFailure } from "../failures.ts";
+import { apiBase } from "../auth.ts";
 import { SidecarConnection } from "../connection.ts";
 import { createIndex } from "../index.ts";
 import { createServerResources } from "../server-resources.ts";
@@ -20,6 +24,104 @@ import { fixtureRequests } from "../../../tests/support/request-wire.ts";
 import { fixtureMessagePolicy as messagePolicy } from "../../../tests/support/message-pages.ts";
 
 const sessionID = "tstv1-parent";
+Deno.test("plugin panel URLs retain owning sidecar prefixes and reject escaping paths", () => {
+  const digest = "a".repeat(64), api = apiBase("https://remote.test/prefix");
+  assertEquals(
+    pluginAssetUrl(api, "user", "example", digest, "ui/client.mjs"),
+    `https://remote.test/prefix/api/plugins/user/example/${digest}/ui/client.mjs`,
+  );
+  for (
+    const path of [
+      "/client.js",
+      "../client.js",
+      "x\\client.js",
+      "%2e/client.js",
+      "a//b.js",
+    ]
+  ) {
+    assertThrows(
+      () => pluginAssetUrl(api, "user", "example", digest, path),
+      TypeError,
+    );
+  }
+});
+Deno.test("panels consume enabled catalog declarations and preserve view ID across user overrides", () => {
+  const plugin = {
+    ...catalog.plugins[0],
+    digest: "a".repeat(64),
+    clientEntry: "client.js",
+    panels: [{ id: "board", title: "Board", icon: "baby" }],
+  };
+  assertEquals(
+    pluginPanels({ ...catalog, plugins: [plugin] })[0].panelKey,
+    "plugin:example:board",
+  );
+  assertEquals(
+    pluginPanels({ ...catalog, plugins: [{ ...plugin, source: "user" }] })[0]
+      .panelKey,
+    "plugin:example:board",
+  );
+  for (
+    const change of [
+      { enabled: false },
+      { paused: true },
+      { approvalExpired: true },
+      { clientEntry: undefined },
+      { digest: undefined },
+    ]
+  ) {
+    assertEquals(
+      pluginPanels({ ...catalog, plugins: [{ ...plugin, ...change }] }),
+      [],
+    );
+  }
+  const f = fixture();
+  f.model.receive({ ...catalog, t: "plugins.snapshot", plugins: [plugin] });
+  assertEquals(f.model.panels()[0].title, "Board");
+  f.model.stop();
+});
+Deno.test("panel calls use feature-owned RPC once, unwrap results and preserve public handler reasons", async () => {
+  const f = fixture();
+  const result = f.model.callPanel("user", "example", "load", {
+    projectKey: "/p",
+  });
+  assertEquals(f.calls[0].method, "plugins.panel.call");
+  assertEquals(f.calls[0].params, {
+    source: "user",
+    pluginId: "example",
+    method: "load",
+    params: { projectKey: "/p" },
+  });
+  f.calls.shift()!.resolve({ value: { count: 4 } });
+  assertEquals(await result, { count: 4 });
+  const failure = f.model.callPanel("user", "example", "fail");
+  f.calls.shift()!.reject(
+    new RequestFailure({
+      code: "plugin.panel-call-failed",
+      retry: "new-intent",
+      diagnosticID: "test",
+      facts: { reason: "Board unavailable" },
+    }),
+  );
+  await assertRejects(() => failure, Error, "Board unavailable");
+  assertEquals(f.calls.length, 0);
+  f.model.stop();
+});
+Deno.test("panel calls reject a recovered unavailable result without resubmitting the action", async () => {
+  const f = fixture();
+  try {
+    const result = f.model.callPanel("user", "example", "save");
+    f.calls.shift()!.resolve({ resultUnavailable: true });
+    await assertRejects(
+      () => result,
+      Error,
+      "The plugin action completed before reconnect, but its return value is no longer available.",
+    );
+    assertEquals(f.calls, []);
+  } finally {
+    f.model.stop();
+  }
+});
 const catalog: PluginCatalogSnapshot = {
   revision: 1,
   userPluginsAllowed: true,

@@ -25,12 +25,26 @@ export interface PluginControlDecl {
   rootOnly: boolean;
   requiresSettlement: boolean;
 }
+export const pluginIconKeys = ["baby"] as const;
+export interface PluginPanelDecl {
+  id: string;
+  title: string;
+  description?: string;
+  icon: string;
+  styles?: string;
+}
+export interface PluginPanelSummary extends PluginPanelDecl {
+  iconDataUri?: string;
+}
 export interface PluginSummary {
   source: PluginSource;
   pluginId: string;
   name: string;
   version?: string;
   description?: string;
+  digest?: string;
+  clientEntry?: string;
+  panels?: PluginPanelSummary[];
   enabled: boolean;
   revision: number;
   paused: boolean;
@@ -103,6 +117,15 @@ export interface PluginControlReceipt {
   revision: number;
 }
 export interface PluginsRpcMethods {
+  "plugins.panel.call": {
+    params: {
+      source: PluginSource;
+      pluginId: string;
+      method: string;
+      params?: unknown;
+    };
+    result: { value: unknown; resultUnavailable?: true };
+  };
   "plugins.list": {
     params: Record<string, never>;
     result: PluginCatalogSnapshot;
@@ -119,12 +142,21 @@ export interface PluginsRpcMethods {
   };
 }
 export interface PluginsRequestReceipts {
+  "plugin-panel-call": { completed: true };
   "plugin-policy": PluginPolicyReceipt;
   "plugin-control": PluginControlReceipt;
 }
 export const pluginsRequestMetadata: Readonly<
   Record<keyof PluginsRpcMethods, RequestMetadata>
 > = {
+  "plugins.panel.call": {
+    kind: "mutation",
+    pending: "Running plugin action",
+    presentation: "feature-owned",
+    suppressLamp: true,
+    privatePayload: true,
+    noAutoReplay: true,
+  },
   "plugins.list": { kind: "read", pending: "Loading plugins" },
   "plugins.setEnabled": {
     kind: "mutation",

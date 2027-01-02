@@ -17,8 +17,11 @@ import { nativeAttributes } from "./native-attributes.ts";
 import SidebarRail from "./SidebarRail.tsx";
 import ScrollRegion from "./ScrollRegion.tsx";
 import PaneState from "./PaneState.tsx";
+import FeedbackStatus from "./FeedbackStatus.tsx";
 import { contextTarget } from "./context-target.ts";
 import type { PanelPresentation } from "../state/panel-presentation.ts";
+import type { PanelViewState } from "../registries/shell.ts";
+import { panelViewFeedback } from "./panel-view.ts";
 
 /** A feature-agnostic host. Registrations own their content and read public
  * context ports; the panel owns only layout and view selection. */
@@ -29,13 +32,21 @@ export default function RightPanel(props: {
   collapseToggle?: Element;
   ready: boolean;
   controlsReady: boolean;
+  viewState?: (viewId: string) => PanelViewState;
   supports(capability: CapabilityName): boolean;
   onLayout(patch: Partial<Preferences["shellLayout"]>): Promise<void>;
 }): import("solid-js").Element {
   const registry = useUiRegistries().panels;
   const views = createMemo(() => registry.available(props.supports));
+  const unresolved = createMemo(() =>
+    views().some((v) => v.id === props.layout.rightView)
+      ? undefined
+      : props.viewState?.(props.layout.rightView ?? "")
+  );
+  const feedback = createMemo(() => panelViewFeedback(unresolved()));
   const active = createMemo(() =>
-    views().find((v) => v.id === props.layout.rightView) ?? views()[0]
+    views().find((v) => v.id === props.layout.rightView) ??
+      (unresolved() ? undefined : views()[0])
   );
   const report = useOperationReporter();
   const fail = (cause: unknown) =>
@@ -141,7 +152,17 @@ export default function RightPanel(props: {
             <Show
               when={!props.layout.rightCollapsed && active()}
               keyed
-              fallback={<PaneState message="No available views." />}
+              fallback={
+                <PaneState
+                  message={unresolved() === "loading"
+                    ? "Loading panel..."
+                    : unresolved()
+                    ? undefined
+                    : "No available views."}
+                >
+                  <FeedbackStatus feedback={feedback()} fullReason />
+                </PaneState>
+              }
             >
               {(view) => (
                 <section

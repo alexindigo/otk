@@ -38,6 +38,7 @@ import { StorageRequests } from "./requests/storage.ts";
 import type { TerminalSockets } from "./terminals/mux.ts";
 import type { InlineImages } from "./files/inline-images.ts";
 import type { LocalFileHttp } from "./files/local-file-http.ts";
+import type { PluginAssetsHttp } from "./plugins/assets.ts";
 import type { InstanceRegistry, InstanceRuntime } from "./instances.ts";
 import type { RequestHandles } from "./features/request-handles.ts";
 import type { PageSeed } from "./http/static.ts";
@@ -113,6 +114,7 @@ export interface CoreOptions {
   terminals?: TerminalSockets;
   inlineImages?: InlineImages;
   localFiles?: LocalFileHttp;
+  pluginAssets?: PluginAssetsHttp;
   peerTransport?: WebSocketPeerTransport;
   bindInstanceLifecycle?(lifecycle: InstanceLifecycle): void;
   stopInstanceAdmission?(): Promise<void>;
@@ -777,6 +779,7 @@ export async function startCore(options: CoreOptions): Promise<CoreServer> {
       terminals: options.terminals,
       inlineImages: options.inlineImages,
       localFiles: options.localFiles,
+      pluginAssets: options.pluginAssets,
       peerTransport: options.peerTransport,
       operationDiagnostic: (operation, id, cause) =>
         operationDiagnostic(diagnostic, operation, id, cause),

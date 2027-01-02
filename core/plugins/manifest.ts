@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import type { FileRendererDecl } from "@otk/protocol";
-export type { FileRendererDecl } from "@otk/protocol";
+import {
+  type FileRendererDecl,
+  pluginIconKeys,
+  type PluginPanelDecl,
+} from "@otk/protocol";
+export type { FileRendererDecl, PluginPanelDecl } from "@otk/protocol";
 export const pluginHooks = [
   "session.runEnded",
   "session.settled",
@@ -30,10 +34,11 @@ export interface PluginManifest {
   runtime?: { server?: string; client?: string };
   hooks: PluginHook[];
   capabilities: { network: false; sendPrompt: boolean };
-  ui: { composerControls: ComposerControl[] };
+  ui: { composerControls: ComposerControl[]; panels?: PluginPanelDecl[] };
   fileRenderers?: FileRendererDecl[];
 }
 export const pluginIDPattern = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const panelIDPattern = /^[a-z0-9][a-z0-9-]{0,31}$/;
 
 function record(
   value: unknown,
@@ -67,6 +72,46 @@ function runtimePath(value: unknown): string {
     path.split("/").some((part) => !part || part === "." || part === "..")
   ) throw new TypeError("Runtime entry must be a contained relative JS module");
   return path;
+}
+function panelAssetPath(value: unknown, extension: "svg" | "css"): string {
+  const path = text(value, 240);
+  if (
+    !path.endsWith(`.${extension}`) || /[\\:%?#]/.test(path) ||
+    path.split("/").some((part) => !part || part === "." || part === "..")
+  ) throw new TypeError("Panel asset must be a contained relative path");
+  return path;
+}
+export function validatePanels(value: unknown): PluginPanelDecl[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length > 4) {
+    throw new TypeError("Invalid plugin panels");
+  }
+  const ids = new Set<string>();
+  return value.map((raw) => {
+    const item = record(raw, ["id", "title", "description", "icon", "styles"]);
+    if (
+      typeof item.id !== "string" || !panelIDPattern.test(item.id) ||
+      ids.has(item.id)
+    ) {
+      throw new TypeError("Invalid or duplicate panel ID");
+    }
+    ids.add(item.id);
+    const icon =
+      pluginIconKeys.includes(item.icon as typeof pluginIconKeys[number])
+        ? item.icon as string
+        : panelAssetPath(item.icon, "svg");
+    return {
+      id: item.id,
+      title: text(item.title, 60),
+      icon,
+      ...(item.description === undefined
+        ? {}
+        : { description: text(item.description, 200) }),
+      ...(item.styles === undefined
+        ? {}
+        : { styles: panelAssetPath(item.styles, "css") }),
+    };
+  });
 }
 function control(value: unknown): ComposerControl {
   const item = record(value, [
@@ -137,7 +182,13 @@ export function validateManifest(
   if (capabilities.network !== false) {
     throw new TypeError("Network is unsupported");
   }
-  const ui = item.ui === undefined ? {} : record(item.ui, ["composerControls"]);
+  const ui = item.ui === undefined
+    ? {}
+    : record(item.ui, ["composerControls", "panels"]);
+  const panels = validatePanels(ui.panels);
+  if (panels?.length && runtime?.client === undefined) {
+    throw new TypeError("Plugin panels require runtime.client");
+  }
   const controls = ui.composerControls === undefined ? [] : ui.composerControls;
   if (!Array.isArray(controls) || controls.length > 4) {
     throw new TypeError("Too many composer controls");
@@ -177,7 +228,7 @@ export function validateManifest(
       network: false,
       sendPrompt: flag(capabilities.sendPrompt, false),
     },
-    ui: { composerControls },
+    ui: { composerControls, ...(panels === undefined ? {} : { panels }) },
     ...(fileRenderers === undefined ? {} : { fileRenderers }),
   };
 }

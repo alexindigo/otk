@@ -15,6 +15,121 @@ import {
 import { tempDir, test } from "../../support/resources.ts";
 import { fixtureManifest, writePlugin } from "./fixtures.ts";
 
+Deno.test("panels validate bounded identity, text and contained asset paths and require a client", () => {
+  const panel = { id: "board", title: "Board", icon: "baby" };
+  const manifest = {
+    ...fixtureManifest(),
+    runtime: { client: "ui.mjs" },
+    ui: { panels: [panel] },
+  };
+  assertEquals(validateManifest(manifest, "example").ui.panels, [panel]);
+  const custom = {
+    ...panel,
+    id: "p".repeat(32),
+    icon: "icons/board.svg",
+    styles: "ui/board.css",
+    description: "A board",
+  };
+  assertEquals(
+    validateManifest({ ...manifest, ui: { panels: [custom] } }, "example").ui
+      .panels,
+    [custom],
+  );
+  for (
+    const panels of [
+      null,
+      {},
+      Array(5).fill(panel),
+      [panel, panel],
+      ...["Bad", "x".repeat(33), "-x", "../x"].map((id) => [{ ...panel, id }]),
+      ...["", "\n", "x".repeat(61)].map((title) => [{ ...panel, title }]),
+      ...["", "\n", "x".repeat(201)].map((
+        description,
+      ) => [{ ...panel, description }]),
+      ...[
+        "unknown",
+        "../i.svg",
+        "/i.svg",
+        "a\\i.svg",
+        "a:icon.svg",
+        "%2e.svg",
+        "i.svg?q",
+        "i.svg#x",
+      ].map((icon) => [{ ...panel, icon }]),
+      ...["../x.css", "/x.css", "x.js", "x.css%20", "a//x.css"].map((
+        styles,
+      ) => [{ ...panel, styles }]),
+      [{ ...panel, unknown: true }],
+    ]
+  ) {
+    assertThrows(
+      () => validateManifest({ ...manifest, ui: { panels } }, "example"),
+      TypeError,
+    );
+  }
+  assertThrows(
+    () => validateManifest({ ...manifest, runtime: {} }, "example"),
+    TypeError,
+    "runtime.client",
+  );
+  assertEquals(
+    validateManifest(
+      { ...manifest, runtime: {}, ui: { panels: [] } },
+      "example",
+    ).ui.panels,
+    [],
+  );
+});
+
+test("catalog validates panel files and exposes verified icons and client-only installation assets", async () => {
+  const root = await tempDir("panel-catalog-"), builtin = join(root, "builtin");
+  const directory = await writePlugin(builtin);
+  const manifest = {
+    ...fixtureManifest(),
+    runtime: { client: "client.js" },
+    ui: {
+      panels: [{
+        id: "board",
+        title: "Board",
+        icon: "icon.svg",
+        styles: "panel.css",
+      }],
+    },
+  };
+  await Deno.writeTextFile(
+    join(directory, "manifest.json"),
+    JSON.stringify(manifest),
+  );
+  await Deno.writeTextFile(
+    join(directory, "client.js"),
+    "export function mountPanel() {}",
+  );
+  const catalog = new PluginCatalog(root, builtin);
+  assert((await catalog.discover())[0].error);
+  await Deno.writeTextFile(join(directory, "icon.svg"), "<svg/>");
+  assert((await catalog.discover())[0].error);
+  await Deno.writeTextFile(join(directory, "panel.css"), "p { color: red; }");
+  const entry = (await catalog.discover())[0];
+  assertEquals(
+    entry.panels?.[0].iconDataUri,
+    "data:image/svg+xml;base64,PHN2Zy8+",
+  );
+  const installation = await catalog.prepare(entry);
+  assertEquals(installation.entry, undefined);
+  assertEquals(installation.panels, entry.panels);
+  assertEquals(
+    new TextDecoder().decode(installation.assets.get("icon.svg")),
+    "<svg/>",
+  );
+  await Deno.writeTextFile(
+    join(directory, "icon.svg"),
+    "x".repeat(32 * 1024 + 1),
+  );
+  assert((await catalog.discover())[0].error);
+  await Deno.writeFile(join(directory, "icon.svg"), new Uint8Array([255]));
+  assert((await catalog.discover())[0].error);
+});
+
 Deno.test("file renderer declarations normalize extensions without excluding other capabilities", () => {
   const decl = {
     id: "markdown",

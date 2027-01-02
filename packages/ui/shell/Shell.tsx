@@ -199,6 +199,10 @@ import {
 import { bindDestinationRetry } from "./commands/destination-retry.ts";
 import { registerCodeBlockCommands } from "../features/code-blocks.tsx";
 import { registerFileCommands } from "../features/file-paths.tsx";
+import {
+  type PluginModuleLoader,
+  registerPluginPanels,
+} from "../features/plugin-panels.tsx";
 import { registerWorkCommands } from "../features/work.tsx";
 import {
   applicationNotifications,
@@ -314,6 +318,7 @@ export default function Shell(
     policy?: import("@otk/protocol").ClientRequestPolicy;
     build?: string;
     legacyTextSize?: unknown;
+    pluginModuleLoader?: PluginModuleLoader;
   },
 ): import("solid-js").Element {
   const mapPreferences = createSessionMapPreferences(solidState);
@@ -1172,6 +1177,20 @@ export default function Shell(
     run: (_ctx, target: SessionContextTarget) => copyText(target.title),
   }));
   const projects = createMemo(() => resources.projects(now()));
+  const pluginPanels = props.pluginModuleLoader && registerPluginPanels({
+    registry: panels,
+    loader: props.pluginModuleLoader,
+    sidecar: () => project()?.sidecarId ?? LOCAL_SIDECAR,
+    connection: (id) => sidecars.connection(id),
+    plugins: resources.plugins,
+    selection: () => session.state.selection,
+    project,
+    entry: resources.entry,
+    projectLabel: resources.projectLabel,
+    fileFacts: resources.fileFacts,
+    commands,
+  });
+  onCleanup(() => pluginPanels?.dispose());
   const originalTitle = document.title;
   createEffect(
     () => {
@@ -2945,6 +2964,7 @@ export default function Shell(
                 layout={layout()}
                 ready={toggles.state.ready}
                 controlsReady={toggles.state.controlsReady}
+                viewState={pluginPanels?.viewState}
                 supports={(capability) =>
                   resources.advertised(project()?.sidecarId ?? "", capability)}
                 onLayout={saveLayout}

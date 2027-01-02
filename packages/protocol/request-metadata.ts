@@ -10,6 +10,8 @@ export interface RequestMetadata {
   readonly suppressLamp?: true;
   /** Typed input can contain credentials and is never checkpointed in the browser. */
   readonly privatePayload?: true;
+  /** Resume receipts, but never automatically resubmit this action's input. */
+  readonly noAutoReplay?: true;
   /** An opted-in feature can restore its own payload and dispatch admission. */
   readonly choiceCustody?: true;
   /** A feature reconciles its own durable record before any further operation. */

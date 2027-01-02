@@ -35,6 +35,8 @@ import { OwnershipMap } from "../../../core/index/ownership.ts";
 import {
   MAX_RENDER_FILE_BYTES,
   MAX_RENDER_OUTPUT_BYTES,
+  panelCallFailure,
+  parsePanelCallReceipt,
   pluginControlReceipt,
   PluginFeature,
   pluginIdentity,
@@ -62,6 +64,7 @@ import { PromptLedger } from "../../../core/features/prompt-ledger/ledger.ts";
 import type { SessionEntityListener } from "../../../core/features/inbox.ts";
 import { RpcRegistry } from "../../../core/ws/registry.ts";
 import type { RequestExecution } from "../../../core/requests/types.ts";
+import { ExecutionFailure } from "../../../core/requests/failures.ts";
 import { stub } from "../core/rpc_test.ts";
 import { bounded, tempDir, test } from "../../support/resources.ts";
 import { writePlugin } from "./fixtures.ts";
@@ -69,6 +72,120 @@ import { fixturePage } from "../../support/message-pages.ts";
 
 const sessionID = "tstv1-parent";
 const counts = { blocked: 0, working: 0, finished: 0, unseen: 0 };
+
+Deno.test("panel receipts are bounded and plugin public failures retain safe handler wording", () => {
+  assertEquals(
+    parsePanelCallReceipt({ completed: true, arbitrary: "unused" }),
+    { completed: true },
+  );
+  for (const value of [null, {}, false, { completed: false }]) {
+    assertThrows(() => parsePanelCallReceipt(value), TypeError);
+  }
+  const failure = panelCallFailure(new Error("Board unavailable"));
+  assertEquals(failure.facts?.reason, "Board unavailable");
+  assertEquals(
+    panelCallFailure(new Error("x".repeat(2000))).facts?.reason?.length,
+    1000,
+  );
+  assertEquals(
+    panelCallFailure(new Error("token=private /secret/path\nbad")).facts
+      ?.reason,
+    "[redacted] [path] bad",
+  );
+});
+test("panel RPC routes through the plugin request lane and exposes real errors, but rejects disabled plugins", async () => {
+  await using f = await fixture();
+  const calls: unknown[][] = [];
+  f.feature.host.request = <T>(
+    ...args: Parameters<typeof f.feature.host.request>
+  ) => {
+    calls.push(args);
+    return Promise.resolve({ board: 3 } as T);
+  };
+  const params = {
+    source: "builtin",
+    pluginId: "example",
+    method: "load",
+    params: { projectKey: "/p" },
+  };
+  assertEquals(await f.rpc.dispatch("plugins.panel.call", params), {
+    value: { board: 3 },
+  });
+  assertEquals(calls[0].slice(0, 5), ["builtin", "example", "panel", "load", {
+    projectKey: "/p",
+  }]);
+  assertEquals((calls[0][5] as { timeoutMs: number }).timeoutMs, 30_000);
+  f.feature.host.request = () =>
+    Promise.reject(new Error("Board refused this change"));
+  const failure = await assertRejects(() =>
+    f.rpc.dispatch("plugins.panel.call", params)
+  );
+  assertEquals(
+    (failure as ReturnType<typeof panelCallFailure>).facts?.reason,
+    "Board refused this change",
+  );
+  await f.rpc.dispatch("plugins.setEnabled", {
+    source: "builtin",
+    pluginId: "example",
+    enabled: false,
+  });
+  const disabled = await assertRejects(() =>
+    f.rpc.dispatch("plugins.panel.call", params)
+  );
+  assertEquals(
+    (disabled as ReturnType<typeof panelCallFailure>).facts?.reason,
+    "Plugin server is unavailable",
+  );
+});
+test("panel receipt recovery tags unavailable results without rerunning the action and preserves unknown outcomes", async () => {
+  await using f = await fixture();
+  let calls = 0;
+  f.feature.host.request = <T>() => {
+    calls++;
+    return Promise.resolve("unexpected" as T);
+  };
+  const policy = f.rpc.prepare("plugins.panel.call", {
+    source: "builtin",
+    pluginId: "example",
+    method: "save",
+  }).execution!;
+  const receipt = policy.receipt({ value: "private result".repeat(10000) })!;
+  assertEquals(receipt, {
+    kind: "plugin-panel-call",
+    value: { completed: true },
+  });
+  const record = {
+    state: "succeeded",
+    receipt_kind: receipt.kind,
+    receipt_json: JSON.stringify(receipt.value),
+  } as Parameters<typeof policy.recover>[1];
+  const recovered = await policy.recover(
+    f.rpc.context,
+    record,
+    {} as RequestExecution,
+  );
+  assertEquals(recovered, {
+    state: "complete",
+    result: { value: undefined, resultUnavailable: true },
+  });
+  // JSON omits undefined, but must retain the unavailable-result witness.
+  assertEquals(JSON.parse(JSON.stringify(recovered)), {
+    state: "complete",
+    result: { resultUnavailable: true },
+  });
+  const unknown = await assertRejects(
+    () =>
+      policy.recover(f.rpc.context, {
+        ...record,
+        state: "running",
+        receipt_kind: null,
+        receipt_json: null,
+      }, {} as RequestExecution),
+    ExecutionFailure,
+  );
+  assertEquals(unknown.failure.code, "plugin.panel-call-unknown");
+  assertEquals(calls, 0);
+});
 
 Deno.test("file renderer resolution is stable user before builtin then plugin ID, excluding inactive entries", () => {
   function entry(
