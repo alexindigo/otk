@@ -147,11 +147,12 @@ export class TranscriptRepair {
     const previous = this.#work.get(key);
     if (previous && keyedParts) previous.keyedParts = true;
     if (previous?.parts.has(partID)) return;
+    const additional = previous && previous.parts.size === 0 ? 0 : 1;
     let pending = 0;
     for (const work of this.#work.values()) {
       pending += Math.max(1, work.parts.size);
     }
-    if (pending >= this.options.policy.recoverypending) {
+    if (pending + additional > this.options.policy.recoverypending) {
       this.release(session);
       this.#overflow.set(session, { reconciledTerminal: false });
       this.options.reconcile(session);

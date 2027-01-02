@@ -3853,6 +3853,52 @@ Deno.test("reduceMessage preserves settled text part across empty-parts message 
   }
 });
 
+Deno.test("terminal first message repair restores text settled before its header", async function testTerminalFirstHeader() {
+  const messageID = "reply-terminal-first";
+  const partID = "reply-terminal-first:text:0";
+  const repairGate = Promise.withResolvers<MessageFact>();
+  const { bridge, publication, frames, stream } = liveFixture(() =>
+    repairGate.promise
+  );
+  publication.subscriptions(session, 1);
+  const fact: MessageFact = {
+    id: messageID,
+    role: "assistant",
+    time: { created: 1, completed: 2 },
+    terminal: true,
+    parts: [],
+  };
+  try {
+    bridge.transcript({
+      stream,
+      session,
+      upsert: {
+        parts: [{ message: messageID, part: { id: partID, kind: "text" } }],
+      },
+      final: [{
+        key: { message: messageID, part: partID },
+        kind: "text",
+        text: "Hello",
+      }],
+      repair: [{ message: messageID, part: "" }],
+    });
+    await Promise.resolve();
+    repairGate.resolve(fact);
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    const published = frames.findLast(({ op }) =>
+      op.op === "message.upsert" && op.message.id === messageID
+    )?.op;
+    assert(published?.op === "message.upsert");
+    const part = published.message.parts.find((part) => part.id === partID);
+    assert(part?.kind === "text");
+    assertEquals(part.blocks, markdown("Hello"));
+  } finally {
+    repairGate.resolve(fact);
+    await bridge.stopTranscript();
+    publication.stop();
+  }
+});
+
 Deno.test("applyRepair aligns stream/suspension boundary with acquireViewer across close+open and zero-stream rejection", async () => {
   const messageID = "reply-suspended";
   const partID = "p-open";

@@ -21,7 +21,11 @@ import {
   V2NativeError as HarnessError,
   V2OperationFailure as OperationFailure,
 } from "../native-failures.ts";
-import { nativeCursor, nativeForwardCursor } from "../messages.ts";
+import {
+  nativeCursor,
+  nativeForwardCursor,
+  type NativeMessage,
+} from "../messages.ts";
 import { partID } from "../map.ts";
 import { registration } from "../registration.ts";
 
@@ -1410,6 +1414,289 @@ test("reconcileActiveHold reconciles active/missed roots additively without dele
   assertEquals(
     (opsBySession.get(idRevert) ?? []).some((op) =>
       op.op === "message.upsert" && op.message.id === "msg_pre_rev"
+    ),
+    false,
+  );
+});
+
+async function coldHoldFixture(rows: NativeMessage[]) {
+  const { harness, messages } = cfg();
+  const id = "opcv2-ses_cold_hold";
+  const requests: string[] = [];
+  const ops: ContentOp[] = [];
+  const waiters = new Set<{
+    matches(op: ContentOp): boolean;
+    resolve(op: ContentOp): void;
+  }>();
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    function respond(request) {
+      const path = new URL(request.url).pathname;
+      requests.push(path);
+      if (path === "/api/info") {
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      if (path === "/api/debug/location") return Response.json([]);
+      if (path === "/api/session/active") {
+        return Response.json({ data: { ses_cold_hold: { running: true } } });
+      }
+      if (path === "/api/shell") return Response.json({ data: [] });
+      if (path === "/api/session/ses_cold_hold") {
+        return Response.json({
+          data: {
+            id: "ses_cold_hold",
+            title: "Cold hold",
+            projectID: "project",
+            location: { directory: "/repo" },
+            time: { created: 1, updated: 2 },
+          },
+        });
+      }
+      if (path === "/api/session/ses_cold_hold/message") {
+        return Response.json({ data: [...rows].reverse(), cursor: {} });
+      }
+      if (path === "/api/shell/sh_cold/output") {
+        return Response.json({
+          data: {
+            output: "watched shell output",
+            cursor: 20,
+            size: 20,
+            truncated: false,
+          },
+        });
+      }
+      if (path === "/api/event") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(
+                'data: {"type":"server.connected","data":{}}\n\n',
+              ));
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      return new Response(null, { status: 404 });
+    },
+  );
+  resources().defer("cold hold server", () => server.shutdown());
+  const serviceFile = `${await tempDir("v2-cold-hold-")}/service.json`;
+  await Deno.writeTextFile(
+    serviceFile,
+    JSON.stringify({
+      url: `http://127.0.0.1:${server.addr.port}`,
+      version: "2.2.6",
+      pid: 42,
+    }),
+  );
+  const { core, native } = hostedFixture(
+    registration,
+    { serviceFile, harness, messages },
+    {},
+    testPublication(messages),
+  );
+  resources().defer("cold hold adapter", () => core.stop());
+  const connected = Promise.withResolvers<void>();
+  await core.start({
+    retainedSessions: [],
+    connection(state) {
+      if (state === "connected") connected.resolve();
+    },
+    indexUpsert() {},
+    indexRemove() {},
+    indexReset() {},
+    bootstrapComplete() {},
+    invalidate() {},
+    content(session, op) {
+      if (session !== id) return;
+      ops.push(op);
+      for (const waiter of waiters) {
+        if (!waiter.matches(op)) continue;
+        waiters.delete(waiter);
+        waiter.resolve(op);
+      }
+    },
+  });
+  await bounded("cold hold connected", connected.promise);
+  native.transcript.options.facts = () =>
+    Promise.resolve({
+      source: "sql:fixture",
+      metadata: { boundaries: [] },
+      contexts: Object.fromEntries(
+        rows.map((row, index) => [row.id, { order: index + 1 }]),
+      ),
+    });
+  function waitFor(matches: (op: ContentOp) => boolean) {
+    const existing = ops.find(matches);
+    if (existing) return Promise.resolve(existing);
+    const gate = Promise.withResolvers<ContentOp>();
+    waiters.add({ matches, resolve: gate.resolve });
+    return gate.promise;
+  }
+  return { core, native, id, requests, ops, waitFor };
+}
+
+test("reconcileActiveHold starts shell output watching for an active cold root without reading idle cold roots", async function coldHoldShellWatch() {
+  const fixture = await coldHoldFixture([{
+    id: "msg_shell_cold",
+    type: "shell",
+    shellID: "sh_cold",
+    command: "echo watched",
+    status: "running",
+    time: { created: 1 },
+  }]);
+  fixture.requests.length = 0;
+  fixture.core.subscriptions("opcv2-ses_idle_cold", 1);
+  fixture.native.transcript.reconcileActiveHold("opcv2-ses_idle_cold", false);
+  fixture.core.subscriptions(fixture.id, 1);
+  await bounded(
+    "cold shell output published",
+    fixture.waitFor((op) =>
+      op.op === "message.upsert" &&
+      JSON.stringify(op.message).includes("watched shell output")
+    ),
+  );
+  assertEquals(
+    fixture.requests.filter((path) =>
+      path.startsWith("/api/session/ses_idle_cold")
+    ),
+    [],
+  );
+  assertEquals(
+    fixture.requests.filter((path) => path === "/api/session/ses_cold_hold"),
+    ["/api/session/ses_cold_hold"],
+  );
+  assert(fixture.requests.includes("/api/shell/sh_cold/output"));
+});
+
+test("reconcileActiveHold does not publish a stale row after live tool success during helper lookup", async function coldHoldLiveMappingFence() {
+  const fixture = await coldHoldFixture([{
+    id: "msg_task_cold",
+    type: "assistant",
+    agent: "build",
+    model: { id: "fake", providerID: "test" },
+    time: { created: 1 },
+    content: [{
+      type: "tool",
+      id: "tool_cold",
+      name: "task",
+      executed: false,
+      time: { created: 1 },
+      state: { status: "running", input: { prompt: "inspect" }, metadata: {} },
+    }],
+  }, {
+    id: "msg_later_cold",
+    type: "assistant",
+    agent: "build",
+    model: { id: "fake", providerID: "test" },
+    time: { created: 2 },
+    content: [],
+  }, {
+    id: "msg_tail_end",
+    type: "assistant",
+    agent: "build",
+    model: { id: "fake", providerID: "test" },
+    time: { created: 3, completed: 4 },
+    finish: "stop",
+    content: [{ type: "text", text: "tail complete" }],
+  }]);
+  const entered = Promise.withResolvers<void>();
+  const lookup = Promise.withResolvers<string | undefined>();
+  let lookups = 0;
+  resources().defer(
+    "release cold helper lookup",
+    () => lookup.resolve(undefined),
+  );
+  fixture.native.transcript.helperEdges.child = function child() {
+    if (++lookups > 1) return Promise.resolve(undefined);
+    entered.resolve();
+    return lookup.promise;
+  };
+  fixture.core.subscriptions(fixture.id, 1);
+  await bounded("tail mapping helper lookup entered", entered.promise);
+  const data = {
+    sessionID: "ses_cold_hold",
+    assistantMessageID: "msg_task_cold",
+  };
+  await fixture.native.transcript.event({
+    type: "session.step.started",
+    created: 1,
+    data: {
+      ...data,
+      agent: "build",
+      model: { id: "fake", providerID: "test" },
+    },
+  });
+  await fixture.native.transcript.event({
+    type: "session.tool.input.started",
+    data: { ...data, id: "tool_cold", name: "task" },
+  });
+  await fixture.native.transcript.event({
+    type: "session.tool.called",
+    data: { ...data, id: "tool_cold", input: { prompt: "inspect" } },
+  });
+  await fixture.native.transcript.event({
+    type: "session.tool.success",
+    data: {
+      ...data,
+      id: "tool_cold",
+      content: [{ type: "text", text: "live result" }],
+    },
+  });
+  const success = await bounded(
+    "live tool success published",
+    fixture.waitFor((op) =>
+      op.op === "part.upsert" && op.part.kind === "tool" &&
+      op.part.call.status === "completed"
+    ),
+  );
+  // A later row is completed while the first row is still mapping. Its stale
+  // tail header must be fenced before mapping, not only after the await.
+  await fixture.native.transcript.event({
+    type: "session.step.started",
+    created: 2,
+    data: {
+      ...data,
+      assistantMessageID: "msg_later_cold",
+      agent: "build",
+      model: { id: "fake", providerID: "test" },
+    },
+  });
+  await fixture.native.transcript.event({
+    type: "session.step.ended",
+    created: 3,
+    data: {
+      ...data,
+      assistantMessageID: "msg_later_cold",
+      finish: "stop",
+    },
+  });
+  const afterSuccess = fixture.ops.indexOf(success) + 1;
+  const afterLater = fixture.ops.length;
+  lookup.resolve(undefined);
+  await bounded(
+    "remaining tail row published",
+    fixture.waitFor((op) =>
+      op.op === "message.upsert" && op.message.id === "msg_tail_end"
+    ),
+  );
+  assertEquals(
+    fixture.ops.slice(afterSuccess).filter((op) =>
+      op.op === "message.upsert" && op.message.id === "msg_task_cold"
+    ),
+    [],
+  );
+  assertEquals(
+    fixture.ops.slice(afterSuccess).some((op) =>
+      op.op === "part.upsert" && op.part.kind === "tool" &&
+      op.part.call.status === "running"
+    ),
+    false,
+  );
+  assertEquals(
+    fixture.ops.slice(afterLater).some((op) =>
+      op.op === "message.upsert" && op.message.id === "msg_later_cold"
     ),
     false,
   );

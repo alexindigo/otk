@@ -2824,26 +2824,28 @@ export function createReportBridge(
       );
     }
     if (
-      !replacing && !terminal && message.role === "assistant" &&
+      !replacing && message.role === "assistant" &&
       (preserveLiveText || known.get(fact.id)?.role === undefined)
     ) {
       const prefix = `[${JSON.stringify(fact.id)},`;
-      let hasOpenText = false;
-      for (const [partKey, tracked] of view.parts) {
-        if (partKey.startsWith(prefix) && tracked.open) {
-          hasOpenText = true;
-          break;
+      if (!terminal) {
+        let hasOpenText = false;
+        for (const [partKey, tracked] of view.parts) {
+          if (partKey.startsWith(prefix) && tracked.open) {
+            hasOpenText = true;
+            break;
+          }
         }
-      }
-      if (!fromSnapshot && hasOpenText) {
-        // Flush lineBatch and align active.published === active.version before
-        // overlay() snapshots active StreamBuffers parts (avoids stream-gap on
-        // unterminated buffered deltas and avoids touching unrelated messages
-        // when fact.id has no open parts).
-        publication.checkpoint(session);
-      }
-      if (publication.overlay) {
-        message = publication.overlay(message);
+        if (!fromSnapshot && hasOpenText) {
+          // Flush lineBatch and align active.published === active.version before
+          // overlay() snapshots active StreamBuffers parts (avoids stream-gap on
+          // unterminated buffered deltas and avoids touching unrelated messages
+          // when fact.id has no open parts).
+          publication.checkpoint(session);
+        }
+        if (publication.overlay) {
+          message = publication.overlay(message);
+        }
       }
       const present = new Set(message.parts.map((part) => part.id));
       const restored: Part[] = [];

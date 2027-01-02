@@ -364,6 +364,40 @@ Deno.test("pure message repair retires immediately on delivery, supersedes clean
   }
 });
 
+Deno.test("first reported part shares the pure message repair pending slot", async function testMessageRepairPendingSlot() {
+  let reconciles = 0;
+  let reads = 0;
+  const repair = new TranscriptRepair({
+    policy: { recoveryconcurrency: 1, recoverypending: 1 },
+    wanted: () => true,
+    read: () => {
+      reads++;
+      return Promise.resolve(undefined);
+    },
+    apply: () => true,
+    publish: () => {},
+    reconcile: () => {
+      reconciles++;
+    },
+    failed: () => {},
+  });
+  try {
+    repair.requestMessage(session, "m");
+    repair.requestReported(session, "m", "p1");
+    assertEquals(reads, 0);
+    assertEquals(reconciles, 0);
+    assertEquals(repair.has(session, "m"), true);
+    assertEquals(repair.snapshot(session).map(({ partID }) => partID), ["p1"]);
+    repair.requestReported(session, "m", "p2");
+    assertEquals(reconciles, 1);
+    assertEquals(repair.has(session, "m"), false);
+    await drainReads();
+    assertEquals(reads, 0);
+  } finally {
+    await repair.stop();
+  }
+});
+
 Deno.test("mid-read keyed part gap upgrades pure message repair and re-admits a part-scoped read", async function testMidReadKeyedUpgrade() {
   const firstRead = Promise.withResolvers<MessageFact>();
   const secondRead = Promise.withResolvers<MessageFact>();

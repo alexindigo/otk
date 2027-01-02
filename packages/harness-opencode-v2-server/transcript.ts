@@ -2225,7 +2225,11 @@ export class Transcript {
       "interactive",
     );
   }
-  async #baseline(id: string, signal: AbortSignal): Promise<Baseline> {
+  async #baseline(
+    id: string,
+    signal: AbortSignal,
+    session?: NativeSession,
+  ): Promise<Baseline> {
     ids.decode(id);
     signal.throwIfAborted();
     const existing = this.#baselines.get(id);
@@ -2240,8 +2244,11 @@ export class Transcript {
         promise: Promise.resolve(undefined as unknown as Baseline),
       };
       this.#opening.set(id, opening);
+      const read = session
+        ? Promise.resolve(session)
+        : this.#readSession(id, controller.signal);
       opening.promise = this.#own(
-        this.#readSession(id, controller.signal).then((raw) => {
+        read.then((raw) => {
           controller.signal.throwIfAborted();
           if (this.#opening.get(id) !== opening) {
             throw new HarnessError(
@@ -3582,6 +3589,7 @@ export class Transcript {
           signal,
           "interactive",
         );
+        await this.#baseline(id, signal, rawSession);
         const cutoff = rawSession.revert?.messageID;
         const rows = await this.#readTailPage(id, reader, cutoff, signal);
         const facts = await this.#facts(
@@ -3597,10 +3605,10 @@ export class Transcript {
           signal.aborted || !this.#subscriptions.has(id) ||
           reports.snapshotted(id)
         ) return;
-        const liveChanged = (this.#liveEventEpoch.get(id) ?? 0) !== startEpoch;
         for (const raw of rows) {
+          const rowEpoch = this.#liveEventEpoch.get(id) ?? 0;
           if (
-            liveChanged &&
+            rowEpoch !== startEpoch &&
             (this.#live.has(raw.id) || this.#finished.get(id)?.has(raw.id))
           ) continue;
           const context = facts.contexts[raw.id];
@@ -3615,6 +3623,13 @@ export class Transcript {
             signal.aborted || !this.#subscriptions.has(id) ||
             reports.snapshotted(id)
           ) return;
+          // Mapping itself records live/finished ownership. Only a live event
+          // during this row's await can supersede a previously unowned row.
+          const mappedEpoch = this.#liveEventEpoch.get(id) ?? 0;
+          if (
+            mappedEpoch !== startEpoch && mappedEpoch !== rowEpoch &&
+            (this.#live.has(raw.id) || this.#finished.get(id)?.has(raw.id))
+          ) continue;
           if (message) {
             this.#rememberAnchor(id, raw.id);
             this.#publish(id, { op: "message.upsert", message });
