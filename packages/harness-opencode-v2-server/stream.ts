@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { parseJson } from "@otk/json";
-import { V2OperationFailure as OperationFailure } from "./native-failures.ts";
+import {
+  isAuthHttpStatus,
+  V2NativeError,
+  V2OperationFailure as OperationFailure,
+} from "./native-failures.ts";
 import type { DiscoveredService } from "./discovery.ts";
 import { serviceHeaders } from "./discovery.ts";
 import { V2Client } from "./client.ts";
@@ -58,6 +62,43 @@ export function decodeEvent(value: unknown): V2Event | undefined {
   }
   return value as unknown as V2Event;
 }
+const PERMANENT_PRE_ADMISSION_CODES = new Set([
+  "authentication",
+  "version",
+  "config",
+  "unsupported",
+  "params",
+]);
+
+/** Distinguish permanent pre-admission failures (bad auth/forbidden, missing
+ * endpoint, incompatible protocol/version, invalid configuration) from
+ * transient discovery, transport, silence, or bootstrap failures that should
+ * retry with backoff. */
+export function isPermanentPreAdmissionError(error: unknown): boolean {
+  const seen = new Set<unknown>();
+  let current: unknown = error;
+  for (
+    let depth = 0;
+    depth < 8 && current !== undefined && current !== null;
+    depth++
+  ) {
+    if (seen.has(current)) break;
+    seen.add(current);
+    if (current instanceof V2NativeError) {
+      if (PERMANENT_PRE_ADMISSION_CODES.has(current.code)) return true;
+    } else if (current instanceof OperationFailure) {
+      if (
+        current.outcome === "rejected" &&
+        PERMANENT_PRE_ADMISSION_CODES.has(current.code)
+      ) {
+        return true;
+      }
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
 export interface StreamPorts {
   admission?: NativeReadAdmission;
   discover(signal: AbortSignal): Promise<DiscoveredService>;
@@ -81,6 +122,7 @@ export interface StreamPorts {
   ): void | Promise<void>;
   connected(client: V2Client, generation: number): void;
   disconnected(generation: number): void;
+  failed?(error: unknown, generation: number): void;
   diagnostic(error: unknown): void;
   dispatch?(pressure: EventDispatchPressure): void;
 }
@@ -114,6 +156,10 @@ export class V2Stream {
     readonly fetcher: typeof fetch = fetch,
     readonly admission?: NativeReadAdmission,
   ) {}
+  /** True only while a reconciled generation is admitted and connected. */
+  get connected(): boolean {
+    return this.#client !== undefined;
+  }
   get client(): V2Client {
     if (!this.#client) {
       throw new OperationFailure(
@@ -133,14 +179,16 @@ export class V2Stream {
   get readSignal(): AbortSignal | undefined {
     return (this.#readClient ?? this.#client)?.signal;
   }
-  start(): Promise<void> {
+  start(options?: { awaitAdmission?: boolean }): Promise<void> {
     if (this.#lifetime || this.#stopping) {
       return Promise.reject(new Error("Harness is already started"));
     }
+    const awaitAdmission = options?.awaitAdmission !== false;
     const controller = this.#lifetime = new AbortController();
-    const ready = this.#ready = Promise.withResolvers<void>();
+    const ready = awaitAdmission ? Promise.withResolvers<void>() : undefined;
+    this.#ready = ready;
     this.#task = this.#loop(controller.signal, ready);
-    return ready.promise;
+    return ready ? ready.promise : Promise.resolve();
   }
   stop(): Promise<void> {
     if (this.#stopping) return this.#stopping;
@@ -156,7 +204,7 @@ export class V2Stream {
   }
   async #loop(
     signal: AbortSignal,
-    ready: PromiseWithResolvers<void>,
+    ready?: PromiseWithResolvers<void>,
   ): Promise<void> {
     let delay = 1, admitted = false;
     while (!signal.aborted) {
@@ -165,6 +213,8 @@ export class V2Stream {
       this.#connection = owner;
       const current = AbortSignal.any([signal, owner.signal]);
       let client: V2Client | undefined;
+      let terminalFailure: unknown = undefined;
+      let hasTerminalFailure = false;
       try {
         const service = await this.ports.discover(current);
         current.throwIfAborted();
@@ -182,14 +232,29 @@ export class V2Stream {
           this.ports.connected(client!, generation);
           admitted = true;
           delay = 1;
-          ready.resolve();
+          ready?.resolve();
         });
         throw new Error("Opencode V2 event stream closed");
       } catch (error) {
         owner.abort(error);
         if (!admitted) {
-          ready.reject(error);
-          return;
+          if (signal.aborted) {
+            ready?.reject(error);
+            return;
+          }
+          const permanent = isPermanentPreAdmissionError(error)
+            ? error
+            : owner.signal.aborted &&
+                isPermanentPreAdmissionError(owner.signal.reason)
+            ? owner.signal.reason
+            : undefined;
+          if (permanent !== undefined) {
+            hasTerminalFailure = true;
+            terminalFailure = permanent;
+            if (ready) ready.reject(permanent);
+            else this.ports.diagnostic(permanent);
+            return;
+          }
         }
         if (!signal.aborted) this.ports.diagnostic(error);
       } finally {
@@ -197,7 +262,11 @@ export class V2Stream {
         if (this.#connection === owner) this.#connection = undefined;
         this.#client = undefined;
         this.#readClient = undefined;
-        this.ports.disconnected(generation);
+        if (hasTerminalFailure && this.ports.failed) {
+          this.ports.failed(terminalFailure, generation);
+        } else {
+          this.ports.disconnected(generation);
+        }
         await client?.join();
       }
       if (!signal.aborted) {
@@ -213,7 +282,7 @@ export class V2Stream {
         delay = Math.min(this.policy.reconnectmax, delay * 2);
       }
     }
-    ready.reject(signal.reason);
+    if (!admitted) ready?.reject(signal.reason);
   }
   async #consume(
     client: V2Client,
@@ -438,8 +507,19 @@ export class V2Stream {
       void cancelReader?.();
     };
     try {
+      let eventUrl: URL;
+      try {
+        eventUrl = new URL("/api/event", client.service.endpoint.url);
+      } catch {
+        throw new V2NativeError(
+          "config",
+          "Invalid Opencode V2 endpoint URL.",
+          undefined,
+          "rejected",
+        );
+      }
       const response = await this.fetcher(
-        new URL("/api/event", client.service.endpoint.url),
+        eventUrl,
         {
           headers: {
             ...serviceHeaders(client.service.endpoint),
@@ -454,11 +534,21 @@ export class V2Stream {
         !response.body
       ) {
         await response.body?.cancel();
-        throw new Error(
-          response.status === 401
-            ? "Opencode authentication failed (401)."
-            : "Opencode V2 event stream unavailable",
-        );
+        if (isAuthHttpStatus(response.status)) {
+          throw new V2NativeError(
+            "authentication",
+            response.status === 401
+              ? "Opencode authentication failed (401)."
+              : "Opencode authentication forbidden (403).",
+          );
+        }
+        if (response.status === 404) {
+          throw new V2NativeError(
+            "version",
+            "Opencode V2 event stream endpoint not found (404).",
+          );
+        }
+        throw new Error("Opencode V2 event stream unavailable");
       }
       reader = response.body.getReader();
       const ownedReader = reader;

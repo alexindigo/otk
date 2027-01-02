@@ -68,7 +68,7 @@ export const noHarness: Harness = Object.freeze({
 
 type StockHarnessSelection =
   | { kind: "opencode-v1"; version: string }
-  | { kind: "opencode-v2-server"; service: DiscoveredService; file: string };
+  | { kind: "opencode-v2-server"; service?: DiscoveredService; file: string };
 export type HarnessSelection =
   | (StockHarnessSelection & { templateError?: string })
   | { kind: "opencode-in-docker"; config: DockerConfig };
@@ -91,7 +91,7 @@ export type InstanceDescriptor = Readonly<
   })
   | (HostInstance & {
     kind: "opencode-v2-server";
-    native: RegisteredNative & { initialService: DiscoveredService };
+    native: RegisteredNative & { initialService?: DiscoveredService };
     pluginNamespace: "opencode-v2-server";
   })
   | {
@@ -143,7 +143,7 @@ export function describeInstance(
       native: {
         serviceFile: selected.file,
         db,
-        initialService: selected.service,
+        ...(selected.service ? { initialService: selected.service } : {}),
       },
       pluginNamespace: kind,
     };
@@ -225,6 +225,14 @@ export async function selectStartupHarness(
   };
 }
 
+/** Transient discovery failures keep the registered backend's supervised
+ * reconnect lifetime available instead of aborting boot before HTTP startup. */
+export function isTransientRegisteredSelectionFailure(error: unknown): boolean {
+  const failure = hostedFailure(error);
+  if (!(failure instanceof OperationFailure)) return false;
+  return failure.code === "no-server" || failure.code === "discovery-changed";
+}
+
 /** Application boundary owns paths/config; no adapter reads process env. */
 type HostAdmission = { registered: boolean; fallback: boolean };
 
@@ -269,9 +277,16 @@ export async function selectHarness(
           );}
       }
       if (!missing || type === "opencode-v2-server") {
+        let service: DiscoveredService | undefined;
+        try {
+          service = await discoverV2(file, signal);
+        } catch (error) {
+          signal?.throwIfAborted();
+          if (!isTransientRegisteredSelectionFailure(error)) throw error;
+        }
         return {
           kind: "opencode-v2-server",
-          service: await discoverV2(file, signal),
+          ...(service ? { service } : {}),
           file,
         };
       }

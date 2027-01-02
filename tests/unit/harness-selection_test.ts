@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
 import { dirname, join } from "@std/path";
+import { OperationFailure } from "@otk/protocol";
 import composition from "../fixtures/adapter-composition.json" with {
   type: "json",
 };
 import {
+  describeInstance,
+  isTransientRegisteredSelectionFailure,
   selectHarness,
   selectStartupHarness,
 } from "../../harness-selection.ts";
@@ -148,13 +151,14 @@ Deno.test("explicit V1 rejects a V2 URL and explicit V2 reports no managed servi
       Error,
       "Detected opencode V2",
     );
-    await assertRejects(
-      () =>
-        selectHarness({ ...config, type: "opencode-v2-server" }, {
-          HOME: root,
-        }),
-      Error,
-      "No opencode service is running",
+    assertEquals(
+      await selectHarness({ ...config, type: "opencode-v2-server" }, {
+        HOME: root,
+      }),
+      {
+        kind: "opencode-v2-server",
+        file: join(root, ".local/state", composition.hostServiceRecord),
+      },
     );
   } finally {
     await server.shutdown();
@@ -295,6 +299,197 @@ Deno.test("auto fallback failures name the missing registration, URL and actual 
       error.message,
       "no credentials were sent (harness.url fallback)",
     );
+  } finally {
+    await server.shutdown();
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("isTransientRegisteredSelectionFailure classifies no-server and changed-during-discovery only", () => {
+  assertEquals(
+    isTransientRegisteredSelectionFailure(
+      new OperationFailure("unavailable", "no-server", undefined),
+    ),
+    true,
+  );
+  assertEquals(
+    isTransientRegisteredSelectionFailure(
+      new OperationFailure("unavailable", "discovery-changed", undefined),
+    ),
+    true,
+  );
+  assertEquals(
+    isTransientRegisteredSelectionFailure(
+      new OperationFailure("unavailable", "discovery", undefined, {
+        reason: "registration changed during discovery; retry",
+      }),
+    ),
+    false,
+  );
+  for (const code of ["authentication", "version", "config"]) {
+    assertEquals(
+      isTransientRegisteredSelectionFailure(
+        new OperationFailure("unavailable", code, undefined),
+      ),
+      false,
+    );
+  }
+  assertEquals(
+    isTransientRegisteredSelectionFailure(new Error("plain error")),
+    false,
+  );
+});
+
+Deno.test("malformed registration under a diagnostic-looking HOME is not transient", async function malformedRegistrationPath() {
+  const root = await Deno.makeTempDir();
+  const home = join(root, "changed during discovery");
+  const file = join(home, ".local/state", composition.hostServiceRecord);
+  try {
+    await Deno.mkdir(dirname(file), { recursive: true });
+    await Deno.writeTextFile(file, "{malformed");
+    await assertRejects(
+      () => selectHarness({ ...cfg().harness, type: "auto" }, { HOME: home }),
+      Error,
+      "Malformed",
+    );
+  } finally {
+    await Deno.remove(root, { recursive: true });
+  }
+});
+
+Deno.test("registered host selection supervises transient probe failures and keeps permanent rejections", async () => {
+  const root = await Deno.makeTempDir();
+  const file = join(root, composition.hostServiceRecord);
+  const env = { HOME: root, XDG_STATE_HOME: root };
+  const base = cfg();
+  let mode:
+    | "status-408"
+    | "status-429"
+    | "status-503"
+    | "changed"
+    | "status-401"
+    | "status-403"
+    | "v1"
+    | "stale-pid" = "status-503";
+  let changedHits = 0;
+  let port = 0;
+  const server = Deno.serve(
+    { hostname: "127.0.0.1", port: 0, onListen() {} },
+    async (request) => {
+      const path = new URL(request.url).pathname;
+      if (mode === "status-408") {
+        return new Response("timeout", { status: 408 });
+      }
+      if (mode === "status-429") {
+        return new Response("limited", { status: 429 });
+      }
+      if (mode === "status-503") return new Response("busy", { status: 503 });
+      if (mode === "status-401") return new Response("denied", { status: 401 });
+      if (mode === "status-403") {
+        return new Response("forbidden", { status: 403 });
+      }
+      if (mode === "stale-pid") {
+        return Response.json({ version: "2.2.6", pid: 99 });
+      }
+      if (mode === "v1") {
+        return path === "/global/health"
+          ? Response.json({ healthy: true, version: "1.19.3" })
+          : new Response("<html>v1</html>");
+      }
+      changedHits++;
+      if (changedHits === 1) {
+        await Deno.writeTextFile(
+          file,
+          JSON.stringify({
+            id: "replacement",
+            url: `http://127.0.0.1:${port}`,
+            version: "2.2.6",
+            pid: 43,
+          }),
+        );
+        return Response.json({ version: "2.2.6", pid: 42 });
+      }
+      return Response.json({ version: "2.2.6", pid: 43 });
+    },
+  );
+  port = server.addr.port;
+  const writeRegistration = (extra: Record<string, unknown> = {}) =>
+    Deno.writeTextFile(
+      file,
+      JSON.stringify({
+        id: "original",
+        url: `http://127.0.0.1:${port}`,
+        version: "2.2.6",
+        pid: 42,
+        ...extra,
+      }),
+    );
+  try {
+    await Deno.mkdir(dirname(file), { recursive: true });
+    for (const type of ["auto", composition.hostV2RuntimeKind]) {
+      for (
+        const transient of ["status-408", "status-429", "status-503"] as const
+      ) {
+        mode = transient;
+        await writeRegistration();
+        const selected = await selectHarness({ ...base.harness, type }, env);
+        assertEquals<unknown>(selected, {
+          kind: composition.hostV2RuntimeKind,
+          file,
+        });
+        const descriptor = describeInstance(base, selected, env);
+        assertEquals("initialService" in descriptor.native, false);
+      }
+
+      mode = "changed";
+      changedHits = 0;
+      await writeRegistration();
+      assertEquals<unknown>(
+        await selectHarness({ ...base.harness, type }, env),
+        { kind: composition.hostV2RuntimeKind, file },
+      );
+
+      // Permanent failures still reject.
+      for (
+        const [badMode, expected] of [
+          ["status-401", "401"],
+          ["status-403", "403"],
+          ["v1", "V1"],
+          ["stale-pid", "Stale"],
+        ] as const
+      ) {
+        mode = badMode;
+        await writeRegistration();
+        await assertRejects(
+          () => selectHarness({ ...base.harness, type }, env),
+          Error,
+          expected,
+        );
+      }
+
+      await Deno.writeTextFile(file, "{bad-json");
+      await assertRejects(
+        () => selectHarness({ ...base.harness, type }, env),
+        Error,
+        "Malformed",
+      );
+
+      await assertRejects(
+        () => selectHarness({ ...base.harness, type }, {}),
+        Error,
+        "HOME",
+      );
+    }
+
+    // Unreachable registered server supervises cleanly for both explicit and auto.
+    await writeRegistration();
+    await server.shutdown();
+    for (const type of ["auto", composition.hostV2RuntimeKind]) {
+      assertEquals<unknown>(
+        await selectHarness({ ...base.harness, type }, env),
+        { kind: composition.hostV2RuntimeKind, file },
+      );
+    }
   } finally {
     await server.shutdown();
     await Deno.remove(root, { recursive: true });

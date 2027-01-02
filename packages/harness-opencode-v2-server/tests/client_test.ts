@@ -689,3 +689,77 @@ Deno.test("V2 boundedEffect aborts unresponsive effects at its deadline without 
   assertEquals(opSignal.aborted, false);
   await client.join();
 });
+
+Deno.test("V2 client read and wake classify HTTP 403 and SDK ForbiddenError as authentication", async () => {
+  const signal = new AbortController().signal;
+  const read403Client = new V2Client(
+    service,
+    1000,
+    signal,
+    () =>
+      Promise.resolve(
+        Response.json(
+          { _tag: "ForbiddenError", message: "forbidden detail" },
+          { status: 403 },
+        ),
+      ),
+  );
+  try {
+    const err = await assertRejects(
+      () =>
+        read403Client.read(
+          (api) => api.session.get({ sessionID: "ses_one" }),
+          undefined,
+          "interactive",
+        ),
+      HarnessError,
+      "403",
+    );
+    assertEquals(err.code, "authentication");
+    assertEquals(err.facts.status, 403);
+  } finally {
+    await read403Client.join();
+  }
+
+  const sdkForbiddenClient = new V2Client(service, 1000, signal);
+  try {
+    const cause = Object.assign(new Error("sdk forbidden"), {
+      _tag: "ForbiddenError",
+    });
+    const err = await assertRejects(
+      () =>
+        sdkForbiddenClient.read(
+          () => Promise.reject(new Error("sdk context", { cause })),
+          undefined,
+          "interactive",
+        ),
+      HarnessError,
+      "403",
+    );
+    assertEquals(err.code, "authentication");
+    assertEquals(err.facts.status, 403);
+  } finally {
+    await sdkForbiddenClient.join();
+  }
+
+  const wake403Client = new V2Client(
+    service,
+    1000,
+    signal,
+    () =>
+      Promise.resolve(
+        Response.json({ message: "forbidden wake" }, { status: 403 }),
+      ),
+  );
+  try {
+    const err = await assertRejects(
+      () => wake403Client.postOptionalSessionWake("ses_one"),
+      HarnessError,
+      "403",
+    );
+    assertEquals(err.code, "authentication");
+    assertEquals(err.facts.status, 403);
+  } finally {
+    await wake403Client.join();
+  }
+});

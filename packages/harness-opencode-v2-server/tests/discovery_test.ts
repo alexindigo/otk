@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-import { assertEquals, assertRejects, assertStringIncludes } from "@std/assert";
-import { discoverV2, probeVersion } from "../discovery.ts";
+import {
+  assertEquals,
+  assertRejects,
+  assertStringIncludes,
+  assertThrows,
+} from "@std/assert";
+import {
+  discoverV2,
+  isTransientProbeStatus,
+  probeVersion,
+  serviceFile,
+} from "../discovery.ts";
+import { isAuthHttpStatus, V2NativeError } from "../native-failures.ts";
 import { Buffer } from "node:buffer";
 
 for (
@@ -223,11 +234,12 @@ Deno.test("discovery rejects replacement identity even when endpoint credentials
   };
   try {
     await Deno.writeTextFile(file, JSON.stringify(registration));
-    await assertRejects(
+    const error = await assertRejects(
       () => discoverV2(file),
-      Error,
+      V2NativeError,
       "changed during discovery",
     );
+    assertEquals(error.code, "discovery-changed");
     assertEquals(requests, 2);
   } finally {
     await server.shutdown();
@@ -344,5 +356,118 @@ Deno.test("probe diagnostics exclude credentials embedded in a configured URL", 
     ]
   ) {
     assertEquals(error.message.includes(secret), false);
+  }
+});
+
+Deno.test("isAuthHttpStatus, isTransientProbeStatus, and serviceFile classify status and config errors", () => {
+  for (const status of [401, 403]) {
+    assertEquals(isAuthHttpStatus(status), true);
+  }
+  for (const status of [200, 400, 404, 500]) {
+    assertEquals(isAuthHttpStatus(status), false);
+  }
+  for (const status of [408, 429, 500, 502, 503, 504, 599]) {
+    assertEquals(isTransientProbeStatus(status), true);
+  }
+  for (const status of [200, 401, 403, 404, 499, 600]) {
+    assertEquals(isTransientProbeStatus(status), false);
+  }
+  const error = assertThrows(() => serviceFile({}), V2NativeError);
+  assertEquals(error.code, "config");
+});
+
+Deno.test("probeVersion classifies 403 as authentication, 408/429/5xx as no-server, preserves HTML version mismatch and stale PID precedence", async () => {
+  const target = {
+    url: "http://localhost:4097",
+    source: { kind: "none" },
+  } as const;
+  for (
+    const fetcher of [
+      () => Promise.resolve(new Response("Forbidden", { status: 403 })),
+      (input: RequestInfo | URL) =>
+        Promise.resolve(
+          String(input).endsWith("/api/info")
+            ? new Response("not found", { status: 404 })
+            : new Response("Forbidden", { status: 403 }),
+        ),
+    ]
+  ) {
+    const error = await assertRejects(
+      () => probeVersion(target, {}, undefined, fetcher),
+      V2NativeError,
+    );
+    assertEquals(error.code, "authentication");
+    assertStringIncludes(error.message, "403");
+  }
+
+  for (const status of [408, 429, 502, 503, 504]) {
+    const error = await assertRejects(
+      () =>
+        probeVersion(
+          target,
+          {},
+          undefined,
+          () => Promise.resolve(new Response("busy", { status })),
+        ),
+      V2NativeError,
+    );
+    assertEquals(error.code, "no-server");
+    assertStringIncludes(error.message, `/api/info HTTP ${status}`);
+  }
+
+  const health503 = await assertRejects(
+    () =>
+      probeVersion(
+        target,
+        {},
+        undefined,
+        (input) =>
+          Promise.resolve(
+            String(input).endsWith("/api/info")
+              ? new Response("not found", { status: 404 })
+              : new Response("unavailable", { status: 503 }),
+          ),
+      ),
+    V2NativeError,
+  );
+  assertEquals(health503.code, "no-server");
+  assertStringIncludes(health503.message, "/global/health HTTP 503");
+
+  const htmlVersion = await assertRejects(
+    () =>
+      probeVersion(
+        target,
+        {},
+        undefined,
+        () => Promise.resolve(new Response("<html>ok</html>", { status: 200 })),
+      ),
+    V2NativeError,
+  );
+  assertEquals(htmlVersion.code, "version");
+
+  for (const status of [401, 403]) {
+    const stale = await assertRejects(
+      () =>
+        probeVersion(
+          {
+            url: "http://localhost:4097",
+            source: {
+              kind: "registration",
+              file: "/tmp/service.json",
+              pid: 42,
+              version: "2.2.6",
+            },
+          },
+          {},
+          undefined,
+          () =>
+            Promise.resolve(
+              Response.json({ version: "2.2.6", pid: 99 }, { status }),
+            ),
+        ),
+      V2NativeError,
+    );
+    assertEquals(stale.code, "discovery");
+    assertStringIncludes(stale.message, "Stale");
   }
 });

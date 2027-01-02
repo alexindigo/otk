@@ -19,7 +19,7 @@ Deno.test("automatic adapter selection observes the exact stock native version",
     assertEquals(
       selected.kind === "opencode-v1"
         ? selected.version
-        : selected.service.version,
+        : selected.service?.version,
       nativeVersion,
     );
     const created = await fixture.createSession("Semantic fixture probe");

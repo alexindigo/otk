@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 import { parseJson } from "@otk/json";
-import { V2NativeError as HarnessError } from "./native-failures.ts";
+import {
+  isAuthHttpStatus,
+  V2NativeError as HarnessError,
+} from "./native-failures.ts";
 import { type Endpoint, Service } from "@opencode/client/service";
 import { isOpencodeV2Version } from "./native-compatibility.ts";
 
@@ -33,11 +36,17 @@ export function serviceFile(env: Record<string, string | undefined>): string {
   const file = serviceRegistrationPath(env);
   if (!file) {
     throw new HarnessError(
-      "discovery",
+      "config",
       "Cannot locate opencode service registration: HOME is unset",
     );
   }
   return file;
+}
+
+/** HTTP 408, 429, and 5xx probe responses indicate temporary unavailability,
+ * not a permanent protocol/version mismatch. */
+export function isTransientProbeStatus(status: number): boolean {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
 }
 export function serviceHeaders(endpoint: Endpoint): Record<string, string> {
   return Service.headers(endpoint) ?? {};
@@ -121,10 +130,18 @@ export async function probeVersion(
         "Stale opencode registration: the service PID or version changed",
       );
     }
-    if (response.status === 401) {
+    if (isAuthHttpStatus(response.status)) {
       throw failure(
         "authentication",
-        "request rejected: authentication failed (401)",
+        response.status === 401
+          ? "request rejected: authentication failed (401)"
+          : "request rejected: authentication forbidden (403)",
+      );
+    }
+    if (isTransientProbeStatus(response.status)) {
+      throw failure(
+        "no-server",
+        `service is temporarily unavailable (/api/info HTTP ${response.status})`,
       );
     }
     if (
@@ -151,10 +168,18 @@ export async function probeVersion(
       options,
     );
     const health = await json(healthResponse);
-    if (healthResponse.status === 401) {
+    if (isAuthHttpStatus(healthResponse.status)) {
       throw failure(
         "authentication",
-        "request rejected: authentication failed (401)",
+        healthResponse.status === 401
+          ? "request rejected: authentication failed (401)"
+          : "request rejected: authentication forbidden (403)",
+      );
+    }
+    if (isTransientProbeStatus(healthResponse.status)) {
+      throw failure(
+        "no-server",
+        `service is temporarily unavailable (/global/health HTTP ${healthResponse.status})`,
       );
     }
     if (
@@ -276,7 +301,7 @@ export async function discoverV2(
       JSON.stringify(Service.headers(candidate))
   ) {
     throw new HarnessError(
-      "discovery",
+      "discovery-changed",
       `Opencode service registration ${file} at ${candidate.url} changed during discovery; retry the connection.`,
     );
   }

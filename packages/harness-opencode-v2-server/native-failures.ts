@@ -86,6 +86,11 @@ export class V2OperationFailure extends Error implements ContractFailure {
   }
 }
 
+/** HTTP 401 and 403 indicate permanent credential/authorization rejection. */
+export function isAuthHttpStatus(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
 /** Only an exact native missing-session verdict carries this contract fact. */
 export function isSessionNotFound(failure: unknown): boolean {
   return failure instanceof V2NativeError &&
