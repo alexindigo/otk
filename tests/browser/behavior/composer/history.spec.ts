@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostname } from "node:os";
 import { expectPrompt, promptValue } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
 import { isolatedTest as test } from "../../fixtures/isolated.ts";
@@ -7,6 +8,10 @@ import { chips, prompt } from "../../pages/composer.ts";
 import type { Json } from "../../../support/fixture-control.ts";
 import { parseWsTestFrame } from "../../../support/ws-frame.ts";
 import type { Page } from "@playwright/test";
+
+const localLabel = process.env.OTK_SERVER_NAME?.trim() || hostname();
+const escapeRegExp = (value: string) =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 test.use({ profile: "composer-history" });
 async function connect(page: Page, url: string) {
@@ -188,11 +193,15 @@ test(
     await wire(page);
     await page.goto(state.url);
     await connect(page, remote.url);
+    await expect(
+      page.locator(".otk-server-connection .otk-server-label").first(),
+    )
+      .toHaveText(localLabel);
     await page.locator(
       `[data-server=local][data-project=${JSON.stringify(state.directory)}]`,
     ).getByRole(
       "button",
-      { name: / on This server$/ },
+      { name: new RegExp(` on ${escapeRegExp(localLabel)}$`) },
     ).click();
     await openSession(state, page, blank.id);
     const siblingSent: Frame[] = [];

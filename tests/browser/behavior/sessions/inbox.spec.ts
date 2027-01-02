@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-only
+import { hostname } from "node:os";
 import type { Page } from "@playwright/test";
 import { expectPrompt, promptBox } from "../../support/prompt.ts";
 import { expect } from "../../fixtures/evidence.ts";
@@ -7,6 +8,8 @@ import { openSession } from "../../fixtures/wire.ts";
 import { prompt } from "../../pages/transcript.ts";
 import { activity } from "../../pages/sessions.ts";
 import { parseWsTestFrame } from "../../../support/ws-frame.ts";
+
+const localLabel = process.env.OTK_SERVER_NAME?.trim() || hostname();
 
 async function clearLocalCache(page: Page): Promise<void> {
   await page.evaluate(async () => {
@@ -350,11 +353,14 @@ test.describe("server merge", () => {
       await expect(page.locator(".otk-project-row")).toHaveCount(8);
       await page.locator(".otk-settings .otk-view-header button").click();
       await expect(page.locator(".otk-settings")).toHaveCount(0);
+      await expect(
+        page.locator(".otk-server-connection .otk-server-label").first(),
+      ).toHaveText(localLabel);
       expect(
         await page.locator(".otk-sidebar-title-qualifier").allTextContents(),
       )
         .toEqual([
-          ...Array(4).fill("This server"),
+          ...Array(4).fill(localLabel),
           ...Array(4).fill("Build machine"),
         ]);
       const order = await page.locator(".otk-project-row").evaluateAll((es) =>
@@ -397,6 +403,9 @@ test.describe("server merge", () => {
       // Clear browser LocalCache to exercise the uncached cold-load server merge order.
       await clearLocalCache(page);
       await page.reload();
+      await expect(
+        page.locator(".otk-server-connection .otk-server-label").first(),
+      ).toHaveText(localLabel);
       await expect.poll(() =>
         page.locator(".otk-project-row").evaluateAll((es) =>
           es.map((e) => (e as HTMLElement).dataset.project)
@@ -404,6 +413,9 @@ test.describe("server merge", () => {
       ).toEqual(order.slice(4));
       answer();
       await expect(page.locator(".otk-project-row")).toHaveCount(8);
+      await expect(
+        page.locator(".otk-server-connection .otk-server-label").first(),
+      ).toHaveText(localLabel);
       expect(
         await page.locator(".otk-project-row").evaluateAll((es) =>
           es.map((e) => (e as HTMLElement).dataset.project)
